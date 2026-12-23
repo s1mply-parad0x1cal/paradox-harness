@@ -18,7 +18,7 @@ pub layer SmokeApproval: gate.ApprovalGate {
 }
 
 pub fn live(model: str, prompt: str, mode: str)
-    needs { engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock }
+    needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock }
     fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
     let smoke = mode == "smoke"
     let tier = if mode == "read" { gate.Tier.Tier1_ReadOnly }
@@ -48,7 +48,7 @@ pub fn live(model: str, prompt: str, mode: str)
 }
 
 priv fn run_turn(mut run: Run, model: str, mode: str)
-    needs { engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio }
+    needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
     let smoke = run.smoke
     let session = run.session.clone()

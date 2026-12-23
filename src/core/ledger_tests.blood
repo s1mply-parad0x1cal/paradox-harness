@@ -14,14 +14,19 @@ test "SQLite rejects orphan and duplicate receipts and preserves binary undo dat
         assert (try record(r)).is_err()
         r.target = "y"
         assert check_claim(r)? == .Hold
+        save(r, Image { path: "y", existed: false, original: [], expected: [65] })?
+        r.call_id = "other-tool"
+        r.tool = "fs_read"
+        record(r)?
+        save(r, Image { path: "y", existed: false, original: [], expected: [65] })?
         r.call_id = "b"
         r.status = 1
         record(r)?
         assert check_claim(r)? == .Hold
-        let rows = images(r.session, 1)?
+        let rows = committed(r.session, 1)?
         assert rows.len() == 1
         assert rows[0].original[1] == 255
         assert rows[0].existed
-        assert images(r.session, 2)?.is_empty()
+        assert committed(r.session, 2)?.is_empty()
     }
 }

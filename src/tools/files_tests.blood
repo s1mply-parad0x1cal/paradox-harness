@@ -1,7 +1,7 @@
 namespace pdxh
 
 test "workspace read edit search stale stamp and staging" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
         ledger.init()?
         ledger.begin("s", 1)?
         let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
@@ -72,7 +72,7 @@ pub layer Accept: gate.ApprovalGate {
 }
 
 test "symlink traversal and concurrent edits cannot flush" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, NoShell, DisabledVerifier, Accept } {
+    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
         ledger.init()?
         ledger.begin("s", 1)?
         std.sys.Fs.make_dir_all("real")?
@@ -97,7 +97,7 @@ test "symlink traversal and concurrent edits cannot flush" {
 }
 
 test "undo preflights all paths and reverses multiple edits and a creation" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, NoShell, DisabledVerifier, Accept } {
+    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
         ledger.init()?
         ledger.begin("s", 1)?
         std.sys.write_text("a", "start")?

@@ -2,7 +2,7 @@ namespace pdxh
 
 // Validate the whole reverse chain before touching disk, including repeated edits
 // to the same path. Decline to overwrite later changes.
-pub fn undo_turn(session: str, turn: i64) needs { sql.Db, std.sys.Fs }
+pub fn undo_turn(session: str, turn: i64) needs { Changes, sql.Db, std.sys.Fs }
     fails { sql.Error, std.sys.IoError, Problem } {
     let rows = ledger.committed(session, turn)?
     if rows.is_empty() { fail .Missing }
@@ -17,10 +17,6 @@ pub fn undo_turn(session: str, turn: i64) needs { sql.Db, std.sys.Fs }
         } else { false }
         if !later && (!inspect(row.path)? || std.sys.Fs.read(row.path)? != row.expected) { fail .Stale }
     }
-    for row in rows {
-        if !inspect(row.path)? || std.sys.Fs.read(row.path)? != row.expected { fail .Stale }
-        if row.existed { std.sys.Fs.write(row.path, row.original)? }
-        else { std.sys.Fs.remove(row.path)? }
-    }
+    for row in rows { Changes.apply(row, true)? }
     ledger.mark_undone(session, turn)?
 }

@@ -1,7 +1,7 @@
 namespace pdxh
 
 test "shell requires a bounded timeout and preserves exit status" {
-    provide { std.sys.SystemProcess } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
         assert (try shell_exec("true", 0, false)).is_err()
         assert (try shell_exec("true", 600001, false)).is_err()
         let result = shell_exec("printf hello; exit 7", 3000, false)?
@@ -41,5 +41,29 @@ test "Unix approval checks peer and routes one JSON frame" {
         defer std.sys.Net.close_quiet(move client)
         defer std.sys.Net.close_quiet(move wrong)
         assert respond(wrong, uid ^ 1, "test", std.sys.Clock.now())? == .Reject
+    }
+}
+
+namespace pdxh
+
+test "shell sandbox has a read-only workspace, private tmp and isolated namespaces" {
+    provide { std.sys.Host } {
+        let net = std.sys.Fs.read_link("/proc/self/ns/net")?
+        let pid = std.sys.Fs.read_link("/proc/self/ns/pid")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let marker = tmp.join("host-only")?
+        std.sys.write_text(marker, "private")?
+        let script = "set -eu; test -r /work/package.blood; test ! -e /work/.git/HEAD; test ! -e /work/.toolchain/blood; test ! -e /etc/passwd; test ! -e '$marker'; test ! -w /work; test ! -w /usr; test ! -w /; touch /tmp/probe; readlink /proc/self/ns/net; readlink /proc/self/ns/pid"
+        let r = shell_exec(script, 5000, false)?
+        assert r.status == 0
+        assert r.output.contains("net:[") && !r.output.contains(net)
+        assert r.output.contains("pid:[") && !r.output.contains(pid)
+        assert shell_exec("test ! -e /tmp/probe", 5000, false)?.status == 0
+        assert shell_exec("printf x > '$marker'", 5000, false)?.status != 0
+        let bg = shell_exec("printf x > '$marker'", 1000, true)?
+        assert bg.output.starts_with("job: ")
+        std.sys.Clock.sleep(std.time.Duration { ns: 200000000 })
+        assert std.sys.Fs.read_text(marker)? == "private"
     }
 }

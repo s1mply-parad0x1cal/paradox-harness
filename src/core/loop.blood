@@ -28,7 +28,7 @@ pub fn decode_call(d: engine.Delta) -> Call fails { std.json.Bad, Problem } {
 }
 
 pub fn exchange(mut run: Run, model: str) -> Option<str>
-    needs { engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db }
+    needs { Changes, engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db }
     fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
     let reply = engine.EngineTransport.chat(request(run.context, model))?
     if reply.calls.is_empty() {
@@ -56,7 +56,7 @@ pub fn exchange(mut run: Run, model: str) -> Option<str>
     .None
 }
 
-pub fn replay_run(tape: str) -> str needs { std.sys.Fs, sql.Db, gate.ApprovalGate, Shell, Verifier, engine.Monitor }
+pub fn replay_run(tape: str) -> str needs { Changes, std.sys.Fs, sql.Db, gate.ApprovalGate, Shell, Verifier, engine.Monitor }
     fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
     ledger.init()?
     let run = Run { session: "replay", turn: 1, tier: .Tier0_PureSim, fs: overlay(), context: freeze() }
@@ -76,7 +76,7 @@ pub fn replay_run(tape: str) -> str needs { std.sys.Fs, sql.Db, gate.ApprovalGat
 
 pub fn simulate(tape: str, fault: bool) -> str
     fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
-    provide { sql.sqlite.Memory, gate.HeadlessFailClosedGate, NoShell, DisabledVerifier, engine.Silent, std.sys.Clock.Fixed } {
+    provide { sql.sqlite.Memory, gate.HeadlessFailClosedGate, NoChanges, NoShell, DisabledVerifier, engine.Silent, std.sys.Clock.Fixed } {
         if fault {
             provide { std.sim.SimDisk(), std.sys.SimFs } {
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1, space: 65536 })

@@ -25,9 +25,12 @@ blood build -o ./pdxh
 ./pdxh replay fixtures/inspect.sse
 ```
 
-Only the initial package fetch needs GitHub. Tests use a local Unix socket
-pair and bounded shell subprocesses. They require those OS permissions and
-never contact an inference server. Replay uses recorded SSE responses
+Only the initial package fetch needs GitHub. Native tests use a local Unix
+socket pair and exercise the real shell sandbox. They require Linux with
+unprivileged user namespaces enabled, a merged `/usr`, and
+[`bwrap`](https://manpages.debian.org/unstable/bubblewrap/bwrap.1.en.html)
+(tested with 0.13.1), util-linux `prlimit` and GNU `timeout` under `/usr/bin`.
+They never contact an inference server. Replay uses recorded SSE responses
 separated by a line containing `---`, a fresh in-memory database, a fixed
 clock and memory-backed files. The example produces six messages. Append
 `--fault` to inject a SimFs write failure at the first checkpoint.
@@ -78,8 +81,17 @@ are checked between SSE events. Allow up to twelve model requests per turn.
   Fuzzy mode allows trimmed whitespace on up to 32 unique whole lines.
   `fs_write` asks before replacing an existing file. Text files are limited
   to 1 MiB. Search uses regex and nested gitignore rules with a traversal
-  budget. Symlinks and parent traversal are rejected. Concurrent directory
-  replacement can race path checks. Use a trusted, isolated workspace.
+  budget.
+- Live filesystem operations start from an open workspace directory.
+  Each descent uses a directory descriptor and refuses symlinks, parent
+  traversal and device changes. File opens require a regular file with
+  one link. Commit and undo compare the current bytes with the ledger,
+  recheck parent and file identities, and publish from the same directory.
+  New files use exclusive creation. Replacements use atomic rename.
+- Use an isolated workspace without concurrent writers or bind mounts.
+  The final identity check and rename or unlink are separate operations.
+  A process with write access can still move an open directory or swap a
+  name in that interval. Same-device bind mounts can also expose other data.
 - `.pdxh/ledger.db` stores sessions, turns, receipts and file pre-images.
   Run `pdxh /undo SESSION [TURN]` from the same workspace. The default
   turn is 1. Undo checks the current contents and reverses committed file
@@ -89,11 +101,20 @@ are checked between SSE events. Allow up to twelve model requests per turn.
   Receipts are scrubbed using pattern matching. Large results have a
   middle section removed and the full raw text goes to
   `.pdxh/scratch/<call_id>.log` for ranged reads. Redaction is heuristic.
-- Shell approval grants an actual host shell. It can access files outside
-  the workspace and the network. Foreground commands use a process group,
-  a required 1–600000 ms deadline and a 1 MiB output cap. Background jobs
-  use GNU timeout, discard output and return a PID. The PID confirms launch
-  only. Run untrusted workloads inside an OS sandbox.
+- Foreground and background `shell_exec` calls require Bubblewrap, including
+  in `host` mode. Sandbox setup failure never falls back to a host shell.
+  Commands start in read-only `/work` with read-only `/usr`, a private
+  64 MiB `/tmp`, minimal `/dev`, separate PID and network namespaces,
+  dropped capabilities and a fixed environment. Use the file tools for edits.
+  The sandbox masks top-level `.pdxh`, `.git`, `.blood`, `.toolchain`,
+  `.aws`, `.codex` and `.agents`. Keep secrets and host Unix sockets
+  out of the visible tree. Read-only mounts still permit reading files
+  and connecting to exposed sockets.
+- The shell deadline is required and ranges from 1 to 600000 ms. Foreground
+  commands use a process group and a 1 MiB output cap. Background jobs
+  use GNU timeout, discard output and return a supervisor PID. The PID
+  confirms launch only. `prlimit` disables core dumps and limits address
+  space, open files, file size and process count.
 - `harness_ctl` supports `load_skill` by name, `prune_subtask` by tool-call
   ID, `undo_turn`, and `verify_subagent` with the verification task in
   `name`. The verifier makes one fresh, tool-free request and accepts only

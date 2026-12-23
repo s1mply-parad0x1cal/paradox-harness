@@ -21,7 +21,7 @@ data: [DONE]
 }
 
 test "read tier rejects writes and has no scratch spill" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, gate.HeadlessFailClosedGate, NoShell, DisabledVerifier } {
+    provide { std.sys.MemFs, sql.sqlite.Memory, gate.HeadlessFailClosedGate, SimChanges, NoShell, DisabledVerifier } {
         ledger.init()?
         ledger.begin("read", 1)?
         let run = Run { session: "read", turn: 1, tier: .Tier1_ReadOnly, fs: overlay(), context: freeze() }

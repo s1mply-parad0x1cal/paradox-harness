@@ -44,11 +44,6 @@ pub fn save(r: pdxh.gate.ToolReceipt, image: Image) needs { sql.Db } fails { sql
          sql.bool(image.existed), sql.bytes(image.original), sql.bytes(image.expected)])?
 }
 
-pub fn images(session: str, turn: i64) -> Vec<Image> needs { sql.Db } fails { sql.Error } {
-    sql.query_as<Image>("SELECT path,existed,original,expected FROM undo_blobs WHERE session=? AND turn=? ORDER BY seq DESC",
-        [sql.text(session), sql.int(turn)])?
-}
-
 pub fn pending(r: pdxh.gate.ToolReceipt) -> bool needs { sql.Db } fails { sql.Error } {
     let row = sql.query_opt<pdxh.gate.ToolReceipt>(
         "SELECT * FROM tool_receipts WHERE session=? AND turn=? AND call_id=? AND status=100",
@@ -64,7 +59,7 @@ pub fn finish(r: pdxh.gate.ToolReceipt, status: i64) needs { sql.Db } fails { sq
 }
 
 pub fn committed(session: str, turn: i64) -> Vec<Image> needs { sql.Db } fails { sql.Error } {
-    sql.query_as<Image>("SELECT u.path,u.existed,u.original,u.expected FROM undo_blobs u JOIN tool_receipts r ON r.session=u.session AND r.turn=u.turn AND r.call_id=u.call_id WHERE u.session=? AND u.turn=? AND r.status=0 ORDER BY u.seq DESC",
+    sql.query_as<Image>("SELECT u.path,u.existed,u.original,u.expected FROM undo_blobs u JOIN tool_receipts r ON r.session=u.session AND r.turn=u.turn AND r.call_id=u.call_id AND r.target=u.path WHERE u.session=? AND u.turn=? AND r.status=0 AND r.tool IN ('fs_edit','fs_write') ORDER BY u.seq DESC",
         [sql.text(session), sql.int(turn)])?
 }
 
@@ -83,4 +78,9 @@ pub fn observed(r: pdxh.gate.ToolReceipt, tag: str) -> bool needs { sql.Db } fai
         [sql.text(r.session), sql.text(r.target)])?
     if prior is .Some(row) { return row.output.starts_with("stamp: $tag\n") }
     false
+}
+
+pub fn staged(r: pdxh.gate.ToolReceipt) -> Image needs { sql.Db } fails { sql.Error } {
+    sql.query_one<Image>("SELECT path,existed,original,expected FROM undo_blobs WHERE session=? AND turn=? AND call_id=? AND path=?",
+        [sql.text(r.session), sql.int(r.turn), sql.text(r.call_id), sql.text(r.target)])?
 }
