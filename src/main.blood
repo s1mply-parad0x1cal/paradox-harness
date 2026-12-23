@@ -4,21 +4,37 @@ pub fn banner() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("pdxh (paradox-harness)\n")?
 }
 
+// A direct worker may choose an ephemeral port. Never fall back to the
+// shared router when the caller supplied an invalid override.
+pub fn engine_port(value: Option<str>) -> u16 fails { Problem } {
+    let .Some(raw) = value else { return 18080 }
+    let port = std.num.parse_u64(raw) ?? 0
+    if port == 0 || port > 65535 || "$port" != raw { fail .Invalid }
+    port.to_u16()
+}
+
 pub fn main()
     fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.is_empty() { banner()?; return }
+        if args[0] == "__sandbox_init" {
+            provide { std.os.Libc, LinuxFs, SandboxSys } { sandbox_init(args) }
+            return
+        }
         if args[0] == "replay" && (args.len() == 2 || (args.len() == 3 && args[2] == "--fault")) {
             let tape = std.sys.Fs.read_text(args[1])?
             if tape.len() > 8388608 { fail .TooLarge }
             std.sys.Stdio.write_out(simulate(tape, args.len() == 3)?)?
             return
         }
-        provide { std.os.Libc, WorkspaceFs("."), WorkspaceChanges(".") } {
+        provide { std.os.Libc, LinuxFs, SandboxSys, WorkspaceFs("."), WorkspaceChanges(".") } {
+            if args[0] == "--worktree" { worktree(args)?; return }
             if args[0] == "/undo" && (args.len() == 2 || args.len() == 3) {
-                prepare()?
+                let lock = lock_workspace()?
+                defer std.sys.Fs.close_quiet(move lock)
                 provide { sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
+                    open_ledger()?
                     let turn = if args.len() == 3 { std.num.parse_i64(args[2]) ?? 0 } else { 1 }
                     if turn <= 0 { fail Problem.Invalid }
                     undo_turn(args[1], turn)?
@@ -37,19 +53,21 @@ pub fn main()
             let prompt = if smoke {
                 "Use three tools in order. First fs_read value.txt. Then fs_edit value.txt using the exact returned stamp, old red and replacement green, preserving the newline. Then shell_exec with command exactly grep -qx green value.txt and timeout_ms 5000. Do not use other tools. Report the exit code."
             } else { args[2].clone() }
+            let port = engine_port(std.sys.Env.var("PDXH_ENGINE_PORT"))?
             let verbose = std.sys.Env.var("PDXH_VERBOSE") == .Some("1")
             if mode == "read" {
                 provide { sql.sqlite.Memory, LiveMonitor(verbose, mode == "chat"), http.LiteralLookup, http.TlsNone,
-                    engine.Loopback(18080), NoShell, ReadOnlyVerifier(model), gate.HeadlessFailClosedGate } {
+                    engine.Loopback(port), NoShell, ReadOnlyVerifier(model), gate.HeadlessFailClosedGate } {
                     ledger.init()?
                     live(model, prompt, mode)?
                 }
                 return
             }
-            prepare()?
+            let lock = lock_workspace()?
+            defer std.sys.Fs.close_quiet(move lock)
             provide { sql.sqlite.Open(".pdxh/ledger.db", .{}), LiveMonitor(verbose, mode == "chat"), http.LiteralLookup, http.TlsNone,
-                engine.Loopback(18080), PosixShell, ReadOnlyVerifier(model) } {
-                ledger.init()?
+                engine.Loopback(port), PosixShell, ReadOnlyVerifier(model) } {
+                open_ledger()?
                 if smoke {
                     provide { SmokeApproval } { live(model, prompt, mode)? }
                 } else if mode == "socket" {

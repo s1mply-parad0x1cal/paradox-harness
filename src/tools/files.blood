@@ -7,7 +7,9 @@ pub fn relative(path: str) -> bool {
     if path.len() > 1024 || path.contains("\0") || path.contains("\\") { return false }
     for part in path.split("/") {
         if part == "" || part == "." || part == ".." || part == ".git" || part == ".blood" ||
-            part == ".pdxh" || part == ".toolchain" { return false }
+            part.starts_with(".pdxh") || part == ".toolchain" ||
+            part == ".aws" || part == ".codex" || part == ".agents" || part == ".ssh" ||
+            part.starts_with(".env") { return false }
     }
     !path.is_empty()
 }

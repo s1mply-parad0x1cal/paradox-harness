@@ -1,0 +1,57 @@
+namespace pdxh
+
+// Git is reached only by the operator's --worktree flag. No model text
+// becomes a Git option. Work from a detached HEAD in a trusted checkout.
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process }
+    fails { std.sys.IoError, Problem } {
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = 120000000000
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"])
+    cmd.args = ["--no-pager", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+    cmd.args.append_cloned(args)
+    let out = std.sys.run_bytes(cmd, 65536)?
+    if out.truncated || out.status != .Code(0) { fail .Conflict }
+    std.text.from_utf8_slice(out.stdout) ?? ""
+}
+
+pub fn worktree(args: Vec<str>) needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, LinuxFs
+} fails { std.sys.IoError, Problem } {
+    let modes: Vec<str> = ["run", "chat", "dry", "socket", "host", "headless"]
+    if args.len() != 4 || !modes.contains(args[1]) { fail .Invalid }
+    let port = engine_port(std.sys.Env.var("PDXH_ENGINE_PORT"))?
+    if !git(".", ["rev-parse", "--show-prefix"])?.trim().is_empty() ||
+        !git(".", ["ls-tree", "HEAD", "--", ".pdxh"])?.is_empty() { fail .Outside }
+    let lock = lock_workspace()?
+    defer std.sys.Fs.close_quiet(move lock)
+    for base in [".pdxh/worktrees", ".pdxh/results"] {
+        if !std.sys.Fs.exists(base)? { std.sys.Fs.create_dir_mode(base, 448)? }
+        let _ = std.sys.Fs.list(base)?
+    }
+    let id = "s${std.sys.Clock.now()}"
+    let path = ".pdxh/worktrees/$id"
+    if std.sys.Fs.exists(path)? || std.sys.Fs.exists(".pdxh/results/$id")? { fail .Conflict }
+    let _ = git(".", ["worktree", "add", "--detach", path.clone(), "HEAD"])?
+    std.sys.Stdio.eprintln("isolated workspace $path")
+    let cmd = std.sys.command("/proc/self/exe")
+    cmd.cwd = path.clone()
+    cmd.args = [args[1].clone(), args[2].clone(), args[3].clone()]
+    let mode = std.sys.Env.var("PDXH_SANDBOX_FS") ?? "overlay"
+    let verbose = std.sys.Env.var("PDXH_VERBOSE") ?? "0"
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "PDXH_WORKTREE_SESSION=$id", "PDXH_VERBOSE=$verbose",
+        "PDXH_ENGINE_PORT=$port", "PDXH_SANDBOX_FS=$mode"])
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit,
+        own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, opts)?
+    let status = std.sys.IoChild.wait(move child)?
+    // Preserve the isolated ledger and a binary patch before cleanup. Leave
+    // the checkout for inspection if exporting the changes fails.
+    let _ = git(path, ["add", "--intent-to-add", "--all", "--", ".", ":(exclude).pdxh"])?
+    let _ = git(path, ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--output=.pdxh/changes.patch", "HEAD", "--", ".", ":(exclude).pdxh"])?
+    archive_worktree(id)?
+    std.sys.Stdio.eprintln("worktree results .pdxh/results/$id")
+    let _ = git(".", ["worktree", "remove", "--force", path.clone()])?
+    if status != .Code(0) { fail .Conflict }
+}

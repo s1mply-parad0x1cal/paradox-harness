@@ -1,99 +1,78 @@
 namespace pdxh
 
-pub struct ShellResult { pub status: i64, pub output: str }
-pub service Shell {
-    fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError }
+pub extern service SandboxSys {
+    fn memory(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
+    fn seal(fd: i32, ...op: i32, bits: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn unshare(flags: i32) -> i32 fails { std.os.Errno } = "unshare"
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    fn quit(code: i32) = "_exit"
+    fn wait(pid: i32, @ptr mut status: [i32], flags: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn pidfd(pid: i32, flags: u32) -> i32 fails { std.os.Errno } = "pidfd_open"
+    fn send(fd: i32, sig: i32, info: u64, flags: u32) -> i32 fails { std.os.Errno } = "pidfd_send_signal"
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn poll(@ptr mut events: [i32], n: u64, ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn limit(resource: i32, @ptr limits: [u64]) -> i32 fails { std.os.Errno } = "setrlimit"
+    fn control(op: i32, ...a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
+    fn mount(src: std.ffi.CStr, dest: std.ffi.CStr, kind: std.ffi.CStr, flags: u64, options: std.ffi.CStr) -> i32 fails { std.os.Errno } = "mount"
+    fn detach(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "umount2"
+    fn pivot(n: i64, ...new_root: std.ffi.CStr, old: std.ffi.CStr) -> i64 fails { std.os.Errno } = "syscall"
+    fn cd(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir"
+    fn mode(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn close_range(first: u32, last: u32, flags: i32) -> i32 fails { std.os.Errno } = "close_range"
+    fn exec(path: std.ffi.CStr, @ptr args: [u64], @ptr env: [u64]) -> i32 fails { std.os.Errno } = "execve"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn write_program(fd: i32, @ptr data: [u64], length: u64) -> i64 fails { std.os.Errno } = "write"
+    fn map(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn unmap(addr: u64, len: u64) -> i32 = "munmap"
+    fn seccomp(op: i32, ...mode: u64, @ptr prog: [u64], c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
 }
 
-pub layer NoShell: Shell {
-    fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError } {
-        let _ = command
-        let _ = timeout_ms
-        let _ = background
-        fail std.sys.io(.Denied, "shell")
-    }
-}
-
-pub layer PosixShell: Shell needs { std.sys.Process, std.sys.Fs } {
-    fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError } {
-        shell_exec(command, timeout_ms, background)?
-    }
-}
-
-// The command is a single argv element after the option terminator. Nothing
-// interprets model text until Bubblewrap has installed every isolation rule.
-priv fn sandbox(command: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let args: Vec<str> = [
-        "--unshare-all", "--unshare-user", "--disable-userns", "--new-session",
-        "--die-with-parent", "--cap-drop", "ALL", "--clearenv",
-        "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LC_ALL", "C",
-        "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp",
-        "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
-        "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
-        "--dev", "/dev", "--proc", "/proc", "--size", "67108864", "--tmpfs", "/tmp",
-        "--ro-bind", ".", "/work",
+// Classic BPF sock_filter is { u16 code, u8 jt, u8 jf, u32 k } on Linux x86-64.
+// Validate AUDIT_ARCH first. Reject every syscall outside the native list,
+// including the x32 ABI, sockets, mount, ptrace, unshare and io_uring.
+priv fn filter() needs { SandboxSys, std.os.Libc } fails { std.os.Errno } {
+    let program: Vec<u64> = [
+        0x0000000400000020, 0xc000003e00010015, 0x8000000000000006,
+        0x0000000000000020,
+        // clone3 -> ENOSYS for libc fallback. Restrict clone namespace flags.
+        0x000001b301000015, 0x0005002600000006,
+        0x0000003804000015, 0x0000001000000020, 0x7e02000001000045,
+        0x0005000100000006, 0x7fff000000000006,
     ]
-    for name in [".pdxh", ".git", ".blood", ".toolchain", ".aws", ".codex", ".agents"] {
-        if !std.sys.Fs.exists(name)? { continue }
-        let meta = std.sys.Fs.lstat(name)?
-        if meta.kind == .Dir {
-            args.append_cloned(["--tmpfs", "/work/$name", "--remount-ro", "/work/$name"])
-        } else if meta.kind == .File {
-            args.append_cloned(["--ro-bind", "/dev/null", "/work/$name"])
-        } else { fail std.sys.io(.Denied, name) }
+    let allowed: Vec<u64> = [
+        0, 1, 19, 20, 17, 18, 295, 296, 8, 3, 436, // read write readv writev pread64 pwrite64 preadv pwritev lseek close close_range
+        2, 257, 437, 85, 21, 269, 439, 4, 6, 5, 262, 332, // open openat openat2 creat access faccessat faccessat2 stat lstat fstat newfstatat statx
+        137, 138, 78, 217, 89, 267, 79, 80, 81, // statfs fstatfs getdents getdents64 readlink readlinkat getcwd chdir fchdir
+        32, 33, 292, 72, 73, 16, 22, 293, 7, 271, 23, 270, 213, // dup dup2 dup3 fcntl flock ioctl pipe pipe2 poll ppoll select pselect6 epoll_create
+        291, 233, 232, 281, 290, 40, 275, 326, // epoll_create1 epoll_ctl epoll_wait epoll_pwait eventfd2 sendfile splice copy_file_range
+        9, 11, 10, 28, 12, 25, 26, 27, 158, // mmap munmap mprotect madvise brk mremap msync mincore arch_prctl
+        59, 60, 231, 57, 58, 61, 247, 218, 273, // execve exit exit_group fork vfork wait4 waitid set_tid_address set_robust_list
+        274, 334, 202, 449, 24, 204, 309, // get_robust_list rseq futex futex_waitv sched_yield sched_getaffinity getcpu
+        13, 14, 15, 130, 128, 127, // rt_sigaction rt_sigprocmask rt_sigreturn rt_sigsuspend rt_sigtimedwait rt_sigpending
+        131, 62, 200, 234, 39, 186, 110, 121, 111, 124, 109, 112, // sigaltstack kill tkill tgkill getpid gettid getppid getpgid getpgrp getsid setpgid setsid
+        102, 104, 107, 108, 118, 120, 115, 97, 160, 302, // getuid getgid geteuid getegid getresuid getresgid getgroups getrlimit setrlimit prlimit64
+        98, 95, 63, 99, 318, 157, 125, // getrusage umask uname sysinfo getrandom prctl capget
+        201, 100, 96, 228, 229, 230, 35, 37, // time times gettimeofday clock_gettime clock_getres clock_nanosleep nanosleep alarm
+        36, 38, 222, 226, 223, 224, // getitimer setitimer timer_create timer_delete timer_settime timer_gettime
+        83, 258, 84, 87, 263, 82, 264, 316, 86, 265, 88, 266, // mkdir mkdirat rmdir unlink unlinkat rename renameat renameat2 link linkat symlink symlinkat
+        90, 91, 268, 132, 235, 280, 76, 77, 74, 75, 285, // chmod fchmod fchmodat utime utimes utimensat truncate ftruncate fsync fdatasync fallocate
+        191, 192, 193, 194, 195, 196, // getxattr lgetxattr fgetxattr listxattr llistxattr flistxattr
+    ]
+    for nr in allowed {
+        program.push((nr << 32) | 0x01000015)
+        program.push(0x7fff000000000006)
     }
-    args.append_cloned(["--chdir", "/work", "--remount-ro", "/", "--",
-        "/usr/bin/prlimit", "--core=0", "--nofile=512", "--fsize=67108864",
-        "--as=2147483648", "--nproc=1024", "--", "/bin/sh", "-c", command.clone()])
-    move args
-}
-
-// Blood's run_bytes selects SpawnGroup.OwnGroup for every nonzero timeout.
-// Detached jobs use a separate GNU timeout supervisor so the deadline outlives pdxh.
-pub fn shell_exec(command: str, timeout_ms: u64, background: bool) -> ShellResult
-    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
-    if timeout_ms == 0 || timeout_ms > 600000 || command.is_empty() || command.len() > 16384 ||
-        command.contains("\0") { fail std.sys.io(.Invalid, "shell") }
-    let cmd = std.sys.command("/usr/bin/bwrap")
-    let args = sandbox(command)?
-    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
-    if background {
-        let millis = 1000 + timeout_ms % 1000
-        let digits = "$millis"
-        let seconds = "${timeout_ms / 1000}.${digits[1..4]}s"
-        cmd.program = "/usr/bin/timeout"
-        cmd.args = ["--kill-after=1s", seconds, "/usr/bin/bwrap"]
-        cmd.args.append_cloned(args)
-        let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null,
-            own_group: false, reset_sigpipe: true, detached: true }
-        let child = std.sys.spawn_io(cmd, opts)?
-        let pid = match move std.sys.IoChild.detach(move child) {
-            .Ok(value) => value,
-            .Err(err) => {
-                let std.sys.IoDetachError { child: owned, error } = move err
-                std.sys.IoChild.abort(move owned)
-                fail error
-            },
-        }
-        return ShellResult { status: 0, output: "job: $pid" }
-    }
-    cmd.args = move args
-    cmd.timeout_ns = timeout_ms * 1000000
-    let out = try { std.sys.run_bytes(cmd, 1048576)? } catch {
-        std.sys.IoError { kind, path } => {
-            if kind == .TimedOut { return ShellResult { status: 124, output: "timeout" } }
-            fail std.sys.io(kind, path)
-        }
-    }
-    if out.truncated { return ShellResult { status: 125, output: "output limit exceeded" } }
-    let status = match out.status {
-        .Code(code) => code.to_i64(),
-        .Signal(number) => 128 + number.to_i64(),
-        .Unknown => 125,
-    }
-    let stdout = std.text.from_utf8_slice(out.stdout) ?? "[binary stdout]"
-    let stderr = std.text.from_utf8_slice(out.stderr) ?? "[binary stderr]"
-    ShellResult { status, output: "exit: $status\n$stdout$stderr" }
+    program.push(0x0005000100000006)
+    let len = program.len() * 8
+    let raw = SandboxSys.memory(c"pdxh-filter", 3)?
+    let fd = std.os.from_raw(raw)
+    defer std.os.close_quiet(move fd)
+    if SandboxSys.write_program(raw, program, len)? != len.to_i64() { fail std.os.Errno { code: 5 } }
+    let _ = SandboxSys.seal(raw, 1033, 15)?
+    let ptr = SandboxSys.map(0, len, 1, 2, raw, 0)
+    if ptr == std.u64.MAX { fail std.os.Errno { code: 12 } }
+    defer { let _ = SandboxSys.unmap(ptr, len) }
+    let _ = SandboxSys.seccomp(22, 2, [program.len(), ptr], 0, 0)?
 }
 
 namespace pdxh.gate
@@ -160,6 +139,30 @@ pub layer SocketApprovalGate: ApprovalGate needs { std.sys.Net, std.sys.Unix, st
 
 namespace pdxh
 
+// Linux openat2(2). The kernel enforces the complete lookup, including
+// same-device bind mounts which cannot be distinguished by st_dev.
+pub shareable extern service LinuxFs {
+    fn lease(fd: i32, ...op: i32, arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn statx(dir: i32, path: std.ffi.CStr, flags: i32, mask: u32, @ptr mut result: [u64]) -> i32 fails { std.os.Errno } = "statx"
+    fn link(fd: i32, src: std.ffi.CStr, dest: i32, name: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "linkat"
+    fn openat2(nr: i64, ...dir: i64, path: std.ffi.CStr, @ptr how: [u64], size: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn rename(dir: i32, src: std.ffi.CStr, dest_dir: i32, dest: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameat2"
+}
+
+priv fn beneath(dir: std.os.DirFd, name: str, flags: i32, mode: u32) -> i32 needs { LinuxFs } fails { std.os.Errno } {
+    // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV
+    let how: Vec<u64> = [(flags | std.os.O_CLOEXEC).to_u64(),
+        if (flags & (std.os.O_CREAT | 0x400000)) == 0 { 0 } else { mode.to_u64() }, 13]
+    provide { std.mem.Arena } {
+        let .Ok(path) = try std.ffi.CStr.from_str(name) else { fail std.os.Errno { code: std.os.EINVAL } }
+        LinuxFs.openat2(437, dir.raw_fd().to_i64(), path, how, 24)?.to_i32()
+    }
+}
+
+priv fn beneath_dir(dir: std.os.DirFd, name: str) -> std.os.DirFd needs { std.os.Libc, LinuxFs } fails { std.os.Errno } {
+    std.os.DirFd.from_raw(beneath(dir, name, std.os.o_directory(), 0)?)
+}
+
 // Only pass single components to *at. Keep the directory alive until the
 // operation finishes, even if another process renames an ancestor.
 priv fn components(path: str) -> Vec<str> fails { std.sys.IoError } {
@@ -178,13 +181,13 @@ priv fn root_dir(base: str) -> std.os.DirFd needs { std.os.Libc } fails { std.sy
 }
 
 priv fn descend(root: std.os.DirFd, parts: Vec<str>, count: u64) -> std.os.DirFd
-    needs { std.os.Libc } fails { std.sys.IoError } {
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     let device = leaf_stat(root, ".")?.dev
     let dir = try { root.open_dir_at_nofollow(".")? } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, "."),
     }
     for i in 0..count {
-        let next = try { dir.open_dir_at_nofollow(parts[i])? } catch {
+        let next = try { beneath_dir(dir, parts[i])? } catch {
             std.os.Errno { code } => {
                 std.os.DirFd.close_quiet(move dir)
                 fail std.sys.io_of(code, parts[i])
@@ -209,13 +212,13 @@ priv fn descend(root: std.os.DirFd, parts: Vec<str>, count: u64) -> std.os.DirFd
 }
 
 priv fn directory(root: std.os.DirFd, path: str) -> std.os.DirFd
-    needs { std.os.Libc } fails { std.sys.IoError } {
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     let parts: Vec<str> = if path == "." { [] } else { components(path)? }
     descend(root, parts, parts.len())?
 }
 
 priv fn leaf_stat(dir: std.os.DirFd, name: str) -> std.sys.Stat
-    needs { std.os.Libc } fails { std.sys.IoError } {
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     let st = try { dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, name),
     }
@@ -225,7 +228,7 @@ priv fn leaf_stat(dir: std.os.DirFd, name: str) -> std.sys.Stat
 }
 
 priv fn pinned_stat(root: std.os.DirFd, path: str) -> std.sys.Stat
-    needs { std.os.Libc } fails { std.sys.IoError } {
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     if path == "." { return leaf_stat(root, ".")? }
     let parts = components(path)?
     let dir = descend(root, parts, parts.len() - 1)?
@@ -234,11 +237,11 @@ priv fn pinned_stat(root: std.os.DirFd, path: str) -> std.sys.Stat
 }
 
 priv fn open_regular(dir: std.os.DirFd, leaf: str, how: std.sys.OpenHow, mode: u32) -> std.os.Fd
-    needs { std.os.Libc } fails { std.sys.IoError } {
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     let flags = std.sys.open_flags(how) | std.os.o_nofollow() | std.os.O_NONBLOCK
     // Never truncate a file before validating the opened inode.
     if (flags & std.os.O_TRUNC) != 0 { fail std.sys.io(.Denied, leaf) }
-    let fd = try { dir.open_at_bytes(leaf, flags, mode)? } catch {
+    let fd = try { std.os.from_raw(beneath(dir, leaf, flags, mode)?) } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, leaf),
     }
     errdefer std.os.close_quiet(move fd)
@@ -253,11 +256,20 @@ priv fn open_regular(dir: std.os.DirFd, leaf: str, how: std.sys.OpenHow, mode: u
 }
 
 priv fn pinned_open(root: std.os.DirFd, path: str, how: std.sys.OpenHow, mode: u32) -> std.os.Fd
-    needs { std.os.Libc } fails { std.sys.IoError } {
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     let parts = components(path)?
     let dir = descend(root, parts, parts.len() - 1)?
     defer std.os.DirFd.close_quiet(move dir)
-    open_regular(dir, parts[parts.len() - 1], how, mode)?
+    let fd = open_regular(root, path, how, mode)?
+    errdefer std.os.close_quiet(move fd)
+    confirm_parent(root, dir, parts)?
+    let actual = try { std.sys.stat_meta(fd.fstat()?) } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    if actual.file_id().is_none() || actual.file_id() != leaf_stat(dir, parts[parts.len()-1])?.file_id() {
+        fail std.sys.io(.Denied, path)
+    }
+    move fd
 }
 
 priv fn read_fd(fd: std.os.Fd, path: str, max: u64) -> Vec<u8>
@@ -271,25 +283,30 @@ priv fn read_fd(fd: std.os.Fd, path: str, max: u64) -> Vec<u8>
 }
 
 priv fn pinned_read(root: std.os.DirFd, path: str) -> Vec<u8>
-    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { std.sys.IoError } {
     let fd = pinned_open(root, path, .Read, 0)?
     defer std.os.close_quiet(move fd)
     read_fd(fd, path, if path.starts_with(".pdxh/scratch/") { 16777216 } else { 1048576 })?
 }
 
 priv fn pinned_list(root: std.os.DirFd, path: str) -> Vec<std.sys.DirEntry>
-    needs { std.os.Libc } fails { std.sys.IoError } {
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     let dir = directory(root, path)?
     defer std.os.DirFd.close_quiet(move dir)
     let entries = try { dir.list_dir()? } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    if path != "." {
+        let parts = components(path)?
+        parts.push(".")
+        confirm_parent(root, dir, parts)?
     }
     entries.sort_by { a, b => a.name.cmp(b.name) }
     move entries
 }
 
 priv fn pinned_mkdir(root: std.os.DirFd, path: str, mode: u32)
-    needs { std.os.Libc } fails { std.sys.IoError } {
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     let parts = components(path)?
     let dir = descend(root, parts, parts.len() - 1)?
     defer std.os.DirFd.close_quiet(move dir)
@@ -298,58 +315,186 @@ priv fn pinned_mkdir(root: std.os.DirFd, path: str, mode: u32)
     }
 }
 
-priv fn pinned_remove(root: std.os.DirFd, path: str)
+priv fn rename_checked(src: std.os.DirFd, from_name: str, dest: std.os.DirFd, to_name: str, replace: bool)
+    needs { LinuxFs } fails { std.sys.IoError } {
+    provide { std.mem.Arena } {
+        try {
+            let a = std.ffi.CStr.from_str(from_name)?
+            let b = std.ffi.CStr.from_str(to_name)?
+            // Only verified replacements may clobber a destination.
+            let _ = LinuxFs.rename(src.raw_fd(), a, dest.raw_fd(), b, if replace { 0 } else { 1 })?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, to_name),
+            std.Malformed { .. } => fail std.sys.io(.Invalid, to_name),
+        }
+    }
+}
+
+// Rename changes ctime. Require all other metadata, including identity, to
+// match. leaf_stat also rejects newly introduced hard links.
+priv fn matches_entry(dir: std.os.DirFd, name: str, old: std.sys.Stat) -> bool needs { std.os.Libc, LinuxFs } {
+    let .Ok(now) = try leaf_stat(dir, name) else { return false }
+    old.file_id().is_some() && now.file_id() == old.file_id() && now.kind == .File &&
+        now.mode == old.mode && now.modified == old.modified && now.len == old.len
+}
+
+priv fn unlink_known(root: std.os.DirFd, name: str, old: std.sys.Stat)
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    if !matches_entry(root, name, old) { fail std.sys.io(.Denied, name) }
+    try { root.unlink_at(name, 0)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, name),
+    }
+}
+
+// A lease-break notification must never terminate the harness. Request
+// SIGURG (ignored by default) before acquiring and check F_GETLEASE just
+// before publication. EAGAIN means an active writer and is never a fallback.
+priv fn acquire_lease(fd: i32) -> bool needs { LinuxFs } fails { std.sys.IoError } {
+    try {
+        let _ = LinuxFs.lease(fd, 10, 23)?
+        let _ = LinuxFs.lease(fd, 1024, 0)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            if code == 95 || code == 22 || code == 38 || code == 1 { return false }
+            fail std.sys.io_of(code, "read lease")
+        },
+    }
+}
+
+priv fn metadata_at(fd: i32, name: str) -> Vec<u64> needs { LinuxFs } fails { std.sys.IoError } {
+    let data = Vec.filled<u64>(32, 0)
+    provide { std.mem.Arena } {
+        let .Ok(path) = try std.ffi.CStr.from_str(name) else { fail std.sys.io(.Invalid, name) }
+        try {
+            // STATX_BASIC_STATS without atime. Never follow a replaced link.
+            let _ = LinuxFs.statx(fd, path, 0x1100, 0x7df, mut data)?
+        } catch { std.os.Errno { code } => fail std.sys.io_of(code, name) }
+    }
+    // The kernel may return atime even if it wasn't requested.
+    data[8] = 0
+    data[9] = 0
+    move data
+}
+
+// The target must still be the verified single-link file. Read through
+// the leased descriptor, not a second lookup. No speculative exchange.
+priv fn replace_verified(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>,
+    stage: std.os.DirFd, temp: str, old: std.sys.Stat, before: Option<Vec<u8>>, replacement: Option<std.sys.Stat>)
+    needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { std.sys.IoError } {
+    let leaf = parts[parts.len() - 1]
+    let fd = pinned_open(root, std.text.join(parts, "/"), .Read, 0)?
+    defer std.os.close_quiet(move fd)
+    let raw = fd.borrow().raw_fd()
+    let leased = acquire_lease(raw)?
+    let identity = metadata_at(raw, "")?
+    if std.sys.Fs.stat_fd(fd)? != old { fail std.sys.io(.Denied, leaf) }
+    if before is .Some(bytes) {
+        let actual = read_fd(fd, leaf, 1048576)?
+        if ledger.digest(actual) != ledger.digest(bytes) { fail std.sys.io(.Denied, leaf) }
+    }
+    confirm_parent(root, dir, parts)?
+    if leaf_stat(dir, leaf)? != old || metadata_at(dir.raw_fd(), leaf)? != identity {
+        fail std.sys.io(.Denied, leaf)
+    }
+    if leased && (LinuxFs.lease(raw, 1025, 0) ?? -1) != 0 { fail std.sys.io(.Denied, leaf) }
+    if replacement is .Some(staged) {
+        if leaf_stat(stage, temp)? != staged { fail std.sys.io(.Denied, temp) }
+        rename_checked(stage, temp, dir, leaf, true)?
+    } else { rename_checked(dir, leaf, stage, temp, false)? }
+}
+
+priv fn retire(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>, old: std.sys.Stat, before: Option<Vec<u8>>)
+    needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { std.sys.IoError } {
+    let stage = directory(root, ".pdxh/stage")?
+    defer std.os.DirFd.close_quiet(move stage)
+    let (pid, nonce) = std.sys.Fs.temp_seed(parts[parts.len() - 1])
+    let temp = "publish-$pid-$nonce.tmp"
+    replace_verified(root, dir, parts, stage, temp, old, before, .None)?
+    unlink_known(stage, temp, old)?
+    sync_pair(stage, dir)?
+}
+
+priv fn sync_pair(root: std.os.DirFd, dir: std.os.DirFd)
     needs { std.os.Libc } fails { std.sys.IoError } {
+    try { dir.sync()?; root.sync()? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "sync"),
+    }
+}
+
+priv fn pinned_remove(root: std.os.DirFd, path: str)
+    needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { std.sys.IoError } {
     let parts = components(path)?
     let dir = descend(root, parts, parts.len() - 1)?
     defer std.os.DirFd.close_quiet(move dir)
     let leaf = parts[parts.len() - 1]
-    if leaf_stat(dir, leaf)?.kind != .File { fail std.sys.io(.Denied, path) }
-    try { dir.unlink_at(leaf, 0)? } catch {
+    let old = leaf_stat(dir, leaf)?
+    if old.kind != .File { fail std.sys.io(.Denied, path) }
+    if path.starts_with(".pdxh/") { unlink_known(dir, leaf, old)? }
+    else { retire(root, dir, parts, old, .None)? }
+}
+
+// Resolve the parent in one kernel lookup, rooted at the original workspace.
+priv fn confirm_parent(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>)
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let parents = parts.clone()
+    let _ = parents.pop() ?? ""
+    let path = if parents.is_empty() { "." } else { std.text.join(parents, "/") }
+    let fresh = try { beneath_dir(root, path)? } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, path),
     }
-}
-
-priv fn cleanup_temp(dir: std.os.DirFd, leaf: str) needs { std.os.Libc } {
-    // Preserve the original publication error. Never retry a failed unlink by path.
-    let _ = (try dir.unlink_at(leaf, 0)).is_ok()
-}
-
-// After potentially slow reads or syncs, also verify that the pinned parent
-// is still the one reachable from the root. Mutation still uses the original fd.
-priv fn confirm_parent(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>)
-    needs { std.os.Libc } fails { std.sys.IoError } {
-    let fresh = descend(root, parts, parts.len() - 1)?
     defer std.os.DirFd.close_quiet(move fresh)
     let id = leaf_stat(dir, ".")?.file_id()
     if id.is_none() || id != leaf_stat(fresh, ".")?.file_id() { fail std.sys.io(.Denied, "parent changed") }
 }
 
-// Compare the opened inode and contents in the same directory used for
-// publication. A new file uses linkat (exclusive), never a clobbering rename.
-priv fn publish(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>, data: Vec<u8>, previous: Option<std.sys.Stat>)
-    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+// Prefer O_TMPFILE. On filesystems that cannot link the anonymous
+// inode, use exclusive creation in the same private stage directory.
+priv fn create_stage(stage: std.os.DirFd, temp: str) -> std.os.Fd
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let flags = 0x410000 | std.os.O_WRONLY
+    if (try beneath(stage, ".", flags, 384)) is .Ok(raw) {
+        let fd = std.os.from_raw(raw)
+        provide { std.mem.Arena } {
+            if (try std.ffi.CStr.from_str(temp)) is .Ok(name) {
+                if (try LinuxFs.link(raw, c"", stage.raw_fd(), name, 0x1000)).is_ok() { return move fd }
+            }
+        }
+        std.os.close_quiet(move fd)
+    }
+    open_regular(stage, temp, .CreateNew, 384)?
+}
+
+priv fn publish(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>, data: Vec<u8>, previous: Option<std.sys.Stat>, before: Option<Vec<u8>>)
+    needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { std.sys.IoError } {
     let leaf = parts[parts.len() - 1]
-    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
-    let temp = ".pdxh-$pid-$nonce.tmp"
     confirm_parent(root, dir, parts)?
-    let fd = open_regular(dir, temp, .CreateNew, 384)?
+    let stage = directory(root, ".pdxh/stage")?
+    defer std.os.DirFd.close_quiet(move stage)
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    let temp = "publish-$pid-$nonce.tmp"
+    let fd = create_stage(stage, temp)?
     defer std.os.close_quiet(move fd)
-    errdefer cleanup_temp(dir, temp)
+    errdefer {
+        if (try std.sys.Fs.stat_fd(fd)) is .Ok(ours) {
+            let _ = (try unlink_known(stage, temp, ours)).is_ok()
+        }
+    }
     try {
         std.os.write_all(fd, data)?
         if previous is .Some(old) { std.os.fchmod(fd.borrow().raw_fd(), (old.mode & 511).to_u32())? }
         std.os.sync(fd)?
+        let staged = std.sys.stat_meta(fd.fstat()?)
         confirm_parent(root, dir, parts)?
-        if std.sys.stat_meta(fd.fstat()?) != leaf_stat(dir, temp)? { fail std.sys.io(.Denied, temp) }
+        if staged != leaf_stat(stage, temp)? { fail std.sys.io(.Denied, temp) }
         if previous is .Some(old) {
-            if leaf_stat(dir, leaf)? != old { fail std.sys.io(.Denied, leaf) }
-            dir.rename_at_bytes(temp, dir, leaf)?
+            replace_verified(root, dir, parts, stage, temp, old, before, .Some(staged))?
         } else {
-            dir.link_at_bytes(temp, dir, leaf, 0)?
-            dir.unlink_at(temp, 0)?
+            rename_checked(stage, temp, dir, leaf, false)?
         }
-        dir.sync()?
+        if !matches_entry(dir, leaf, staged) { fail std.sys.io(.Denied, leaf) }
+        confirm_parent(root, dir, parts)?
+        sync_pair(stage, dir)?
     } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, leaf),
         _ => ?
@@ -357,17 +502,17 @@ priv fn publish(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>, data: Ve
 }
 
 priv fn pinned_apply(root: std.os.DirFd, img: ledger.Image, undo: bool)
-    needs { std.os.Libc, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { Problem, std.sys.IoError } {
     if !relative(img.path) { fail .Outside }
     let parts = components(img.path)?
     let dir = descend(root, parts, parts.len() - 1)?
     defer std.os.DirFd.close_quiet(move dir)
     let leaf = parts[parts.len() - 1]
     if !undo && !img.existed {
-        publish(root, dir, parts, img.expected, .None)?
+        publish(root, dir, parts, img.expected, .None, .None)?
         return
     }
-    let fd = open_regular(dir, leaf, .Read, 0)?
+    let fd = pinned_open(root, img.path, .Read, 0)?
     defer std.os.close_quiet(move fd)
     let meta = std.sys.Fs.stat_fd(fd)?
     let actual = read_fd(fd, leaf, 1048576)?
@@ -375,15 +520,13 @@ priv fn pinned_apply(root: std.os.DirFd, img: ledger.Image, undo: bool)
     if undo && !img.existed {
         confirm_parent(root, dir, parts)?
         if leaf_stat(dir, leaf)? != meta { fail .Stale }
-        try { dir.unlink_at(leaf, 0)?; dir.sync()? } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, leaf),
-        }
-    } else if undo { publish(root, dir, parts, img.original, .Some(meta))? }
-    else { publish(root, dir, parts, img.expected, .Some(meta))? }
+        retire(root, dir, parts, meta, .Some(move actual))?
+    } else if undo { publish(root, dir, parts, img.original, .Some(meta), .Some(move actual))? }
+    else { publish(root, dir, parts, img.expected, .Some(meta), .Some(move actual))? }
 }
 
 priv fn pinned_write(root: std.os.DirFd, path: str, data: Vec<u8>)
-    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { std.sys.IoError } {
     let parts = components(path)?
     let dir = descend(root, parts, parts.len() - 1)?
     defer std.os.DirFd.close_quiet(move dir)
@@ -393,14 +536,14 @@ priv fn pinned_write(root: std.os.DirFd, path: str, data: Vec<u8>)
         _ => ?
     }
     if prior is .Some(old) { if old.kind != .File { fail std.sys.io(.Denied, path) } }
-    publish(root, dir, parts, data, prior)?
+    publish(root, dir, parts, data, prior, .None)?
 }
 
 priv fn os_text(path: std.path.OsPath) -> str fails { std.sys.IoError } {
     try { path.to_str()? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "path") }
 }
 
-pub layer WorkspaceChanges(base: str): Changes needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+pub layer WorkspaceChanges(base: str): Changes needs { std.sys.Fs, std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     let root: std.os.DirFd = root_dir(base)?
     defer std.os.DirFd.close_quiet(move root)
 
@@ -409,7 +552,7 @@ pub layer WorkspaceChanges(base: str): Changes needs { std.sys.Fs, std.os.Libc }
     }
 }
 
-pub layer WorkspaceFs(base: str): std.sys.Fs needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+pub layer WorkspaceFs(base: str): std.sys.Fs needs { std.sys.Fs, std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     let root: std.os.DirFd = root_dir(base)?
     defer std.os.DirFd.close_quiet(move root)
     fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { pinned_read(root, path)? }
@@ -470,4 +613,256 @@ pub layer WorkspaceFs(base: str): std.sys.Fs needs { std.sys.Fs, std.os.Libc } f
     fn set_times(path: str, a: std.sys.FileTime, m: std.sys.FileTime) fails { std.sys.IoError } { fail std.sys.io(.Denied, path) }
     fn set_times_nofollow(path: str, a: std.sys.FileTime, m: std.sys.FileTime) fails { std.sys.IoError } { fail std.sys.io(.Denied, path) }
     ..
+}
+
+namespace pdxh
+
+priv fn kernel_string(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std.os.Errno } {
+    try { std.ffi.CStr.from_str(text)? } catch { std.Malformed { .. } => fail std.os.Errno { code: 22 } }
+}
+
+priv fn mount_fs(source: str, dest: str, kind: str, flags: u64, options: str)
+    needs { SandboxSys } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let _ = SandboxSys.mount(kernel_string(source)?, kernel_string(dest)?, kernel_string(kind)?, flags, kernel_string(options)?)?
+    }
+}
+
+priv fn readonly_bind(source: str, dest: str) needs { SandboxSys } fails { std.os.Errno } {
+    mount_fs(source, dest, "", 4096, "")?
+    mount_fs("", dest, "", 4096 | 32 | 1 | 2 | 4, "")?
+}
+
+priv fn mapping(path: str, value: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CLOEXEC, 0)?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, value)?
+}
+
+priv fn isolate() needs { std.os.Libc, SandboxSys } fails { std.os.Errno } {
+    let .Some(uid) = std.os.current_euid() else { fail std.os.Errno { code: 1 } }
+    let .Some(gid) = std.os.current_egid() else { fail std.os.Errno { code: 1 } }
+    // NEWUSER | NEWNS | NEWPID | NEWNET | NEWIPC | NEWUTS
+    let _ = SandboxSys.unshare(0x7c020000)?
+    mapping("/proc/self/setgroups", "deny")?
+    mapping("/proc/self/uid_map", "1000 $uid 1\n")?
+    mapping("/proc/self/gid_map", "1000 $gid 1\n")?
+    mount_fs("", "/", "", 0x44000, "")? // MS_REC | MS_PRIVATE
+}
+
+priv fn put_mode(path: str, mode: u32) needs { SandboxSys } fails { std.os.Errno } {
+    provide { std.mem.Arena } { let _ = SandboxSys.mode(kernel_string(path)?, mode)? }
+}
+
+// Reuse a single sealed memfd per file, independent of repository file count.
+priv fn copy_sealed(root: std.os.DirFd, path: str, dest: str)
+    needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let input = pinned_open(root, path, .Read, 0)?
+    defer std.os.close_quiet(move input)
+    let info = std.sys.Fs.stat_fd(input)?
+    let raw = SandboxSys.memory(c"pdxh-copy", 3)?
+    let buffer = std.os.from_raw(raw)
+    defer std.os.close_quiet(move buffer)
+    let bytes = read_fd(input, path, 67108864)?
+    if info != std.sys.Fs.stat_fd(input)? { fail std.sys.io(.Denied, path) }
+    std.os.write_all(buffer, bytes)?
+    let _ = SandboxSys.seal(raw, 1033, 15)?
+    let _ = buffer.lseek(0, 0)?
+    let out = std.os.open(dest, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 384)?
+    defer std.os.close_quiet(move out)
+    std.os.write_all(out, read_fd(buffer, path, 67108864)?)?
+    std.os.fchmod(out.borrow().raw_fd(), if (info.mode & 73) == 0 { 420 } else { 493 })?
+}
+
+priv fn populate(root: std.os.DirFd, dir: str, depth: u64, overlay_mode: bool)
+    needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    if depth > 100 { fail std.sys.io(.Denied, "workspace depth") }
+    let prefix = if dir == "." { "" } else { "$dir/" }
+    for e in pinned_list(root, dir)? {
+        let path = "$prefix${e.name}"
+        let dest = "/tmp/root/work/$path"
+        if !relative(path) {
+            if overlay_mode {
+                // Pin the mountpoint without following links. Never mount through
+                // a path supplied by a workspace symlink.
+                let raw = beneath(root, path, 0x200000, 0)?
+                let fd = std.os.from_raw(raw)
+                defer std.os.close_quiet(move fd)
+                let kind = std.sys.Fs.stat_fd(fd)?.kind
+                if kind != .File && kind != .Dir { fail std.sys.io(.Denied, path) }
+                mount_fs(if kind == .Dir { "/tmp/empty" } else { "/tmp/blank" }, "/proc/self/fd/$raw", "", 4096, "")?
+            }
+        } else if e.kind == .Dir {
+            if !overlay_mode { std.sys.Fs.create_dir(dest)? }
+            populate(root, path, depth + 1, overlay_mode)?
+        } else if e.kind == .File {
+            if overlay_mode { let _ = pinned_stat(root, path)? }
+            else { copy_sealed(root, path, dest)? }
+        }
+    }
+}
+
+priv fn mount_workspace(source: std.os.DirFd, mode: str) -> bool
+    needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let mounted = false
+    if mode == "overlay" {
+        readonly_bind("/proc/self/fd/${source.raw_fd()}", "/tmp/lower")?
+        mounted = try {
+            mount_fs("overlay", "/tmp/root/work", "overlay", 6, "lowerdir=/tmp/lower,upperdir=/tmp/upper,workdir=/tmp/scratch,userxattr")?
+            true
+        } catch {
+            std.os.Errno { code } => {
+                if code != 1 && code != 22 { fail std.os.Errno { code } }
+                false
+            },
+        }
+    }
+    if mounted {
+        let merged = root_dir("/tmp/root/work")?
+        defer std.os.DirFd.close_quiet(move merged)
+        populate(merged, ".", 0, true)?
+    } else {
+        mount_fs("tmpfs", "/tmp/root/work", "tmpfs", 6, "size=256m,mode=0700")?
+        populate(source, ".", 0, false)?
+    }
+    mounted
+}
+
+priv fn rootfs(mode: str) -> bool needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs }
+    fails { std.os.Errno, std.sys.IoError } {
+    let source = root_dir(".")?
+    defer std.os.DirFd.close_quiet(move source)
+    mount_fs("tmpfs", "/tmp", "tmpfs", 6, "size=256m,mode=0700")?
+    for name in ["root","empty","lower","upper","scratch"] { std.sys.Fs.create_dir("/tmp/$name")? }
+    std.sys.write_text("/tmp/blank", "")?
+    put_mode("/tmp/empty", 0)?
+    put_mode("/tmp/blank", 0)?
+    readonly_bind("/tmp/empty", "/tmp/empty")?
+    readonly_bind("/tmp/blank", "/tmp/blank")?
+    mount_fs("tmpfs", "/tmp/root", "tmpfs", 6, "size=4m,mode=0755")?
+    for name in ["usr","work","dev","tmp","proc"] { std.sys.Fs.create_dir("/tmp/root/$name")? }
+    readonly_bind("/usr", "/tmp/root/usr")?
+    std.sys.Fs.symlink("usr/bin", "/tmp/root/bin")?
+    std.sys.Fs.symlink("usr/lib", "/tmp/root/lib")?
+    std.sys.Fs.symlink("usr/lib64", "/tmp/root/lib64")?
+    mount_fs("tmpfs", "/tmp/root/tmp", "tmpfs", 6, "size=64m,mode=1777")?
+    mount_fs("proc", "/tmp/root/proc", "proc", 15, "")?
+    for name in ["null","zero","random","urandom"] {
+        std.sys.write_text("/tmp/root/dev/$name", "")?
+        mount_fs("/dev/$name", "/tmp/root/dev/$name", "", 4096, "")?
+    }
+    let overlay_mode = mount_workspace(source, mode)?
+    let _ = SandboxSys.cd(c"/tmp/root")?
+    let _ = SandboxSys.pivot(155, c".", c".")?
+    let _ = SandboxSys.detach(c".", 2)?
+    let _ = SandboxSys.cd(c"/work")?
+    mount_fs("", "/", "", 4096 | 32 | 1 | 2 | 4, "")?
+    overlay_mode
+}
+
+priv fn set_limit(resource: i32, value: u64) needs { SandboxSys } fails { std.os.Errno } {
+    let _ = SandboxSys.limit(resource, [value, value])?
+}
+
+priv fn sandbox_child(command: str, mode: str) needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs }
+    fails { std.os.Errno, std.sys.IoError } {
+    let _ = SandboxSys.control(1, 9, 0, 0, 0)? // PR_SET_PDEATHSIG
+    let overlay_mode = rootfs(mode)?
+    let _ = SandboxSys.close_range(3, std.u32.MAX, 0)?
+    set_limit(4, 0)?
+    set_limit(7, 512)?
+    set_limit(1, 67108864)?
+    set_limit(6, 1024)?
+    let _ = SandboxSys.control(38, 1, 0, 0, 0)? // PR_SET_NO_NEW_PRIVS
+    filter()?
+    // Probe the actual policy in the final namespace before every exec.
+    for domain in [1i32, 2i32, 10i32] {
+        let result = try SandboxSys.socket(domain, 1, 0)
+        if result is .Err(err) { if err.code == 1 { continue } }
+        fail std.sys.io(.Denied, "socket filter")
+    }
+    provide { std.mem.Arena } {
+        let text = kernel_string(command)?
+        let backend = if overlay_mode { c"PDXH_SANDBOX_FS=overlay" } else { c"PDXH_SANDBOX_FS=memfd" }
+        let argv: Vec<u64> = [c"sh".as_ptr(), c"-c".as_ptr(), text.as_ptr(), 0]
+        let env: Vec<u64> = [c"PATH=/usr/bin:/bin".as_ptr(), c"LC_ALL=C".as_ptr(),
+            c"HOME=/tmp".as_ptr(), c"TMPDIR=/tmp".as_ptr(), backend.as_ptr(), 0]
+        set_limit(9, 2147483648)?
+        let _ = SandboxSys.exec(c"/bin/sh", argv, env)?
+    }
+}
+
+priv fn reap(pid: i32) -> i32 needs { SandboxSys } fails { std.os.Errno } {
+    let status: Vec<i32> = [0]
+    loop {
+        let rc = try SandboxSys.wait(pid, mut status, 0)
+        if rc is .Ok(_) { break }
+        if rc is .Err(err) { if err.code != 4 { fail err } }
+    }
+    let signal = status[0] & 127
+    if signal == 0 { (status[0] >> 8) & 255 } else { 128 + signal }
+}
+
+priv fn watch(pid: i32, deadline: u64) -> i32 needs { std.sys.Clock, SandboxSys, std.os.Libc }
+    fails { std.os.Errno } {
+    errdefer {
+        let _ = (try SandboxSys.kill(pid, 9)).is_ok()
+        let _ = (try reap(pid)).is_ok()
+    }
+    let raw = SandboxSys.pidfd(pid, 0)?
+    let handle = std.os.from_raw(raw)
+    defer std.os.close_quiet(move handle)
+    let events: Vec<i32> = [raw, 1]
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            let _ = SandboxSys.send(raw, 9, 0, 0)?
+            let _ = reap(pid)?
+            return 124
+        }
+        let delay = ((deadline - now + 999999) / 1000000).to_i32()
+        let result = try SandboxSys.poll(mut events, 1, delay)
+        if result is .Ok(n) { if n > 0 { return reap(pid)? } }
+        else if result is .Err(err) { if err.code != 4 { fail err } }
+    }
+}
+
+// Called only in the separately exec'd trampoline, before opening a ledger.
+// PID 1 owns the process tree. Killing it also ends descendants that setsid.
+pub fn sandbox_init(args: Vec<str>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, SandboxSys, LinuxFs } {
+    let code = try {
+        if args.len() != 4 { fail std.os.Errno { code: 22 } }
+        let ms = std.num.parse_u64(args[1]) ?? 0
+        if ms == 0 || ms > 600000 || (args[2] != "overlay" && args[2] != "memfd") ||
+            args[3].is_empty() || args[3].len() > 16384 { fail std.os.Errno { code: 22 } }
+        let deadline = std.sys.Clock.now() + ms * 1000000
+        isolate()?
+        let pid = SandboxSys.fork()?
+        if pid == 0 {
+            try { sandbox_child(args[3], args[2])? } catch {
+                std.os.Errno { code: err } => std.sys.Stdio.eprintln("sandbox setup errno $err"),
+                std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("sandbox setup refused $path"),
+            }
+            SandboxSys.quit(125)
+        }
+        watch(pid, deadline)?
+    } catch {
+        std.os.Errno { code: err } => { std.sys.Stdio.eprintln("sandbox supervisor errno $err"); 125 },
+    }
+    SandboxSys.quit(code)
+}
+
+pub fn archive_worktree(id: str) needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let root = root_dir(".")?
+    defer std.os.DirFd.close_quiet(move root)
+    let trees = directory(root, ".pdxh/worktrees")?
+    defer std.os.DirFd.close_quiet(move trees)
+    let results = directory(root, ".pdxh/results")?
+    defer std.os.DirFd.close_quiet(move results)
+    let tree = directory(trees, id)?
+    defer std.os.DirFd.close_quiet(move tree)
+    if leaf_stat(tree, ".pdxh")?.kind != .Dir { fail std.sys.io(.Denied, id) }
+    rename_checked(tree, ".pdxh", results, id, false)?
+    sync_pair(tree, results)?
 }

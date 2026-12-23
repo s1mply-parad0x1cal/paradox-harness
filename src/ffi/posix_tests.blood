@@ -1,13 +1,13 @@
 namespace pdxh
 
 test "shell requires a bounded timeout and preserves exit status" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs } {
-        assert (try shell_exec("true", 0, false)).is_err()
-        assert (try shell_exec("true", 600001, false)).is_err()
-        let result = shell_exec("printf hello; exit 7", 3000, false)?
+    provide { std.sys.Host } {
+        assert (try check_shell("true", 0, false)).is_err()
+        assert (try check_shell("true", 600001, false)).is_err()
+        let result = check_shell("printf hello; exit 7", 3000, false)?
         assert result.status == 7 && result.output.contains("hello")
-        assert shell_exec("sleep 5 & wait", 50, false)?.status == 124
-        assert shell_exec("true", 1000, true)?.output.starts_with("job: ")
+        assert check_shell("sleep 5 & wait", 50, false)?.status == 124
+        assert check_shell("true", 1000, true)?.output.starts_with("job: ")
     }
 }
 
@@ -46,24 +46,79 @@ test "Unix approval checks peer and routes one JSON frame" {
 
 namespace pdxh
 
-test "shell sandbox has a read-only workspace, private tmp and isolated namespaces" {
-    provide { std.sys.Host } {
+test "shell sandbox has an ephemeral workspace, private tmp and isolated namespaces" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
         let net = std.sys.Fs.read_link("/proc/self/ns/net")?
         let pid = std.sys.Fs.read_link("/proc/self/ns/pid")?
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
         let marker = tmp.join("host-only")?
         std.sys.write_text(marker, "private")?
-        let script = "set -eu; test -r /work/package.blood; test ! -e /work/.git/HEAD; test ! -e /work/.toolchain/blood; test ! -e /etc/passwd; test ! -e '$marker'; test ! -w /work; test ! -w /usr; test ! -w /; touch /tmp/probe; readlink /proc/self/ns/net; readlink /proc/self/ns/pid"
-        let r = shell_exec(script, 5000, false)?
+        let script = "set -eu; test -r /work/package.blood; test ! -e /work/.git/HEAD; test ! -e /work/.toolchain/blood; test ! -e /etc/passwd; test ! -e '$marker'; test -w /work; test ! -w /usr; test ! -w /; touch /tmp/probe; readlink /proc/self/ns/net; readlink /proc/self/ns/pid"
+        let r = check_shell(script, 5000, false)?
         assert r.status == 0
         assert r.output.contains("net:[") && !r.output.contains(net)
         assert r.output.contains("pid:[") && !r.output.contains(pid)
-        assert shell_exec("test ! -e /tmp/probe", 5000, false)?.status == 0
-        assert shell_exec("printf x > '$marker'", 5000, false)?.status != 0
-        let bg = shell_exec("printf x > '$marker'", 1000, true)?
+        assert check_shell("test ! -e /tmp/probe", 5000, false)?.status == 0
+        assert check_shell("printf x > '$marker'", 5000, false)?.status != 0
+        let bg = check_shell("printf x > '$marker'", 1000, true)?
         assert bg.output.starts_with("job: ")
         std.sys.Clock.sleep(std.time.Duration { ns: 200000000 })
         assert std.sys.Fs.read_text(marker)? == "private"
+    }
+}
+
+priv fn check_shell(command: str, ms: u64, background: bool) -> ShellResult needs { std.sys.Process } fails { std.sys.IoError } {
+    launch("./pdxh", command, ms, background, "overlay")?
+}
+
+test "shell masks secret trees and refuses socket creation in both backends" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.path()
+        std.sys.Fs.make_dir_all("$path/nested/.aws")?
+        std.sys.write_text("$path/nested/.aws/credentials", "secret")?
+        std.sys.write_text("$path/nested/.env.local", "secret")?
+        std.sys.write_text("$path/nested/source", "original")?
+        for i in 0..520 { std.sys.write_text("$path/file-$i", "text")? }
+        let listener = std.sys.Unix.listen("$path/control.sock", 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        // Establish that this is a live host endpoint before testing isolation.
+        let client = std.sys.Unix.connect("$path/control.sock")?
+        defer std.sys.Net.close_quiet(move client)
+        let accepted = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move accepted)
+        for mode in ["memfd", "overlay"] {
+            let cmd = std.sys.command(std.sys.Fs.resolve("pdxh")?)
+            cmd.cwd = path.clone()
+            cmd.args = ["__sandbox_init", "8000", mode.clone(), "set -eu; test ! -r nested/.aws/credentials; test ! -r nested/.env.local; grep -qx original nested/source; test -f file-519; echo changed >nested/source; test -s nested/source; printenv PDXH_SANDBOX_FS"]
+            cmd.timeout_ns = 10000000000
+            let out = std.sys.run_bytes(cmd, 4096)?
+            assert out.status == .Code(0)
+            let backend = std.text.from_utf8_slice(out.stdout)?
+            if mode == "memfd" { assert backend.trim() == "memfd" }
+            else { assert backend.trim() == "overlay" || backend.trim() == "memfd" }
+            assert std.sys.Fs.read_text("$path/nested/source")? == "original"
+        }
+    }
+}
+
+test "shell compiles in private work and reaps a detached namespace at its deadline" {
+    provide { std.sys.Host } {
+        let script = "set -eu; mkdir build-sandbox-test; cd build-sandbox-test; echo 'int main(void){return 0;}' >probe.c; clang probe.c -o probe; ./probe"
+        assert check_shell(script, 12000, false)?.status == 0
+        assert !std.sys.Fs.exists("build-sandbox-test")?
+        let job = check_shell("sleep 20 & wait", 150, true)?
+        let pid = job.output[5..job.output.len()]
+        let path = "/proc/$pid/stat"
+        for i in 0..40 {
+            let stat = std.sys.Fs.read_text(path) ?? ""
+            if stat.is_empty() || stat.contains(") Z ") { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+        }
+        let state = std.sys.Fs.read_text(path) ?? ""
+        assert state.is_empty() || state.contains(") Z ")
+        assert (try launch("./pdxh", "true", 1000, false, "invalid")).is_err()
     }
 }

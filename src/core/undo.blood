@@ -17,6 +17,5 @@ pub fn undo_turn(session: str, turn: i64) needs { Changes, sql.Db, std.sys.Fs }
         } else { false }
         if !later && (!inspect(row.path)? || std.sys.Fs.read(row.path)? != row.expected) { fail .Stale }
     }
-    for row in rows { Changes.apply(row, true)? }
-    ledger.mark_undone(session, turn)?
+    for row in rows { commit_image(session, turn, row, true)? }
 }

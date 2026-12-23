@@ -1,0 +1,67 @@
+namespace pdxh
+
+pub struct ShellResult { pub status: i64, pub output: str }
+pub service Shell {
+    fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError }
+}
+
+pub layer NoShell: Shell {
+    fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError } {
+        let _ = command
+        let _ = timeout_ms
+        let _ = background
+        fail std.sys.io(.Denied, "shell")
+    }
+}
+
+pub layer PosixShell: Shell needs { std.sys.Process, std.sys.Env } {
+    fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError } {
+        shell_exec(command, timeout_ms, background)?
+    }
+}
+
+pub fn shell_exec(command: str, timeout_ms: u64, background: bool) -> ShellResult
+    needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let mode = std.sys.Env.var("PDXH_SANDBOX_FS") ?? "overlay"
+    launch("/proc/self/exe", command, timeout_ms, background, mode)?
+}
+
+priv fn launch(binary: str, command: str, timeout_ms: u64, background: bool, mode: str) -> ShellResult
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    if timeout_ms == 0 || timeout_ms > 600000 || command.is_empty() || command.len() > 16384 ||
+        command.contains("\0") { fail std.sys.io(.Invalid, "shell") }
+    if mode != "overlay" && mode != "memfd" { fail std.sys.io(.Invalid, "PDXH_SANDBOX_FS") }
+    let cmd = std.sys.command(binary)
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    cmd.args = ["__sandbox_init", "$timeout_ms", mode.clone(), command.clone()]
+    if background {
+        let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null,
+            own_group: false, reset_sigpipe: true, detached: true }
+        let child = std.sys.spawn_io(cmd, opts)?
+        let pid = match move std.sys.IoChild.detach(move child) {
+            .Ok(value) => value,
+            .Err(err) => {
+                let std.sys.IoDetachError { child: owned, error } = move err
+                std.sys.IoChild.abort(move owned)
+                fail error
+            },
+        }
+        return ShellResult { status: 0, output: "job: $pid" }
+    }
+    cmd.timeout_ns = (timeout_ms + 2000) * 1000000
+    let out = try { std.sys.run_bytes(cmd, 1048576)? } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == .TimedOut { return ShellResult { status: 124, output: "timeout" } }
+            fail std.sys.io(kind, path)
+        }
+    }
+    if out.truncated { return ShellResult { status: 125, output: "output limit exceeded" } }
+    let status = match out.status {
+        .Code(code) => code.to_i64(),
+        .Signal(number) => 128 + number.to_i64(),
+        .Unknown => 125,
+    }
+    let stdout = std.text.from_utf8_slice(out.stdout) ?? "[binary stdout]"
+    let stderr = std.text.from_utf8_slice(out.stderr) ?? "[binary stderr]"
+    ShellResult { status, output: "exit: $status\n$stdout$stderr" }
+}

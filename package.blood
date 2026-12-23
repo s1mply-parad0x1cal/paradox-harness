@@ -4,7 +4,13 @@ Package {
     entry: "pdxh.main"
     toolchain: "0.0.19"
     src: "."
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi { symbols: [
+        "syscall", "renameat2", "statx", "linkat", "memfd_create", "fcntl",
+        "unshare", "fork", "_exit", "waitpid", "pidfd_open", "pidfd_send_signal",
+        "kill", "poll", "setrlimit", "prctl", "mount", "umount2",
+        "chdir", "chmod", "close_range", "execve", "socket", "write",
+        "mmap", "munmap",
+    ] }
     caps: [.Stdio, .Clock, .Fs, .Db, .Env, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

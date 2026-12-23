@@ -1,0 +1,67 @@
+namespace pdxh.ledger
+
+@derive(sql.Row)
+pub struct Intent {
+    pub seq: i64, pub session: str, pub turn: i64, pub call_id: str, pub target_path: str,
+    pub expected_blake3: str, pub new_blake3: str, pub undo: bool,
+}
+
+pub fn digest(bytes: Vec<u8>) -> str {
+    let result = ""
+    std.enc.push_hex(mut result, std.hash.blake3(bytes), 32)
+    move result
+}
+
+// A missing file and a zero-length regular file must have distinct states.
+pub fn journal(session: str, turn: i64, img: Image, undo: bool) needs { sql.Db } fails { sql.Error } {
+    let old = if img.existed { digest(img.original) } else { "absent" }
+    let edited = digest(img.expected)
+    let _ = sql.exec("INSERT INTO mutation_intents(session,turn,call_id,target_path,expected_blake3,new_blake3,preimage_blob,undo,state) VALUES(?,?,?,?,?,?,?,?,'PENDING')",
+        [sql.text(session), sql.int(turn), sql.text(img.call_id), sql.text(img.path),
+         sql.text(if undo { edited } else { old }), sql.text(if undo { old } else { edited }),
+         sql.bytes(if undo { img.expected } else { img.original }), sql.bool(undo)])?
+}
+
+pub fn unresolved() -> Option<Intent> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Intent>("SELECT seq,session,turn,call_id,target_path,expected_blake3,new_blake3,undo FROM mutation_intents WHERE state='PENDING'", [])?
+}
+
+// The unique pending index plus the exclusive workspace lock serializes
+// mutations. Change the exact receipt and its intent in the same transaction.
+pub fn resolve(applied: bool) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let action = if applied { "CASE WHEN undo=1 THEN 101 ELSE 0 END" }
+            else { "CASE WHEN undo=1 THEN 0 ELSE 1 END" }
+        let count = tx.exec(sql.frag("UPDATE tool_receipts SET status=(SELECT $action FROM mutation_intents WHERE state='PENDING') WHERE tool IN ('fs_write','fs_edit') AND EXISTS(SELECT 1 FROM mutation_intents m WHERE m.state='PENDING' AND m.session=tool_receipts.session AND m.turn=tool_receipts.turn AND m.call_id=tool_receipts.call_id AND m.target_path=tool_receipts.target AND tool_receipts.status=CASE WHEN m.undo=1 THEN 0 ELSE 100 END)"))?
+        if count != 1 { fail sql.Error.Internal }
+        let state = if applied { "COMMITTED" } else { "ABORTED" }
+        if tx.exec(sql.frag("UPDATE mutation_intents SET state='$state' WHERE state='PENDING'"))? != 1 { fail sql.Error.Internal }
+    })?
+}
+
+namespace pdxh
+
+pub fn commit_image(session: str, turn: i64, image: ledger.Image, undo: bool)
+    needs { Changes, sql.Db } fails { sql.Error, Problem, std.sys.IoError } {
+    ledger.journal(session, turn, image, undo)?
+    Changes.apply(image, undo)?
+    ledger.resolve(true)?
+}
+
+// Recovery observes the disk and never replays a write onto an unknown version.
+pub fn reconcile() needs { std.sys.Fs, sql.Db } fails { sql.Error, Problem, std.sys.IoError } {
+    let .Some(item) = ledger.unresolved()? else { return }
+    let actual = if inspect(item.target_path)? { ledger.digest(std.sys.Fs.read(item.target_path)?) } else { "absent" }
+    if actual != item.new_blake3 && actual != item.expected_blake3 { fail .Conflict }
+    let parent = std.path.parent(item.target_path) ?? "."
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent }))?
+    ledger.resolve(actual == item.new_blake3)?
+}
+
+pub fn open_ledger() needs { std.sys.Fs, sql.Db } fails { sql.Error, Problem, std.sys.IoError } {
+    sql.exec_script("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?
+    if sql.scalar<str>("PRAGMA journal_mode", [])? != "wal" ||
+        sql.scalar<i64>("PRAGMA synchronous", [])? != 2 { fail .Denied }
+    ledger.init()?
+    reconcile()?
+}

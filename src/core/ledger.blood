@@ -12,6 +12,12 @@ CREATE TABLE IF NOT EXISTS undo_blobs(seq INTEGER PRIMARY KEY, session TEXT, tur
  call_id TEXT, path TEXT NOT NULL, existed INTEGER NOT NULL, original BLOB NOT NULL,
  expected BLOB NOT NULL, UNIQUE(session, turn, call_id, path),
  FOREIGN KEY(session, turn) REFERENCES turns);
+CREATE TABLE IF NOT EXISTS mutation_intents(
+ seq INTEGER PRIMARY KEY, session TEXT NOT NULL, turn INTEGER NOT NULL, call_id TEXT NOT NULL,
+ target_path TEXT NOT NULL, expected_blake3 TEXT NOT NULL, new_blake3 TEXT NOT NULL,
+ preimage_blob BLOB NOT NULL, undo INTEGER NOT NULL, state TEXT NOT NULL,
+ FOREIGN KEY(session,turn,call_id) REFERENCES tool_receipts);
+CREATE UNIQUE INDEX IF NOT EXISTS only_pending ON mutation_intents(state) WHERE state='PENDING';
 """)?
 }
 
@@ -35,7 +41,7 @@ pub fn check_claim(r: pdxh.gate.ToolReceipt) -> pdxh.gate.Completion needs { sql
 
 @derive(sql.Row)
 pub struct Image {
-    pub path: str, pub existed: bool, pub original: Vec<u8>, pub expected: Vec<u8>,
+    pub call_id: str = "", pub path: str, pub existed: bool, pub original: Vec<u8>, pub expected: Vec<u8>,
 }
 
 pub fn save(r: pdxh.gate.ToolReceipt, image: Image) needs { sql.Db } fails { sql.Error } {
@@ -52,19 +58,9 @@ pub fn pending(r: pdxh.gate.ToolReceipt) -> bool needs { sql.Db } fails { sql.Er
     false
 }
 
-pub fn finish(r: pdxh.gate.ToolReceipt, status: i64) needs { sql.Db } fails { sql.Error } {
-    let count = sql.exec("UPDATE tool_receipts SET status=? WHERE session=? AND turn=? AND call_id=? AND status=100",
-        [sql.int(status), sql.text(r.session), sql.int(r.turn), sql.text(r.call_id)])?
-    if count != 1 { fail sql.Error.Internal }
-}
-
 pub fn committed(session: str, turn: i64) -> Vec<Image> needs { sql.Db } fails { sql.Error } {
-    sql.query_as<Image>("SELECT u.path,u.existed,u.original,u.expected FROM undo_blobs u JOIN tool_receipts r ON r.session=u.session AND r.turn=u.turn AND r.call_id=u.call_id AND r.target=u.path WHERE u.session=? AND u.turn=? AND r.status=0 AND r.tool IN ('fs_edit','fs_write') ORDER BY u.seq DESC",
+    sql.query_as<Image>("SELECT u.call_id,u.path,u.existed,u.original,u.expected FROM undo_blobs u JOIN tool_receipts r ON r.session=u.session AND r.turn=u.turn AND r.call_id=u.call_id AND r.target=u.path WHERE u.session=? AND u.turn=? AND r.status=0 AND r.tool IN ('fs_edit','fs_write') ORDER BY u.seq DESC",
         [sql.text(session), sql.int(turn)])?
-}
-
-pub fn mark_undone(session: str, turn: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec("UPDATE tool_receipts SET status=101 WHERE session=? AND turn=? AND status=0 AND tool IN ('fs_edit','fs_write')", [sql.text(session), sql.int(turn)])?
 }
 
 pub fn successful_checks(session: str, turn: i64) -> Vec<pdxh.gate.ToolReceipt> needs { sql.Db } fails { sql.Error } {
@@ -81,6 +77,6 @@ pub fn observed(r: pdxh.gate.ToolReceipt, tag: str) -> bool needs { sql.Db } fai
 }
 
 pub fn staged(r: pdxh.gate.ToolReceipt) -> Image needs { sql.Db } fails { sql.Error } {
-    sql.query_one<Image>("SELECT path,existed,original,expected FROM undo_blobs WHERE session=? AND turn=? AND call_id=? AND path=?",
+    sql.query_one<Image>("SELECT call_id,path,existed,original,expected FROM undo_blobs WHERE session=? AND turn=? AND call_id=? AND path=?",
         [sql.text(r.session), sql.int(r.turn), sql.text(r.call_id), sql.text(r.target)])?
 }

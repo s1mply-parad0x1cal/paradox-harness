@@ -45,3 +45,11 @@ test "verifier rejects anything except an explicit pass without calls" {
         assert Verifier.verify_subagent("task", "") is .Hold(_)
     }
 }
+
+test "direct worker port never silently falls back to the router" {
+    assert engine_port(.None)? == 18080
+    assert engine_port(.Some("39203"))? == 39203
+    for value in ["", "0", "65536", "42x", "12/path", "localhost:80", " 18080", "-1"] {
+        assert (try engine_port(.Some(value.clone()))).is_err()
+    }
+}

@@ -1,7 +1,7 @@
 namespace pdxh
 
 test "pinned workspace rejects redirected parents, linked leaves and hard links" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.join("root")?
@@ -38,7 +38,7 @@ test "pinned workspace rejects redirected parents, linked leaves and hard links"
 }
 
 test "pinned workspace holds root across rename and refuses stale commits" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.join("root")?
@@ -50,6 +50,8 @@ test "pinned workspace holds root across rename and refuses stale commits" {
         std.sys.write_text("$other/x", "protected")?
         let img = ledger.Image { path: "x", existed: true, original: std.bytes.of_str("old"), expected: std.bytes.of_str("new") }
         provide { WorkspaceFs(root), WorkspaceChanges(root) } {
+            let lock = lock_workspace()?
+            defer std.sys.Fs.close_quiet(move lock)
             // Change the path after the providers have acquired their descriptors.
             assert std.sys.Fs.read_text("x")? == "old"
             let stale: Option<()> = try Changes.apply(img, true)
@@ -72,14 +74,15 @@ test "pinned workspace holds root across rename and refuses stale commits" {
 }
 
 test "pinned workspace disk ledger records, commits and rolls back native writes" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.path()
         provide { WorkspaceFs(root), WorkspaceChanges(root), NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
-            prepare()?
+            let lock = lock_workspace()?
+            defer std.sys.Fs.close_quiet(move lock)
             provide { sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
-                ledger.init()?
+                open_ledger()?
                 ledger.begin("disk", 1)?
                 let run = Run { session: "disk", turn: 1, fs: overlay(), context: freeze() }
                 let w = execute(mut run, Call { tool: "fs_write", id: "new", path: "file", content: "old" })?
@@ -96,7 +99,7 @@ test "pinned workspace disk ledger records, commits and rolls back native writes
 }
 
 test "pinned workspace nested discovery honors ignores and refuses symlink replacements" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.join("root")?
@@ -129,7 +132,7 @@ test "pinned workspace nested discovery honors ignores and refuses symlink repla
 }
 
 test "pinned workspace refuses publication after an opened parent moves outside" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
         let path = tmp.join("root")?
@@ -142,8 +145,93 @@ test "pinned workspace refuses publication after an opened parent moves outside"
         defer std.os.DirFd.close_quiet(move dir)
         std.sys.Fs.rename("$path/sub", moved)?
         std.sys.Fs.create_dir("$path/sub")?
-        assert (try publish(root, dir, parts, [65], .None)).is_err()
+        assert (try publish(root, dir, parts, [65], .None, .None)).is_err()
         assert std.sys.Fs.list(moved)?.is_empty()
         assert std.sys.Fs.list("$path/sub")?.is_empty()
+    }
+}
+
+test "pinned workspace rejects a writer before publishing replacement bytes" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.path()
+        let dir = root_dir(path)?
+        defer std.os.DirFd.close_quiet(move dir)
+        std.sys.write_text("$path/file", "old")?
+        provide { WorkspaceFs(path) } {
+            let lock = lock_workspace()?
+            std.sys.Fs.close_quiet(move lock)
+        }
+        let old = leaf_stat(dir, "file")?
+
+        // Interleave a competing writer after validation, before renameat2.
+        std.sys.Fs.rename("$path/file", "$path/original")?
+        std.sys.write_text("$path/file", "raced")?
+        assert (try publish(dir, dir, ["file"], [65], .Some(old), .Some([1]))).is_err()
+        assert std.sys.Fs.read_text("$path/file")? == "raced"
+        assert std.sys.Fs.list("$path/.pdxh/stage")?.is_empty()
+        let current = leaf_stat(dir, "file")?
+        assert (try publish(dir, dir, ["file"], [65], .Some(current), .Some([0]))).is_err()
+        assert (try retire(dir, dir, ["file"], old, .None)).is_err()
+        assert std.sys.Fs.read_text("$path/file")? == "raced"
+        assert std.sys.Fs.read_text("$path/original")? == "old"
+        assert std.sys.Fs.list(path)?.len() == 3
+        let writer = std.sys.Fs.open("$path/file", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move writer)
+        assert (try publish(dir, dir, ["file"], [65], .Some(current), .Some(std.bytes.of_str("raced")))).is_err()
+        assert leaf_stat(dir, "file")? == current
+        assert std.sys.Fs.read_text("$path/file")? == "raced"
+    }
+}
+
+test "pinned workspace refuses mount crossings and recovers a moved publication" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let system = root_dir("/")?
+        defer std.os.DirFd.close_quiet(move system)
+        let mounted = try beneath(system, "proc", std.os.o_directory(), 0)
+        if mounted is .Ok(raw) { std.os.close_quiet(std.os.from_raw(raw)) }
+        assert mounted.is_err()
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("root")?
+        std.sys.Fs.make_dir_all("$path/sub")?
+        let root = root_dir(path)?
+        defer std.os.DirFd.close_quiet(move root)
+        let sub = beneath_dir(root, "sub")?
+        defer std.os.DirFd.close_quiet(move sub)
+        std.sys.write_text("$path/staged", "new")?
+
+        let other = tmp.join("moved")?
+        std.sys.Fs.rename("$path/sub", other)?
+        std.sys.Fs.create_dir("$path/sub")?
+        assert (try publish(root, sub, ["sub","file"], [65], .None, .None)).is_err()
+        assert std.sys.Fs.list(other)?.is_empty()
+        assert std.sys.Fs.read_text("$path/staged")? == "new"
+    }
+}
+
+test "a competing nonblocking writer breaks the read lease before commit" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("value")?
+        std.sys.write_text(path, "stable")?
+        let root = root_dir(tmp.path())?
+        defer std.os.DirFd.close_quiet(move root)
+        let held = pinned_open(root, "value", .Read, 0)?
+        defer std.os.close_quiet(move held)
+        let raw = held.borrow().raw_fd()
+        let prior = metadata_at(raw, "")?
+        if acquire_lease(raw)? {
+            assert LinuxFs.lease(raw, 1025, 0)? == 0
+            let writer = try beneath(root, "value", std.os.O_NONBLOCK | std.os.O_WRONLY, 0)
+            if writer is .Ok(number) { std.os.close_quiet(std.os.from_raw(number)); assert false }
+            assert LinuxFs.lease(raw, 1025, 0)? != 0
+            assert std.sys.Fs.read_text(path)? == "stable"
+        } else {
+            std.sys.write_text(path, "other")?
+            assert metadata_at(root.raw_fd(), "value")? != prior
+        }
     }
 }

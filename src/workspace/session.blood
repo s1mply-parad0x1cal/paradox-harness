@@ -1,0 +1,18 @@
+namespace pdxh
+
+// The owning descriptor lives across reconciliation, the turn and rollback.
+pub fn lock_workspace() -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    prepare()?
+    let fd = std.sys.Fs.open(".pdxh/workspace.lock", .ReadWriteCreateNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    if !std.sys.Fs.exists(".pdxh/stage")? { std.sys.Fs.create_dir_mode(".pdxh/stage", 448)? }
+    for item in std.sys.Fs.list(".pdxh/stage")? {
+        if item.kind != .File || !item.name.starts_with("publish-") || !item.name.ends_with(".tmp") { fail .Outside }
+        std.sys.Fs.remove(".pdxh/stage/${item.name}")?
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(".pdxh/stage"))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(".pdxh"))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("."))?
+    move fd
+}

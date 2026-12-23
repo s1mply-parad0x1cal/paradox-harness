@@ -123,8 +123,7 @@ pub fn flush(mut run: Run) needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.D
         approved.push(move img)
     }
     for i in 0..approved.len() {
-        Changes.apply(approved[i], false)?
-        ledger.finish(run.fs.changed[i], 0)?
+        commit_image(run.session, run.turn, approved[i], false)?
     }
     run.fs = overlay()
 }

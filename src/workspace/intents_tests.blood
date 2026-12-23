@@ -1,0 +1,81 @@
+namespace pdxh
+
+test "workspace lock excludes another session and sweeps only stale stage files" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        provide { WorkspaceFs(tmp.path()) } {
+            let lock = lock_workspace()?
+            let blocked: Option<std.os.Fd> = try lock_workspace()
+            match move blocked { .Some(other) => { std.sys.Fs.close_quiet(move other); assert false }, .None => () }
+            std.sys.Fs.close_quiet(move lock)
+            let stale = std.sys.Fs.open(".pdxh/stage/publish-old.tmp", .CreateNew)?
+            std.sys.Fs.close_quiet(move stale)
+            let again = lock_workspace()?
+            defer std.sys.Fs.close_quiet(move again)
+            assert std.sys.Fs.list(".pdxh/stage")?.is_empty()
+        }
+    }
+}
+
+test "WAL startup resolves old or new bytes and holds unrelated writes" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        for state in ["old", "new", "third"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close(move tmp)?
+            provide { WorkspaceFs(tmp.path()) } {
+                let lock = lock_workspace()?
+                defer std.sys.Fs.close_quiet(move lock)
+                let r = gate.ToolReceipt { session: "crash", turn: 1, call_id: "one", tool: "fs_edit", target: "file", status: 100, output: "" }
+                provide { sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
+                    open_ledger()?
+                    ledger.begin(r.session, 1)?
+                    ledger.record(r)?
+                    ledger.journal(r.session, 1, ledger.Image { call_id: "one", path: "file", existed: true,
+                        original: std.bytes.of_str("old"), expected: std.bytes.of_str("new") }, false)?
+                }
+                std.sys.write_text("file", state)?
+                provide { sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
+                    let recovered: Option<()> = try open_ledger()
+                    assert recovered.is_none() == (state == "third")
+                    let status = sql.scalar<str>("SELECT state FROM mutation_intents", [])?
+                    assert status == (if state == "old" { "ABORTED" } else if state == "new" { "COMMITTED" } else { "PENDING" })
+                    assert std.sys.Fs.read_text("file")? == state
+                    assert sql.scalar<i64>("SELECT status FROM tool_receipts", [])? == (if state == "old" { 1 } else if state == "new" { 0 } else { 100 })
+                    if state != "third" { reconcile()? }
+                }
+            }
+        }
+    }
+}
+
+test "WAL distinguishes an empty file from an interrupted undo of its creation" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        provide { WorkspaceFs(tmp.path()), WorkspaceChanges(tmp.path()) } {
+            let lock = lock_workspace()?
+            defer std.sys.Fs.close_quiet(move lock)
+            let r = gate.ToolReceipt { session: "reverse", turn: 1, call_id: "create", tool: "fs_write", target: "empty", status: 100, output: "" }
+            let img = ledger.Image { call_id: "create", path: "empty", existed: false, original: [], expected: [] }
+            provide { sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
+                open_ledger()?
+                ledger.begin(r.session, 1)?
+                ledger.record(r)?
+                ledger.save(r, img)?
+                commit_image(r.session, 1, img, false)?
+                assert std.sys.Fs.read("empty")?.is_empty()
+                ledger.journal(r.session, 1, img, true)?
+                Changes.apply(img, true)?
+            }
+            provide { sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
+                open_ledger()?
+                assert !std.sys.Fs.exists("empty")?
+                assert sql.scalar<i64>("SELECT status FROM tool_receipts", [])? == 101
+                assert sql.scalar<i64>("SELECT count(*) FROM mutation_intents WHERE state='COMMITTED'", [])? == 2
+                assert ledger.unresolved()?.is_none()
+                assert ledger.committed(r.session, 1)?.is_empty()
+            }
+        }
+    }
+}

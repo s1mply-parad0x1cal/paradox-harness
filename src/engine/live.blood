@@ -18,12 +18,12 @@ pub layer SmokeApproval: gate.ApprovalGate {
 }
 
 pub fn live(model: str, prompt: str, mode: str)
-    needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock }
+    needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env }
     fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
     let smoke = mode == "smoke"
     let tier = if mode == "read" { gate.Tier.Tier1_ReadOnly }
         else if mode == "host" { gate.Tier.Tier3_HostPrivileged } else { gate.Tier.Tier2_WorkspaceWrite }
-    let session = "s${std.sys.Clock.now()}"
+    let session = std.sys.Env.var("PDXH_WORKTREE_SESSION") ?? "s${std.sys.Clock.now()}"
     let run = Run { session: session.clone(), turn: 1, tier, dry: mode == "dry", smoke, fs: overlay(), context: freeze() }
     std.sys.Stdio.eprintln("session $session")
     let input = prompt.clone()
