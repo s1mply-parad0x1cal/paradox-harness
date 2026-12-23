@@ -43,6 +43,28 @@ clock and memory-backed files. The example produces six messages. Append
 
 ## Live operation
 
+### Quick start
+
+Run `./pdxh` in a terminal to choose a local model. Type part of its name
+or port to filter, use ↑ and ↓ to move, and press Enter to save the choice
+and open chat. Ctrl+R refreshes the list. Esc exits without changing the
+default. When the list is empty, start a worker or router and press `r`.
+
+The workspace ledger in `.pdxh/ledger.db` remembers the model ID and port.
+The picker marks and preselects the pair with ★ when it is available again.
+If it disappears, the picker reports that and waits for a selection.
+Explicit `chat MODEL` launches leave the saved default alone.
+
+Discovery only requests `GET /v1/models` on IPv4 loopback. It checks
+ports 18080, 8080, 11434 and 1234 plus the saved port. To specify your own
+list, set `PDXH_ENGINE_PORTS` to up to eight comma-separated ports.
+`PDXH_ENGINE_PORT` takes precedence and restricts discovery to that one
+port. Use it to pin a verified GPU worker. A router's catalogue alone
+doesn't establish GPU placement. No prompt is sent until you submit one.
+With redirected input or output, bare `pdxh` prints the banner and exits.
+
+### Explicit commands
+
 Start a local worker or router separately. The router port defaults to
 18080. Set `PDXH_ENGINE_PORT` to a direct worker's decimal port for both
 the agent and verifier. An invalid override stops the run. Use an exact
@@ -115,6 +137,7 @@ still works. An unanswered prompt rejects after 30 seconds.
 
 | Command | Action |
 | --- | --- |
+| `/model` | Reopen the picker and change the workspace default. Esc returns to the current session |
 | `/undo [turn]` | Reverse the specified turn or the current turn after checking the committed bytes |
 | `/diff` | Show net committed changes. In dry mode review staged files and approve or reject flushing them |
 | `/tier read\|dry\|chat\|host` | Change permissions and clear remembered approvals. Host auto-approves writes and sandboxed commands |
@@ -124,6 +147,10 @@ still works. An unanswered prompt rejects after 30 seconds.
 | `/compact` | Replace completed tool outputs with markers, preserving call IDs and the frozen prefix |
 | `/clear` | Clear the display history and retain the conversation |
 | `/help`, `/quit` | List commands or leave the session |
+
+Switching to another model or port starts a fresh session. Previous messages,
+queued prompts, approval scopes and host privileges stay behind. Read-only
+and dry restrictions carry over. Review pending edits before switching.
 
 Dry mode disables shell execution and keeps staged bytes in memory until
 `/diff` succeeds. Rejecting the flush leaves them staged. Pending edits

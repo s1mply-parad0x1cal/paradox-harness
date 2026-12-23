@@ -1,6 +1,9 @@
 namespace pdxh
 
 pub service Console {
+    fn scanning()
+    fn choose(menu: ModelMenu) -> Selection
+    fn start(panel: Panel)
     fn pump(fd: i32, writing: bool, delay: i32) -> bool
     fn next() -> Option<str>
     fn busy(active: bool)
@@ -68,6 +71,9 @@ pub layer Dashboard(initial: Panel): Console needs {
     let screen: std.sync.Mutex<Screen> = open_screen(initial)
     defer shutdown(move screen)
 
+    fn scanning() { screen_scanning(screen) }
+    fn choose(menu: ModelMenu) -> Selection { screen_choose(screen, menu) }
+    fn start(panel: Panel) { screen_start(screen, panel) }
     fn pump(fd: i32, writing: bool, delay: i32) -> bool { screen_pump(screen, fd, writing, delay) }
     fn next() -> Option<str> { screen_next(screen) }
     fn busy(active: bool) { screen_busy(screen, active) }
@@ -166,5 +172,35 @@ priv fn screen_policy(screen: std.sync.Mutex<Screen>, value: str) -> str {
     screen.with { mut pane =>
         if !value.is_empty() { pane.thinking = value.clone() }
         pane.thinking.clone()
+    }
+}
+
+priv fn screen_scanning(screen: std.sync.Mutex<Screen>)
+    needs { std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+    screen.with { mut pane =>
+        if !pane.host.write("\x1b[H\x1b[0m\x1b[J\x1b[96mpdxh\x1b[0m · Checking local engines…") {
+            pane.panel.quit = true
+        }
+    }
+}
+
+priv fn screen_start(screen: std.sync.Mutex<Screen>, panel: Panel) {
+    screen.with { mut pane =>
+        pane.panel = panel.clone()
+        pane.thinking = "default"
+    }
+}
+
+priv fn screen_choose(screen: std.sync.Mutex<Screen>, menu: ModelMenu) -> Selection
+    needs { std.sys.Clock, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, SandboxSys } {
+    screen.with { mut pane =>
+        // Keep picker input separate from prompts and pending approvals.
+        let picker = Panel { model: "", port: 0, fs: "", prefix: "", menu: menu.clone() }
+        while (picker.menu.result is .Waiting) && !picker.quit {
+            let _ = tick(mut picker, mut pane.host, -1, false, 250)
+        }
+        pane.panel.dirty = true
+        if picker.quit { pane.panel.quit = true; return Selection.Cancel }
+        picker.menu.result.clone()
     }
 }

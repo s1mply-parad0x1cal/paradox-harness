@@ -2,6 +2,7 @@ namespace pdxh.ledger
 
 pub fn init() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("""
+CREATE TABLE IF NOT EXISTS model_default(slot INTEGER PRIMARY KEY CHECK(slot=1), port INTEGER NOT NULL, id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions(session TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS turns(session TEXT REFERENCES sessions, turn INTEGER,
  PRIMARY KEY(session, turn));

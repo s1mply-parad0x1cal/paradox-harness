@@ -93,7 +93,7 @@ priv fn slash(mut run: Run, input: str) needs { Console, sql.Db, Changes, std.sy
             .Hold(reason) => Console.say("Hold · $reason"),
         }
     } else {
-        Console.say("/undo [turn]   /diff   /tier read|dry|chat|host   /think on|off|verifier\n/skill name   /verify [task]   /compact   /clear   /quit")
+        Console.say("/model   /undo [turn]   /diff   /tier read|dry|chat|host   /think on|off|verifier\n/skill name   /verify [task]   /compact   /clear   /quit")
     }
 }
 
@@ -147,13 +147,18 @@ priv fn conversation(mut run: Run, model: str, input: str)
     fail engine.Error.Limit
 }
 
-priv fn chat_loop(mut run: Run, model: str)
+priv fn chat_loop(mut run: Run, model: str) -> bool
     needs { Console, Changes, engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db }
     fails { sql.Error, Problem } {
     loop {
         update_bar(run)?
-        let .Some(input) = Console.next() else { return }
-        if input.trim() == "/quit" { return }
+        let .Some(input) = Console.next() else { return false }
+        if input.trim() == "/quit" { return false }
+        if input.trim() == "/model" {
+            if run.fs.changed.is_empty() { return true }
+            Console.say("Pending edits · /diff to review")
+            continue
+        }
         Console.busy(true)
         Console.say("› $input")
         try {
@@ -183,21 +188,79 @@ priv fn chat_loop(mut run: Run, model: str)
     }
 }
 
+priv fn choose_model(switching: bool) -> Option<Model>
+    needs { Console, std.sys.Env, sql.Db, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { sql.Error, Problem } {
+    let pin = std.sys.Env.var("PDXH_ENGINE_PORT")
+    let list = std.sys.Env.var("PDXH_ENGINE_PORTS")
+    let ports = discovery_ports(pin, list)?
+    let saved = ledger.default_model()?
+    if pin.is_none() && list.is_none() {
+        if saved is .Some(item) {
+            if item.port > 0 && !ports.contains(item.port) { ports.push(item.port) }
+        }
+    }
+    loop {
+        Console.scanning()
+        if Console.interrupted() { return .None }
+        let menu = model_menu(ports, discover(ports), saved, switching)
+        match Console.choose(menu) {
+            .Chosen(model) => {
+                ledger.remember_model(model)?
+                return .Some(model.clone())
+            },
+            .Refresh => continue,
+            _ => return .None,
+        }
+    }
+}
+
 pub fn chat_ui(model: str, port: u16, prompt: str)
     needs { Changes, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs,
-        std.sys.Clock, sql.Db, std.os.Libc, SandboxSys, terminal.HostSys, std.os.ExitCleanup, engine.Monitor }
+        std.sys.Clock, sql.Db, std.os.Libc, SandboxSys, terminal.HostSys, std.os.ExitCleanup, engine.Monitor,
+        http.HostLookup, http.Tls, std.sys.Poll }
     fails { sql.Error, Problem } {
     let tree = std.sys.Env.var("PDXH_WORKTREE_SESSION")
-    let session = tree ?? "s${std.sys.Clock.now()}"
-    let run = Run { interactive: true, session: session.clone(), turn: 0, fs: overlay(), context: freeze() }
-    let prefix = stamp("${run.context.prefix}${run.context.tools}")
     let fs = if std.sys.Env.var("PDXH_SANDBOX_FS") == .Some("memfd") { "memfd" } else { "ovl" }
-    let panel = Panel { model: model.clone(), port, fs, worktree: tree.is_some(), limit: run.context.limit,
-        prefix: prefix[3..11].clone(), paths: workspace_paths(run.fs) ?? [] }
-    log_line(mut panel, "pdxh · $session")
-    if !prompt.is_empty() { panel.queue.push(prompt.clone()) }
-    provide { Dashboard(panel), Interactive(port),
-        InteractiveShell, gate.MuxApprovalGate, ReadOnlyVerifier(model) } {
-        chat_loop(mut run, model)?
+    let initial = Panel { model: model.clone(), port, fs, worktree: tree.is_some(), prefix: "" }
+    provide { Dashboard(initial), InteractiveShell, gate.MuxApprovalGate } {
+        let active = Model { id: model.clone(), port }
+        if model.is_empty() {
+            let .Some(choice) = choose_model(false)? else { return }
+            active = choice.clone()
+        }
+        let first = true
+        let id = tree.clone() ?? "s${std.sys.Clock.now()}"
+        let tier = gate.Tier.Tier2_WorkspaceWrite
+        let dry = false
+        loop {
+            let run = Run { interactive: true, session: id.clone(), turn: 0, tier, dry, fs: overlay(), context: freeze() }
+            let prefix = stamp("${run.context.prefix}${run.context.tools}")
+            let panel = Panel { model: active.id.clone(), port: active.port, fs: initial.fs.clone(),
+                worktree: tree.is_some(), limit: run.context.limit, prefix: prefix[3..11].clone(),
+                paths: workspace_paths(run.fs) ?? [] }
+            log_line(mut panel, "pdxh · $id · /model to change model")
+            if first && !prompt.is_empty() { panel.queue.push(prompt.clone()) }
+            first = false
+            Console.start(panel)
+            loop {
+                let change = provide { Interactive(active.port), ReadOnlyVerifier(active.id) } {
+                    chat_loop(mut run, active.id)?
+                }
+                if !change { return }
+                if choose_model(true)? is .Some(choice) {
+                    if choice != active {
+                        // Keep restrictions across a switch. Host privileges and
+                        // remembered approvals belong only to the old session.
+                        tier = if run.tier == .Tier1_ReadOnly { gate.Tier.Tier1_ReadOnly } else { gate.Tier.Tier2_WorkspaceWrite }
+                        dry = run.dry
+                        active = choice.clone()
+                        id = "s${std.sys.Clock.now()}"
+                        break
+                    }
+                    Console.say("Workspace default saved")
+                }
+            }
+        }
     }
 }

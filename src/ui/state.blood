@@ -12,7 +12,7 @@ pub struct Panel {
     approval: str = "", decision: Option<gate.Reply> = .None, note: bool = false,
     page: u64 = 0, dirty: bool = true, width: u64 = 80, height: u64 = 24,
     decoder: terminal.InputStream = terminal.input_stream(), pending: std.bytes.Bytes = std.bytes.Bytes.new(),
-    painted: u64 = 0,
+    painted: u64 = 0, menu: ModelMenu = ModelMenu {},
 }
 
 priv struct Candidate { path: str, score: i64 }
@@ -72,6 +72,7 @@ priv fn submit(mut p: Panel, steer: bool) {
 
 priv fn press(mut p: Panel, code: u32, mods: u8) {
     p.dirty = true
+    if p.menu.active { model_key(mut p.menu, code, mods); return }
     let ctrl = (mods & terminal.MOD_CTRL) != 0
     let enter = code == terminal.KEY_ENTER
     let esc = code == terminal.KEY_ESCAPE || (ctrl && code == 'c')
@@ -148,7 +149,7 @@ priv fn decode_input(mut p: Panel, now: u64) {
                 } else { press(mut p, code, mods) }
             },
             .Paste { span } => {
-                if p.approval.is_empty() || p.note {
+                if !p.menu.active && (p.approval.is_empty() || p.note) {
                     let value = std.text.from_utf8_lossy(p.pending.view_span(span))
                     if p.editor.text().len() + value.len() <= 8192 { let _ = p.editor.paste(value); picker(mut p) }
                     p.dirty = true

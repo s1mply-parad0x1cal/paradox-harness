@@ -30,6 +30,7 @@ priv fn diff_rows(mut rows: Vec<str>, text: str, width: u64) {
 }
 
 priv fn frame(p: Panel) -> str {
+    if p.menu.active { return menu_frame(p.menu, p.width, p.height) }
     // Walk backwards just far enough to fill the viewport and scroll offset.
     let rows: Vec<str> = []
     for k in 0..p.log.len() {

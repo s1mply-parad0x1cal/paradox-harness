@@ -1,0 +1,83 @@
+namespace pdxh
+
+@derive(Eq, sql.Row)
+pub struct Model {
+    pub port: u16,
+    pub id: str,
+}
+
+// Only explicit loopback targets. A single worker pin overrides even a
+// previously saved choice, including when the pinned worker is offline.
+pub fn discovery_ports(pin: Option<str>, list: Option<str>) -> Vec<u16> fails { Problem } {
+    if pin.is_some() { return [engine_port(pin)?] }
+    let .Some(csv) = list else { return [18080, 8080, 11434, 1234] }
+    let ports: Vec<u16> = []
+    if csv.len() > 64 { fail .Invalid }
+    for field in csv.split(",") {
+        let port = engine_port(.Some(field.trim()))?
+        if !ports.contains(port) { ports.push(port) }
+        if ports.len() > 8 { fail .Invalid }
+    }
+    if ports.is_empty() { fail .Invalid }
+    move ports
+}
+
+priv fn chat_model(item: std.json.Cursor) -> bool {
+    if (item.str_or("task", "") ?? "") == "embeddings" { return false }
+    let .Ok(arch) = try item.field("architecture") else { return true }
+    let .Ok(outputs) = try arch.field("output_modalities") else { return true }
+    while (outputs.next_elem() ?? .None) is .Some(kind) {
+        if (kind.as_str() ?? "") == "text" { return true }
+    }
+    false
+}
+
+pub fn catalog(text: str, port: u16) -> Vec<Model> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    let _ = root.raw()?
+    let data = root.field("data")?
+    let models: Vec<Model> = []
+    while data.next_elem()? is .Some(item) {
+        let id = item.str_or("id", "") ?? ""
+        if id.is_empty() || id.len() > 256 || id.trim() != id || terminal.has_term_hazard(id) ||
+            id.contains("\n") || id.contains("\r") || !chat_model(item) { continue }
+        let option = Model { port, id: move id }
+        if !models.contains(option) { models.push(move option) }
+        if models.len() == 128 { break }
+    }
+    move models
+}
+
+// HttpStream performs exactly one GET. Never follow a route or warm a worker.
+priv fn probe(port: u16) -> Vec<Model>
+    needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { http.ClientError, std.json.Bad } {
+    let req = http.ClientRequest.get("http://127.0.0.1:$port/v1/models")
+    req.timeout = http.ClientTimeout { connect_ms: 150, headers_ms: 400, idle_ms: 250, total_ms: 550 }
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(524288) }
+    let stream = http.HttpStream.open(req, config)?
+    defer http.HttpStream.close(move stream)
+    if stream.status() != 200 { return [] }
+    catalog(stream.read_all_text()?, port)?
+}
+
+pub fn discover(ports: Vec<u16>) -> Vec<Model>
+    needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let models: Vec<Model> = []
+    for port in ports {
+        let found: Option<Vec<Model>> = try probe(port)
+        if found is .Some(items) { models.append_cloned(items) }
+    }
+    move models
+}
+
+namespace pdxh.ledger
+
+pub fn default_model() -> Option<pdxh.Model> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<pdxh.Model>("SELECT port,id FROM model_default WHERE slot=1", [])?
+}
+
+pub fn remember_model(model: pdxh.Model) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT OR REPLACE INTO model_default(slot,port,id) VALUES(1,?,?)",
+        [sql.int(model.port.to_i64()), sql.text(model.id)])?
+}

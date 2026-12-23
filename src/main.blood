@@ -17,8 +17,7 @@ pub fn main()
     fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.is_empty() { banner()?; return }
-        if args[0] == "__sandbox_init" {
+        if !args.is_empty() && args[0] == "__sandbox_init" {
             provide { std.os.Libc, LinuxFs, SandboxSys } { sandbox_init(args) }
             return
         }
@@ -28,7 +27,11 @@ pub fn main()
                 break true
             }
         } else { false }
-        if args.is_empty() { fail Problem.Invalid }
+        if args.is_empty() {
+            if plain || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { banner()?; return }
+            args.push("chat")
+            args.push("")
+        }
         if args[0] == "replay" && (args.len() == 2 || (args.len() == 3 && args[2] == "--fault")) {
             let tape = std.sys.Fs.read_text(args[1])?
             if tape.len() > 8388608 { fail .TooLarge }

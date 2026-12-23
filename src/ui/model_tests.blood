@@ -1,0 +1,118 @@
+namespace pdxh
+
+test "launcher respects a pinned worker and validates discovery targets" {
+    assert discovery_ports(.Some("51337"), .Some("8080,18080"))? == [51337]
+    assert discovery_ports(.None, .Some("8123, 8080,8123"))? == [8123, 8080]
+    assert (try discovery_ports(.Some("0"), .None)).is_err()
+    assert (try discovery_ports(.None, .Some("8080,https://example.org"))).is_err()
+    assert (try discovery_ports(.None, .Some("1,2,3,4,5,6,7,8,9"))).is_err()
+}
+
+test "model catalogue drops duplicate, non-chat and unsafe IDs and preserves endpoint identity" {
+    let text = "{\"data\":[{\"id\":\"a\"},{\"id\":\"a\"},{\"id\":42},{\"id\":\"\"},{\"id\":\"bad\\u001b[2J\"},{\"id\":\"bad\\nid\"},{\"id\":\"embed\",\"architecture\":{\"output_modalities\":[\"embeddings\"]}},{\"id\":\"b\"}]}"
+    let entries = catalog(text, 8080)?
+    assert entries.len() == 2 && entries[0].id == "a" && entries[1].id == "b"
+    let menu = model_menu([8080], entries, .Some(Model { id: "b", port: 18080 }), false)
+    assert !menu.available
+    assert menu_frame(menu, 80, 15).contains("Saved model unavailable")
+    assert (try catalog("not json", 8080)).is_err()
+}
+
+priv fn serve_catalog(listener: std.os.Fd, body: str) needs { std.sys.Net, std.os.Libc }
+    fails { std.sys.IoError } {
+    if !test_ready(listener) { fail std.sys.io(.TimedOut, "model list") }
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        if !test_ready(fd) || std.sys.Net.recv(fd, mut bytes)? == 0 || bytes.len() > 8192 {
+            fail std.sys.io(.Invalid, "catalog request")
+        }
+        let req = std.text.from_utf8_lossy(bytes.view_of())
+        if req.contains("\r\n\r\n") {
+            if !req.starts_with("GET /v1/models HTTP/1.1\r\n") { fail std.sys.io(.Invalid, "expected GET") }
+            break
+        }
+    }
+    std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+}
+
+test "PTY bare launcher selects across engines, changes and remembers the exact workspace default" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move b)
+        let one = std.sys.Net.local_port(a)?
+        let two = std.sys.Net.local_port(b)?
+        let opts = pty.SpawnOptions { cwd: tmp.path(), env: .Clear([("PDXH_ENGINE_PORTS", "$one,$two")]) }
+        let alpha = "{\"data\":[{\"id\":\"alpha\"}]}"
+        let beta = "{\"data\":[{\"id\":\"beta\"}]}"
+        for i in 0..2 {
+            let p = pty.Pty.spawn(bin, [], opts)?
+            defer dispose_pty(move p)
+            serve_catalog(a, alpha)?
+            serve_catalog(b, beta)?
+            let view = until(mut p, "Enter save")?
+            assert view.contains("alpha") && view.contains("beta")
+            if i == 0 {
+                p.write_all("\r")?
+                let _ = until(mut p, "alpha:$one")?
+                p.write_all("/tier read\r")?
+                let _ = until(mut p, "Tier read")?
+                p.write_all("/model\r")?
+                serve_catalog(a, alpha)?
+                serve_catalog(b, beta)?
+                let _ = until(mut p, "start fresh chat")?
+                p.write_all("bet\r")?
+            } else {
+                assert view.contains("★ :$two")
+                p.write_all("\r")?
+            }
+            let mode = if i == 0 { "read" } else { "chat" }
+            let _ = until(mut p, "beta:$two $mode")?
+            p.write_all("test\r")?
+            let body = ""
+            let fd = fixture_request(b, mut body, fixture_answer())?
+            defer std.sys.Net.close_quiet(move fd)
+            assert body.contains("\"model\":\"beta\"")
+            let _ = until(mut p, "finished")?
+            p.write_all("/quit\r")?
+            for _ in 0..100 {
+                if p.try_wait().is_some() { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            assert p.try_wait() == .Some(.Exited(0))
+        }
+    }
+}
+
+test "PTY missing models offer retry and cancel without persisting a choice" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move fd)
+        let port = std.sys.Net.local_port(fd)?
+        let opts = pty.SpawnOptions { cwd: tmp.path(), env: .Clear([("PDXH_ENGINE_PORT", "$port")]) }
+        let p = pty.Pty.spawn(std.sys.Fs.resolve("pdxh")?, [], opts)?
+        defer dispose_pty(move p)
+        serve_catalog(fd, "{\"data\":[]}")?
+        let _ = until(mut p, "No models found")?
+        p.write_all("r")?
+        serve_catalog(fd, "{\"data\":[{\"id\":\"ready\"}]}")?
+        let _ = until(mut p, "ready")?
+        p.write_all("\x1b")?
+        for _ in 0..100 {
+            if p.try_wait().is_some() { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert p.try_wait() == .Some(.Exited(0))
+        provide { sql.sqlite.Open("${tmp.path()}/.pdxh/ledger.db", .{}) } {
+            assert ledger.default_model()?.is_none()
+        }
+    }
+}
