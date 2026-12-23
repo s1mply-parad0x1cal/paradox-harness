@@ -1,0 +1,110 @@
+namespace pdxh
+
+// Each request owns a fresh nonblocking loopback socket. Dropping it also
+// discards any unterminated tool calls when the operator interrupts a turn.
+pub layer Interactive(port: u16): engine.EngineTransport needs {
+    Console, std.sys.Net, std.sys.Clock, engine.Monitor
+} {
+    fn chat(body: str) -> engine.Response fails { engine.Error, std.json.Bad } {
+        let verify = !body.contains("\"tools\":")
+        let policy = Console.policy("")
+        let content = if verify && (policy == "on" || policy == "verifier") {
+            body.replace("\"enable_thinking\":false", "\"enable_thinking\":true")
+        } else { body.clone() }
+        try { interactive_stream(port, content, verify)? } catch {
+            std.sys.IoError { .. } => fail engine.Error.Transport,
+            _ => ?
+        }
+    }
+}
+
+priv fn check_interrupt() needs { Console, engine.Monitor } fails { engine.Error } {
+    if Console.interrupted() || engine.Monitor.cancelled() { fail engine.Error.Cancelled }
+}
+
+priv fn interactive_stream(port: u16, body: str, verify: bool) -> engine.Response
+    needs { Console, std.sys.Net, std.sys.Clock, engine.Monitor }
+    fails { engine.Error, std.json.Bad, std.sys.IoError } {
+    check_interrupt()?
+    let .Ok(url) = try http.parse_url("http://127.0.0.1:$port/v1/chat/completions") else { fail .Invalid }
+    let request_bytes: Option<str> = try http.request_text_accept(.Post, url, "text/event-stream", "Content-Type: application/json\r\n", body)
+    let .Some(req) = request_bytes else { fail .Invalid }
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(req)
+    let start = std.sys.Clock.now()
+    let fd = match move std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port))? {
+        .Connected { fd } => move fd,
+        .InProgress { fd } => move fd,
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let raw = fd.borrow().raw_fd()
+    let offset = 0u64
+    while offset < tx.len() {
+        let ready = Console.pump(raw, true, 80)
+        check_interrupt()?
+        if std.sys.Clock.now()-start > 10000000000 { fail .Transport }
+        if !ready { continue }
+        if offset == 0 { std.sys.Net.connect_finish(fd)? }
+        let sent = std.sys.Net.send_from(fd, tx, offset)?
+        if sent == 0 { fail .Transport }
+        offset += sent
+    }
+    let wire = std.bytes.Bytes.new()
+    let chunk = http.ChunkedDecoder.new()
+    let parser = http.SseParser.new()
+    let response = engine.Response {}
+    let headers = true
+    let chunked = false
+    let limit = 8388608u64
+    let used = 0u64
+    let idle = start
+    while !response.done {
+        let ready = Console.pump(raw, false, 80)
+        check_interrupt()?
+        let now = std.sys.Clock.now()
+        let timeout = if headers { 120000000000u64 } else { 60000000000u64 }
+        if now-start >= 300000000000 || now-idle >= timeout { fail .Transport }
+        if !ready { continue }
+        if std.sys.Net.recv_upto(fd, mut wire, 16384)? == 0 { fail .Incomplete }
+        idle = now
+        let first = 0u64
+        if headers {
+            if std.bytes.find(wire.view_of(), 0, wire.len(), "\r\n\r\n") == wire.len() {
+                if wire.len() > 65536 { fail .Limit }
+                continue
+            }
+            let .Ok(head) = try http.parse_reply_head(wire.view_of(), false) else { fail .Transport }
+            if head.status != 200 { fail .Transport }
+            headers = false
+            first = head.body_start
+            match head.framing {
+                .Empty => fail .Incomplete,
+                .Chunked => chunked = true,
+                .Sized { len } => { if len > limit { fail .Limit }; limit = len },
+                .UntilClose => (),
+            }
+        }
+        let data = std.bytes.Bytes.new()
+        let src = wire.view_of()[first..wire.len()]
+        if chunked {
+            let fed: Option<u64> = try chunk.feed_bounded(src, mut data, limit)
+            if fed.is_none() { fail .Transport }
+        } else { data.push_bytes(src) }
+        used += data.len()
+        if used > limit { fail .Limit }
+        wire.clear()
+        let pos = 0u64
+        while pos < data.len() {
+            let .Ok(item) = try parser.step(data.view_of(), mut pos) else { fail .Invalid }
+            let .Some(msg) = item else { break }
+            let _ = Console.pump(-1, false, 0)
+            check_interrupt()?
+            let trace = engine.event(mut response, msg.data)?
+            Console.stream(trace, if verify { "" } else { response.answer.clone() })
+            if response.done { break }
+        }
+        if !response.done && (used == limit || (chunked && chunk.is_done())) { fail .Incomplete }
+    }
+    move response
+}

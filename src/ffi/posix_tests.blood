@@ -122,3 +122,10 @@ test "shell compiles in private work and reaps a detached namespace at its deadl
         assert (try launch("./pdxh", "true", 1000, false, "invalid")).is_err()
     }
 }
+
+namespace pdxh
+
+pub fn test_ready(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    let fds = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
+    (std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 5000) ?? 0) > 0
+}

@@ -1,0 +1,122 @@
+namespace pdxh
+
+priv fn tail_start(n: u64, keep: u64) -> u64 { if n > keep { n - keep } else { 0 } }
+
+// Only fixed SGR sequences reach the terminal. Clip and wrap by cell width.
+priv fn wrap(mut rows: Vec<str>, text: str, width: u64, color: str) {
+    for part in text.split("\n") {
+        let line = terminal.sanitize_visible(part)
+        let pos = 0u64
+        if line.is_empty() { rows.push("") }
+        while pos < line.len() {
+            let span = ui.tokens.next_wrapped_line(line, width, mut pos)
+            rows.push("\x1b[${color}m${line[span.start..span.end]}")
+        }
+    }
+}
+
+priv fn status_bar(p: Panel) -> str {
+    let tree = if p.worktree { " [worktree]" } else { "" }
+    let tail = ":${p.port} ${p.tier}/${p.fs}$tree ${p.tokens}/${p.limit} Z0#${p.prefix} T${p.turn} OK${p.receipts}"
+    let name = ui.tokens.fit(terminal.sanitize_visible(p.model), tail_start(p.width, tail.len()), .Middle)
+    ui.tokens.fit("$name$tail", p.width, .Right)
+}
+
+priv fn diff_rows(mut rows: Vec<str>, text: str, width: u64) {
+    for line in text.lines() {
+        let color = if line.starts_with("+") { "32" } else if line.starts_with("-") { "31" } else { "93" }
+        wrap(mut rows, line, width, color)
+    }
+}
+
+priv fn frame(p: Panel) -> str {
+    // Walk backwards just far enough to fill the viewport and scroll offset.
+    let rows: Vec<str> = []
+    for k in 0..p.log.len() {
+        let text = p.log[p.log.len()-1-k]
+        let block: Vec<str> = []
+        if text.starts_with("BLAKE3 ") { diff_rows(mut block, text, p.width) }
+        else { wrap(mut block, text, p.width, if text.starts_with("› ") { "96" } else { "0" }) }
+        block.reverse()
+        rows.append_cloned(block)
+        if rows.len() >= p.height+p.page { break }
+    }
+    rows.reverse()
+    if !p.answer.is_empty() { wrap(mut rows, p.answer, p.width, "0") }
+    if !p.thinking.is_empty() && p.approval.is_empty() {
+        let mode = if p.folded { "+" } else { "-" }
+        wrap(mut rows, "$mode think · ${p.elapsed}s · ~${p.trace_tokens} tok  ^O", p.width, "2")
+        if !p.folded {
+            let preview: Vec<str> = []
+            wrap(mut preview, p.thinking, p.width, "2")
+            for k in tail_start(preview.len(), 5)..preview.len() { rows.push(preview[k].clone()) }
+        }
+    }
+    let bottom: Vec<str> = []
+    if !p.approval.is_empty() {
+        diff_rows(mut rows, p.approval, p.width)
+        let label = if p.note { "Reject with redirect · Enter" } else { "Approve?  y once  s scope  n reject  N note  · 30s" }
+        bottom.push("\x1b[1;33m${ui.tokens.fit(label, p.width, .Right)}")
+    } else if p.at.is_some() {
+        for k in 0..p.choices.len() {
+            let style = if k == p.pick { "7" } else { "2" }
+            bottom.push("\x1b[${style}m${ui.tokens.fit(terminal.sanitize_visible(p.choices[k]), p.width, .Middle)}")
+        }
+    } else {
+        let hint = if p.busy { "Esc cancel · ^S steer · Enter queue (${p.queue.len()}) · ^O think" }
+            else { "@ files · ^J newline · /help · PgUp/PgDn" }
+        bottom.push("\x1b[2m${ui.tokens.fit(hint, p.width, .Right)}")
+    }
+    let draft = p.editor.text()
+    let i = p.editor.caret()
+    let editor: Vec<str> = []
+    wrap(mut editor, "› ${draft[0..i]}▏${draft[i..draft.len()]}", p.width, "96")
+    for k in tail_start(editor.len(), 6)..editor.len() { bottom.push(editor[k].clone()) }
+    bottom.push("\x1b[7m${status_bar(p)}")
+    let n = tail_start(p.height, bottom.len())
+    let skip = if rows.len() > n && p.page > rows.len()-n { rows.len()-n } else if rows.len() > n { p.page } else { 0 }
+    let end = rows.len()-skip
+    let out = "\x1b[H"
+    for _ in 0..tail_start(n, end) { out.push("\x1b[0m\x1b[K\r\n") }
+    for k in tail_start(end, n)..end { out.push("${rows[k]}\x1b[0m\x1b[K\r\n") }
+    for k in tail_start(bottom.len(), p.height)..bottom.len() {
+        out.push("${bottom[k]}\x1b[0m\x1b[K")
+        if k+1 < bottom.len() { out.push("\r\n") }
+    }
+    move out
+}
+
+priv fn hunk_start(field: str) -> u64 {
+    if field.len() < 2 { return 0 }
+    let parts = field[1..field.len()].clone().split(",")
+    std.num.parse_u64(parts[0]) ?? 0
+}
+
+pub fn numbered(delta: str, before: str) -> str {
+    let out = "BLAKE3 ${stamp(before)}\n"
+    let old = 0u64
+    let new = 0u64
+    for line in delta.lines() {
+        if line.starts_with("@@ ") {
+            let fields = line.split(" ")
+            if fields.len() >= 3 {
+                old = hunk_start(fields[1])
+                new = hunk_start(fields[2])
+            }
+        } else if old != 0 || new != 0 {
+            if line.starts_with("-") {
+                out.push("-$old ${line[1..line.len()]}\n")
+                old += 1
+                continue
+            }
+            if line.starts_with("+") {
+                out.push("+$new ${line[1..line.len()]}\n")
+                new += 1
+                continue
+            }
+            if line.starts_with(" ") { old += 1; new += 1 }
+        }
+        out.push("$line\n")
+    }
+    move out
+}

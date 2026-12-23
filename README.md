@@ -27,7 +27,9 @@ blood lint src tests
 ```
 
 Only the initial package fetch needs GitHub. Offline tests exercise real
-Unix sockets, shell commands and a Clang compile. Use a Linux x86-64
+PTYs, an ephemeral loopback SSE fixture, Unix sockets, shell commands and
+a Clang compile. Leave the approval socket free for the PTY tests and run
+them in a login session with a writable `/run/user/$UID`. Use a Linux x86-64
 host with a merged `/usr`, glibc with pidfd wrappers, user namespaces,
 tmpfs, procfs, seccomp, `openat2`, `renameat2` and `close_range`.
 The launcher needs no external sandbox, timeout utility, Python or
@@ -49,7 +51,8 @@ to the worker. Verify its placement before using these inference examples.
 
 ```sh
 ./pdxh read Qwen3.5-9B-pdx "Find the permission model and summarize its checks."
-./pdxh chat gemma-4-12b-it-pdx "Inspect the failing test and propose a fix."
+./pdxh chat Qwen3.5-9B-pdx
+./pdxh --plain chat Qwen3.5-9B-pdx "Inspect the failing test and propose a fix."
 ./pdxh dry Qwen3.5-9B-pdx "Stage a fix for the typo in README.md."
 ```
 
@@ -58,25 +61,75 @@ to the worker. Verify its placement before using these inference examples.
 | `replay` | Tier 0 simulation with no live transport or shell |
 | `read` | Tier 1 with in-memory receipts and no disk spill |
 | `run` | One Tier 2 turn with terminal approval |
-| `chat` | Tier 2 conversation with a frozen prefix, `/undo` and `/quit` |
+| `chat` | Tier 2 conversation with a frozen prefix and optional initial prompt |
 | `dry` | Stage in memory and ask before flushing, with shell disabled |
 | `socket` | Tier 2 using the same-UID Unix approval listener |
 | `headless` | Tier 2 with all approval prompts rejected |
 | `host` | Explicit Tier 3 with automatic shell and overwrite approval |
 
-The terminal accepts `once`, `scope` or `reject`. Scope applies to the same
-action in this session. In socket mode connect to
+Line-oriented approvals accept `once`, `scope` or `reject`. Scope applies to the same
+action in this session. In socket mode or interactive chat, connect to
 `/run/user/$UID/pdxh-approve.sock` while approval is pending. Read the JSON
 line containing `scope`, then send one newline-terminated frame such as
 `{"decision":"allow_once"}`. Other decisions are `allow_scope` and `reject`.
 The listener checks peer credentials and fails closed after 30 seconds.
 
-Set `PDXH_VERBOSE=1` for live reasoning on stderr. Previous reasoning is
+Set `PDXH_VERBOSE=1` for live reasoning on stderr in line mode. Previous reasoning is
 excluded from subsequent requests. The Qwen 9B profile disables thinking.
 Create `.pdxh/cancel` to interrupt a stream and remove it before resuming.
 In chat mode, place a UTF-8 instruction of up to 8192 bytes in
 `.pdxh/steer` to interrupt and redirect the current turn. These controls
-are checked between SSE events. Allow up to twelve model requests per turn.
+are checked between SSE events. Interactive chat also checks while waiting
+for data and consumes the cancel file. Allow up to twelve model requests per turn.
+
+## Interactive chat
+
+`pdxh chat MODEL [PROMPT]` opens the full-screen interface when both stdin
+and stdout are terminals. Use `--plain` to keep the line interface with
+`/undo` and `/quit`. Redirecting either stream also selects line mode.
+All other CLI modes stay line-oriented. For an isolated checkout, use
+`pdxh --worktree chat MODEL`. Workspace setup and WAL reconciliation run
+before raw mode. The terminal is restored before the patch path is printed.
+
+The bottom row shows the model and port, tier, sandbox filesystem
+(`ovl` or `memfd`), worktree badge, estimated context use and limit,
+the frozen prefix and tool schema hash (`Z0#`), turn (`T`) and count of
+successful receipts (`OK`). Page Up and Page Down scroll the transcript.
+
+| Key | Action |
+| --- | --- |
+| Enter | Submit a prompt or queue it while a turn runs |
+| Ctrl+J or Shift+Enter | Insert a newline. Use Ctrl+J if the terminal sends plain Enter for Shift+Enter |
+| Up / Down | Recall history or move through picker results |
+| `@` | Fuzzy-find a workspace path. Tab or Enter inserts it. The picker uses the bounded, gitignore-aware search walker at startup |
+| Esc or Ctrl+C | Cancel an in-flight stream and discard partial tool calls |
+| Ctrl+S or Alt+Enter | Interrupt the stream and append the draft as a redirect in the same turn |
+| Ctrl+O | Toggle the dim five-line reasoning preview and the one-line time and estimated token badge |
+
+Tier 2 prompts show numbered changes and a BLAKE3 pre-image stamp for
+edits and overwrites, or the sandbox command and timeout for shell runs.
+Press `y` once, `s` for the same scope, `n` to reject or uppercase `N`
+to enter a rejection note and redirect the model. The first keyboard or
+same-UID socket decision wins. If the socket is unavailable the keyboard
+still works. An unanswered prompt rejects after 30 seconds.
+
+| Command | Action |
+| --- | --- |
+| `/undo [turn]` | Reverse the specified turn or the current turn after checking the committed bytes |
+| `/diff` | Show net committed changes. In dry mode review staged files and approve or reject flushing them |
+| `/tier read\|dry\|chat\|host` | Change permissions and clear remembered approvals. Host auto-approves writes and sandboxed commands |
+| `/think on\|off\|verifier` | Request reasoning for all calls, no calls or just the verifier |
+| `/skill NAME` | Append a discovered skill body without rebuilding the prefix |
+| `/verify [TASK]` | Send one isolated tool-free request with scrubbed evidence and display Pass or Hold |
+| `/compact` | Replace completed tool outputs with markers, preserving call IDs and the frozen prefix |
+| `/clear` | Clear the display history and retain the conversation |
+| `/help`, `/quit` | List commands or leave the session |
+
+Dry mode disables shell execution and keeps staged bytes in memory until
+`/diff` succeeds. Rejecting the flush leaves them staged. Pending edits
+block tier changes. Quitting discards unflushed changes. Switching to
+`read` restricts tools within the current chat session, which retains its
+disk ledger. Use the standalone `read` mode for an in-memory ledger.
 
 ## Data and safety boundaries
 

@@ -1,0 +1,203 @@
+namespace pdxh
+
+priv fn update_bar(run: Run) needs { Console, sql.Db } fails { sql.Error } {
+    let tier = if run.dry { "dry" } else if run.tier == .Tier1_ReadOnly { "read" }
+        else if run.tier == .Tier3_HostPrivileged { "host" } else { "chat" }
+    let count = sql.scalar<i64>("SELECT count(*) FROM tool_receipts WHERE session=? AND status=0", [sql.text(run.session)])?
+    Console.status(tier, run.turn, estimate(run.context), count)
+}
+
+priv fn session_diff(run: Run) needs { sql.Db, Console } fails { sql.Error } {
+    let rows = sql.query_as<ledger.Image>("SELECT u.call_id,u.path,u.existed,u.original,u.expected FROM undo_blobs u JOIN tool_receipts r ON r.session=u.session AND r.turn=u.turn AND r.call_id=u.call_id AND r.target=u.path WHERE u.session=? AND r.status=? ORDER BY u.seq",
+        [sql.text(run.session), sql.int(if run.dry { 100 } else { 0 })])?
+    let net: Vec<ledger.Image> = []
+    for row in rows {
+        let found = for i in 0..net.len() {
+            if net[i].path == row.path {
+                net[i].expected = row.expected.clone()
+                break true
+            }
+        } else { false }
+        if !found { net.push(row.clone()) }
+    }
+    let any = false
+    for img in net {
+        if img.existed && img.expected == img.original { continue }
+        let before = std.text.from_utf8_slice(img.original) ?? ""
+        let after = std.text.from_utf8_slice(img.expected) ?? ""
+        let name = if img.existed { img.path.clone() } else { "/dev/null" }
+        let delta = diff.format_unified(before, after, name, img.path, 3).to_str() ?? ""
+        Console.say(numbered(delta, before))
+        any = true
+    }
+    if !any { Console.say("No changes") }
+}
+
+priv fn prune_outputs(mut context: Context) -> u64 {
+    let count = 0u64
+    for k in 0..context.messages.len() {
+        let msg = std.json.Cursor.new(context.messages[k])
+        if (msg.str_or("role", "") ?? "") != "tool" { continue }
+        let id = msg.str_or("tool_call_id", "") ?? ""
+        if id.is_empty() || (msg.str_or("content", "") ?? "") == "[pruned]" { continue }
+        context.messages[k] = "{\"role\":\"tool\",\"tool_call_id\":${std.json.encode(id)},\"content\":\"[pruned]\"}"
+        count += 1
+    }
+    count
+}
+
+priv fn slash(mut run: Run, input: str) needs { Console, sql.Db, Changes, std.sys.Fs, gate.ApprovalGate, Verifier }
+    fails { Problem, sql.Error, std.sys.IoError, std.Malformed } {
+    let n = input.find_from(" ", 0) ?? input.len()
+    let cmd = input[0..n]
+    let arg = input[n..input.len()].trim()
+    if cmd == "/clear" { Console.clear(); return }
+    if cmd == "/undo" {
+        if run.dry || run.tier == .Tier1_ReadOnly { fail .Denied }
+        let turn = if arg.is_empty() { run.turn } else { std.num.parse_i64(arg) ?? 0 }
+        if turn < 1 || turn > run.turn { fail .Invalid }
+        undo_turn(run.session, turn)?
+        Console.say("Restored turn $turn")
+        run.context.messages.push(message("user", "Turn $turn was rolled back. Read fresh stamps before editing."))
+    } else if cmd == "/diff" {
+        session_diff(run)?
+        if run.dry && !run.fs.changed.is_empty() {
+            flush(mut run)?
+            Console.say("Staged edits committed")
+        }
+    } else if cmd == "/tier" {
+        if !run.fs.changed.is_empty() { Console.say("Pending edits · /diff to review"); return }
+        if arg == "read" { run.tier = .Tier1_ReadOnly }
+        else if arg == "host" { run.tier = .Tier3_HostPrivileged }
+        else if arg == "dry" || arg == "chat" { run.tier = .Tier2_WorkspaceWrite }
+        else { fail .Invalid }
+        run.dry = arg == "dry"
+        run.scopes.clear()
+        Console.say("Tier $arg")
+    } else if cmd == "/think" {
+        if arg != "on" && arg != "off" && arg != "verifier" { fail .Invalid }
+        run.context.thinking = Console.policy(arg)
+        Console.say("Thinking $arg")
+    } else if cmd == "/skill" {
+        let body = load_skill(run.context, run.fs, arg)?
+        run.context.messages.push(message("user", scrub(body)))
+        Console.say("Loaded skill $arg")
+    } else if cmd == "/compact" {
+        let count = prune_outputs(mut run.context)
+        Console.say("Pruned $count tool outputs")
+    } else if cmd == "/verify" {
+        let task = if arg.is_empty() { "Verify the most recent task against the tool evidence." } else { arg.clone() }
+        let evidence = compact(scrub(std.text.join(run.context.messages, "\n")))
+        match Verifier.verify_subagent(task, evidence) {
+            .Pass => Console.say("Pass"),
+            .Hold(reason) => Console.say("Hold · $reason"),
+        }
+    } else {
+        Console.say("/undo [turn]   /diff   /tier read|dry|chat|host   /think on|off|verifier\n/skill name   /verify [task]   /compact   /clear   /quit")
+    }
+}
+
+priv fn redirect_turn(mut run: Run) needs { Console, std.sys.Fs }
+    fails { Problem, std.sys.IoError, std.Malformed } {
+    let update = Console.redirect()
+    if std.sys.Fs.exists(".pdxh/cancel")? {
+        std.sys.Fs.remove(".pdxh/cancel")?
+        Console.say("Cancelled")
+        return
+    }
+    if update.is_empty() && std.sys.Fs.exists(".pdxh/steer")? {
+        let info = std.sys.Fs.lstat(".pdxh/steer")?
+        if info.kind != .File || info.len > 8192 { fail .Invalid }
+        update = std.sys.Fs.read_text(".pdxh/steer")?
+        std.sys.Fs.remove(".pdxh/steer")?
+    }
+    if update.is_empty() { Console.say("Cancelled"); return }
+    Console.say("↳ $update")
+    run.context.messages.push(message("user", update))
+}
+
+priv fn conversation(mut run: Run, model: str, input: str)
+    needs { Console, Changes, engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db }
+    fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, std.Malformed, sql.Error } {
+    run.turn += 1
+    ledger.begin(run.session, run.turn)?
+    run.context.messages.push(message("user", input))
+    for _ in 0..12 {
+        update_bar(run)?
+        if estimate(run.context) >= run.context.limit { fail engine.Error.Limit }
+        let prior = run.context.messages.len()
+        let reply = try { exchange(mut run, model)? } catch {
+            engine.Error.Cancelled => {
+                redirect_turn(mut run)?
+                if run.context.messages.len() == prior { return }
+                Console.busy(true)
+                continue
+            },
+            _ => ?
+        }
+        if reply is .Some(text) { Console.say(text); return }
+        for i in prior+1..run.context.messages.len() {
+            let m = std.json.Cursor.new(run.context.messages[i])
+            let id = m.str_or("tool_call_id", "")?
+            let output = m.str_or("content", "")?
+            Console.say("• $id\n$output")
+        }
+        if !Console.interrupted() { Console.busy(true) }
+    }
+    fail engine.Error.Limit
+}
+
+priv fn chat_loop(mut run: Run, model: str)
+    needs { Console, Changes, engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db }
+    fails { sql.Error, Problem } {
+    loop {
+        update_bar(run)?
+        let .Some(input) = Console.next() else { return }
+        if input.trim() == "/quit" { return }
+        Console.busy(true)
+        Console.say("› $input")
+        try {
+            if input.starts_with("/") { slash(mut run, input.trim())? }
+            else { conversation(mut run, model, input)? }
+        } catch {
+            engine.Error.Limit => Console.say("Context or round limit reached · /compact"),
+            engine.Error.Transport => Console.say("Engine unavailable · check loopback worker"),
+            engine.Error.Incomplete => Console.say("Incomplete response"),
+            Problem.Denied => Console.say("Rejected"),
+            Problem.Stale => Console.say("Stale file · no overwrite"),
+            Problem.Missing => Console.say("No matching skill or edit"),
+            Problem.Conflict => Console.say("Workspace conflict"),
+            Problem.Invalid => Console.say("Invalid command or request · /help"),
+            Problem.Outside => Console.say("Outside workspace"),
+            Problem.TooLarge => Console.say("Size limit"),
+            Problem.Ambiguous => Console.say("Ambiguous edit"),
+            engine.Error.Invalid => Console.say("Invalid stream"),
+            engine.Error.Cancelled => Console.say("Cancelled"),
+            std.json.Bad { .. } => Console.say("Invalid engine JSON"),
+            std.Malformed { .. } => Console.say("Invalid UTF-8"),
+            std.sys.IoError { .. } => Console.say("I/O failure"),
+            _ => ?
+        }
+        if ledger.unresolved()?.is_some() { fail .Conflict }
+        Console.busy(false)
+    }
+}
+
+pub fn chat_ui(model: str, port: u16, prompt: str)
+    needs { Changes, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs,
+        std.sys.Clock, sql.Db, std.os.Libc, SandboxSys, terminal.HostSys, std.os.ExitCleanup, engine.Monitor }
+    fails { sql.Error, Problem } {
+    let tree = std.sys.Env.var("PDXH_WORKTREE_SESSION")
+    let session = tree ?? "s${std.sys.Clock.now()}"
+    let run = Run { interactive: true, session: session.clone(), turn: 0, fs: overlay(), context: freeze() }
+    let prefix = stamp("${run.context.prefix}${run.context.tools}")
+    let fs = if std.sys.Env.var("PDXH_SANDBOX_FS") == .Some("memfd") { "memfd" } else { "ovl" }
+    let panel = Panel { model: model.clone(), port, fs, worktree: tree.is_some(), limit: run.context.limit,
+        prefix: prefix[3..11].clone(), paths: workspace_paths(run.fs) ?? [] }
+    log_line(mut panel, "pdxh · $session")
+    if !prompt.is_empty() { panel.queue.push(prompt.clone()) }
+    provide { Dashboard(panel), Interactive(port),
+        InteractiveShell, gate.MuxApprovalGate, ReadOnlyVerifier(model) } {
+        chat_loop(mut run, model)?
+    }
+}

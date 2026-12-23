@@ -16,11 +16,11 @@ priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process }
     std.text.from_utf8_slice(out.stdout) ?? ""
 }
 
-pub fn worktree(args: Vec<str>) needs {
+pub fn worktree(args: Vec<str>, plain: bool) needs {
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, LinuxFs
 } fails { std.sys.IoError, Problem } {
     let modes: Vec<str> = ["run", "chat", "dry", "socket", "host", "headless"]
-    if args.len() != 4 || !modes.contains(args[1]) { fail .Invalid }
+    if (args.len() != 4 && !(args.len() == 3 && args[1] == "chat")) || !modes.contains(args[1]) { fail .Invalid }
     let port = engine_port(std.sys.Env.var("PDXH_ENGINE_PORT"))?
     if !git(".", ["rev-parse", "--show-prefix"])?.trim().is_empty() ||
         !git(".", ["ls-tree", "HEAD", "--", ".pdxh"])?.is_empty() { fail .Outside }
@@ -37,7 +37,10 @@ pub fn worktree(args: Vec<str>) needs {
     std.sys.Stdio.eprintln("isolated workspace $path")
     let cmd = std.sys.command("/proc/self/exe")
     cmd.cwd = path.clone()
-    cmd.args = [args[1].clone(), args[2].clone(), args[3].clone()]
+    if plain { cmd.args.push("--plain") }
+    cmd.args.push(args[1].clone())
+    cmd.args.push(args[2].clone())
+    if args.len() == 4 { cmd.args.push(args[3].clone()) }
     let mode = std.sys.Env.var("PDXH_SANDBOX_FS") ?? "overlay"
     let verbose = std.sys.Env.var("PDXH_VERBOSE") ?? "0"
     cmd.env = .Some(["PATH=/usr/bin:/bin", "PDXH_WORKTREE_SESSION=$id", "PDXH_VERBOSE=$verbose",
@@ -51,7 +54,7 @@ pub fn worktree(args: Vec<str>) needs {
     let _ = git(path, ["add", "--intent-to-add", "--all", "--", ".", ":(exclude).pdxh"])?
     let _ = git(path, ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--output=.pdxh/changes.patch", "HEAD", "--", ".", ":(exclude).pdxh"])?
     archive_worktree(id)?
-    std.sys.Stdio.eprintln("worktree results .pdxh/results/$id")
+    std.sys.Stdio.eprintln("worktree results .pdxh/results/$id/changes.patch")
     let _ = git(".", ["worktree", "remove", "--force", path.clone()])?
     if status != .Code(0) { fail .Conflict }
 }

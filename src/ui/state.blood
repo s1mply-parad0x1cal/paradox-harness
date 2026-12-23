@@ -1,0 +1,161 @@
+namespace pdxh
+
+pub struct Panel {
+    model: str, port: u16, prefix: str, fs: str, worktree: bool = false,
+    tier: str = "chat", turn: i64 = 0, receipts: i64 = 0, tokens: u64 = 0, limit: u64 = 32768,
+    editor: tui.TextInputState = tui.TextInputState.multiline(),
+    history: Vec<str> = [], position: u64 = 0, draft: str = "", queue: Vec<str> = [],
+    paths: Vec<str> = [], choices: Vec<str> = [], pick: u64 = 0, at: Option<u64> = .None,
+    log: Vec<str> = [], busy: bool = false, stop: bool = false, quit: bool = false,
+    redirect: str = "", thinking: str = "", answer: str = "", folded: bool = false,
+    start: u64 = 0, elapsed: u64 = 0, trace_tokens: u64 = 0,
+    approval: str = "", decision: Option<gate.Reply> = .None, note: bool = false,
+    page: u64 = 0, dirty: bool = true, width: u64 = 80, height: u64 = 24,
+    decoder: terminal.InputStream = terminal.input_stream(), pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    painted: u64 = 0,
+}
+
+priv struct Candidate { path: str, score: i64 }
+
+priv fn matches(paths: Vec<str>, query: str) -> Vec<str> {
+    let ranked: Vec<Candidate> = []
+    for path in paths {
+        if tui.fuzzy_score(query, path) is .Some(score) {
+            ranked.push(Candidate { path: path.clone(), score })
+        }
+    }
+    ranked.sort_by { a, b => b.score.cmp(a.score) }
+    let found: Vec<str> = []
+    for entry in ranked {
+        found.push(entry.path.clone())
+        if found.len() == 6 { break }
+    }
+    move found
+}
+
+priv fn picker(mut p: Panel) {
+    p.at = .None
+    p.choices.clear()
+    p.pick = 0
+    let text = p.editor.text()
+    let end = p.editor.caret()
+    let .Some(i) = std.bytes.rfind_byte(text[0..end], 64) else { return }
+    if i > 0 && text.byte(i-1) > 32 { return }
+    let query = text[i+1..end]
+    if query.contains(" ") || query.contains("\n") { return }
+    p.at = .Some(i)
+    p.choices = matches(p.paths, query)
+}
+
+priv fn log_line(mut p: Panel, text: str) {
+    if p.log.len() >= 100 { let _ = p.log.remove(0) ?? "" }
+    p.log.push(text.clone())
+    p.dirty = true
+}
+
+priv fn submit(mut p: Panel, steer: bool) {
+    let value = p.editor.text()
+    if value.len() > 8192 || value.trim().is_empty() { return }
+    if p.queue.len() >= 32 && !(steer && p.busy) { return }
+    if p.history.len() >= 100 { let _ = p.history.remove(0) ?? "" }
+    p.history.push(value.clone())
+    p.position = p.history.len()
+    p.draft = ""
+    p.editor.clear()
+    p.at = .None
+    p.page = 0
+    if steer && p.busy {
+        p.redirect = move value
+        p.stop = true
+    } else { p.queue.push(move value) }
+}
+
+priv fn press(mut p: Panel, code: u32, mods: u8) {
+    p.dirty = true
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let enter = code == terminal.KEY_ENTER
+    let esc = code == terminal.KEY_ESCAPE || (ctrl && code == 'c')
+    if code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN {
+        let step = p.height / 2
+        if code == terminal.KEY_PAGE_UP { p.page += step }
+        else { p.page = if p.page > step { p.page-step } else { 0 } }
+        return
+    }
+    if ctrl && code == 'o' { p.folded = !p.folded; return }
+    if !p.approval.is_empty() && p.decision.is_none() {
+        if esc { p.decision = .Some(.Reject); return }
+        if !p.note {
+            if code == 'y' { p.decision = .Some(.AllowOnce) }
+            if code == 's' { p.decision = .Some(.AllowScope) }
+            if code == 'n' { p.decision = .Some(.Reject) }
+            if code == 'N' { p.note = true }
+            return
+        }
+        if enter {
+            submit(mut p, true)
+            p.decision = .Some(.Reject)
+            return
+        }
+    }
+    let up = code == terminal.KEY_UP
+    let down = code == terminal.KEY_DOWN
+    if p.at is .Some(i) {
+        if esc { p.at = .None; if p.busy { p.stop = true }; return }
+        if !p.choices.is_empty() {
+            if up || down {
+                let n = p.choices.len()
+                p.pick = (p.pick + (if up { n-1 } else { 1 })) % n
+                return
+            }
+            if enter || code == terminal.KEY_TAB {
+                let end = p.editor.caret()
+                let _ = p.editor.replace_range(i, end, "${p.choices[p.pick]} ")
+                p.at = .None
+                return
+            }
+        }
+    }
+    if esc {
+        if p.busy { p.stop = true }
+        else if p.editor.is_empty() && ctrl { p.quit = true }
+        else { p.editor.clear() }
+    } else if ctrl && code == 'd' && !p.busy && p.editor.is_empty() { p.quit = true }
+    else if (ctrl && code == 's') || (enter && (mods & terminal.MOD_ALT) != 0) { submit(mut p, true) }
+    else if enter && (mods & terminal.MOD_SHIFT) == 0 { submit(mut p, false) }
+    else if up || down {
+        if p.position == p.history.len() { p.draft = p.editor.text() }
+        if up && p.position > 0 { p.position -= 1 }
+        if down && p.position < p.history.len() { p.position += 1 }
+        p.editor.set_text(if p.position < p.history.len() { p.history[p.position].clone() } else { p.draft.clone() })
+    } else {
+        if p.editor.text().len() >= 8192 && !ctrl && code < 0xe000 { return }
+        let _ = p.editor.handle_key(tui.KeyEvent { code, mods })
+        picker(mut p)
+    }
+}
+
+priv fn decode_input(mut p: Panel, now: u64) {
+    loop {
+        let start = p.decoder.cursor.at
+        let ev = terminal.decode(mut p.decoder, p.pending.view_of(), now)
+        match ev {
+            .None => break,
+            .Key { code, mods, kind, .. } => {
+                if kind == terminal.KEY_RELEASE { continue }
+                // The legacy decoder maps CR and LF to Enter. Preserve raw Ctrl+J.
+                if code == terminal.KEY_ENTER && start < p.pending.len() && p.pending.view_of()[start] == 10 {
+                    press(mut p, 'j', terminal.MOD_CTRL)
+                } else { press(mut p, code, mods) }
+            },
+            .Paste { span } => {
+                if p.approval.is_empty() || p.note {
+                    let value = std.text.from_utf8_lossy(p.pending.view_span(span))
+                    if p.editor.text().len() + value.len() <= 8192 { let _ = p.editor.paste(value); picker(mut p) }
+                    p.dirty = true
+                }
+            },
+            _ => (),
+        }
+    }
+    terminal.compact_input(mut p.decoder, mut p.pending)
+}

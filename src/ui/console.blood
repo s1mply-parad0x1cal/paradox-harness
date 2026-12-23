@@ -1,0 +1,170 @@
+namespace pdxh
+
+pub service Console {
+    fn pump(fd: i32, writing: bool, delay: i32) -> bool
+    fn next() -> Option<str>
+    fn busy(active: bool)
+    fn status(tier: str, turn: i64, tokens: u64, receipts: i64)
+    fn say(text: str)
+    fn clear()
+    fn stream(trace: str, answer: str)
+    fn interrupted() -> bool
+    fn redirect() -> str
+    fn confirm(text: str)
+    fn decision() -> Option<gate.Reply>
+    fn policy(value: str) -> str
+}
+
+priv fn tick(mut p: Panel, mut host: terminal.Host, fd: i32, writing: bool, delay: i32) -> bool
+    needs { std.sys.Stdio, std.sys.Clock, std.os.Libc, terminal.HostSys, std.os.ExitCleanup, SandboxSys } {
+    if p.quit || !host.is_tty() { p.quit = true; return false }
+    let size = host.size()
+    let w = size.ws_col.to_u64()
+    let h = size.ws_row.to_u64()
+    if w >= 2 && h >= 1 && (w != p.width || h != p.height) {
+        let _ = terminal.note_host_resize(mut p.decoder, size)
+        p.width = w
+        p.height = h
+        p.dirty = true
+    }
+    let now = std.sys.Clock.now()
+    if p.busy && (now-p.start)/1000000000 != p.elapsed {
+        p.elapsed = (now-p.start)/1000000000
+        p.dirty = true
+    }
+    if p.dirty && (delay > 100 || now-p.painted >= 25000000 || !p.approval.is_empty()) {
+        if !host.write(frame(p)) { p.quit = true; return false }
+        p.dirty = false
+        p.painted = now
+    }
+    let wait = if p.decoder.deadline != 0 && delay > 30 { 30 } else { delay }
+    let ready = poll_console(fd, writing, wait)
+    if ready < 0 { p.quit = true; return false }
+    if (ready & 1) != 0 {
+        if (std.sys.Stdio.read_in(mut p.pending) ?? 0) == 0 || p.pending.len() > 65536 {
+            p.quit = true
+            return false
+        }
+    }
+    if !p.pending.is_empty() || p.decoder.deadline != 0 { decode_input(mut p, std.sys.Clock.now()) }
+    (ready & 2) != 0
+}
+
+priv struct Screen { panel: Panel, host: terminal.Host, thinking: str = "default" }
+
+priv fn open_screen(initial: Panel) -> std.sync.Mutex<Screen> needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, probes: false, kitty: false })
+    std.sync.Mutex.new(Screen { panel: initial.clone(), host: move host })
+}
+
+priv fn shutdown(move screen: std.sync.Mutex<Screen>) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let Screen { host, .. } = move std.sync.Mutex.into_inner(move screen)
+    let _ = terminal.Host.close(move host)
+}
+
+pub layer Dashboard(initial: Panel): Console needs {
+    std.sys.Stdio, std.sys.Clock, std.os.Libc, terminal.HostSys, std.os.ExitCleanup, SandboxSys
+} {
+    let screen: std.sync.Mutex<Screen> = open_screen(initial)
+    defer shutdown(move screen)
+
+    fn pump(fd: i32, writing: bool, delay: i32) -> bool { screen_pump(screen, fd, writing, delay) }
+    fn next() -> Option<str> { screen_next(screen) }
+    fn busy(active: bool) { screen_busy(screen, active) }
+    fn status(tier: str, turn: i64, tokens: u64, receipts: i64) { screen_status(screen, tier, turn, tokens, receipts) }
+    fn say(text: str) { screen_say(screen, text) }
+    fn clear() { screen_clear(screen) }
+    fn stream(trace: str, answer: str) { screen_stream(screen, trace, answer) }
+    fn interrupted() -> bool { screen_interrupted(screen) }
+    fn redirect() -> str { screen_redirect(screen) }
+    fn confirm(text: str) { screen_confirm(screen, text) }
+    fn decision() -> Option<gate.Reply> { screen_decision(screen) }
+    fn policy(value: str) -> str { screen_policy(screen, value) }
+}
+
+priv fn screen_pump(screen: std.sync.Mutex<Screen>, fd: i32, writing: bool, delay: i32) -> bool needs { std.sys.Clock, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, SandboxSys } {
+    screen.with { mut pane => tick(mut pane.panel, mut pane.host, fd, writing, delay) }
+}
+
+priv fn screen_next(screen: std.sync.Mutex<Screen>) -> Option<str> needs { std.sys.Clock, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, SandboxSys } {
+    screen.with { mut pane =>
+        while pane.panel.queue.is_empty() && !pane.panel.quit { let _ = tick(mut pane.panel, mut pane.host, -1, false, 250) }
+        if pane.panel.quit || pane.panel.queue.is_empty() { return .None }
+        .Some(pane.panel.queue.remove(0) ?? "")
+    }
+}
+
+priv fn screen_busy(screen: std.sync.Mutex<Screen>, active: bool) needs { std.sys.Clock } {
+    screen.with { mut pane =>
+        pane.panel.busy = active
+        pane.panel.start = std.sys.Clock.now()
+        pane.panel.elapsed = 0
+        pane.panel.answer = ""
+        pane.panel.thinking = ""
+        pane.panel.trace_tokens = 0
+        pane.panel.stop = false
+        pane.panel.redirect = ""
+        pane.panel.dirty = true
+    }
+}
+
+priv fn screen_status(screen: std.sync.Mutex<Screen>, tier: str, turn: i64, tokens: u64, receipts: i64) {
+    screen.with { mut pane =>
+        pane.panel.tier = tier.clone()
+        pane.panel.turn = turn
+        pane.panel.tokens = tokens
+        pane.panel.receipts = receipts
+        pane.panel.dirty = true
+    }
+}
+
+priv fn screen_say(screen: std.sync.Mutex<Screen>, text: str) {
+    screen.with { mut pane => log_line(mut pane.panel, text) }
+}
+
+priv fn screen_clear(screen: std.sync.Mutex<Screen>) {
+    screen.with { mut pane => pane.panel.log.clear(); pane.panel.page = 0; pane.panel.dirty = true }
+}
+
+priv fn screen_stream(screen: std.sync.Mutex<Screen>, trace: str, answer: str) {
+    screen.with { mut pane =>
+        pane.panel.thinking.push(trace)
+        pane.panel.trace_tokens += (trace.len()+3)/4
+        if pane.panel.thinking.len() > 8192 {
+            let end = pane.panel.thinking.len()
+            let start = pane.panel.thinking.floor_char_boundary(end-4096)
+            pane.panel.thinking = pane.panel.thinking[start..end].clone()
+        }
+        pane.panel.answer = answer.clone()
+        pane.panel.dirty = true
+    }
+}
+
+priv fn screen_interrupted(screen: std.sync.Mutex<Screen>) -> bool {
+    screen.with { mut pane => pane.panel.stop || pane.panel.quit }
+}
+
+priv fn screen_redirect(screen: std.sync.Mutex<Screen>) -> str {
+    screen.with { mut pane => pane.panel.redirect.clone() }
+}
+
+priv fn screen_confirm(screen: std.sync.Mutex<Screen>, text: str) {
+    screen.with { mut pane =>
+        pane.panel.approval = text.clone()
+        pane.panel.note = false
+        pane.panel.page = 0
+        pane.panel.decision = .None
+        pane.panel.dirty = true
+    }
+}
+
+priv fn screen_decision(screen: std.sync.Mutex<Screen>) -> Option<gate.Reply> {
+    screen.with { mut pane => if pane.panel.quit { .Some(.Reject) } else { pane.panel.decision } }
+}
+
+priv fn screen_policy(screen: std.sync.Mutex<Screen>, value: str) -> str {
+    screen.with { mut pane =>
+        if !value.is_empty() { pane.thinking = value.clone() }
+        pane.thinking.clone()
+    }
+}

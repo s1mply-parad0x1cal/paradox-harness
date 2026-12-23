@@ -4,7 +4,8 @@ pub fn request(c: Context, model: str) -> str {
     let history = std.text.join(c.messages, ",")
     let system = std.json.encode(c.prefix)
     let name = std.json.encode(model)
-    let profile = if model == "Qwen3.5-9B-pdx" || model.starts_with("Qwen3.5-9B-idp-") { "\"enable_thinking\":false," } else { "" }
+    let profile = if c.thinking == "on" { "\"enable_thinking\":true," }
+        else if c.thinking != "default" || model == "Qwen3.5-9B-pdx" || model.starts_with("Qwen3.5-9B-idp-") { "\"enable_thinking\":false," } else { "" }
     "{${profile}\"model\":$name,\"stream\":true,\"temperature\":0,\"max_tokens\":1024,\"messages\":[{\"role\":\"system\",\"content\":$system},$history],\"tools\":${c.tools}}"
 }
 

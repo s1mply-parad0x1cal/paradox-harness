@@ -120,12 +120,7 @@ priv fn respond(fd: std.os.Fd, uid: u32, scope: str, start: u64) -> Reply
             if n == 0 || buf.len() > 1024 { return .Reject }
             let text = buf.to_str()?
             if text.ends_with("\n") {
-                let frame = std.json.Cursor.new(text)
-                let _ = frame.raw()?
-                let answer = frame.field("decision")?.as_str()?
-                if answer == "allow_once" { return .AllowOnce }
-                if answer == "allow_scope" { return .AllowScope }
-                return .Reject
+                return parse_decision(text)?
             }
         } else if read is .Err(e) { if e.kind != .WouldBlock { return .Reject } }
         std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
@@ -865,4 +860,35 @@ pub fn archive_worktree(id: str) needs { std.os.Libc, LinuxFs } fails { std.sys.
     if leaf_stat(tree, ".pdxh")?.kind != .Dir { fail std.sys.io(.Denied, id) }
     rename_checked(tree, ".pdxh", results, id, false)?
     sync_pair(tree, results)?
+}
+
+// Linux little-endian pollfd pairs. The secondary descriptor belongs to
+// the current HTTP request, approval listener, connected peer or child.
+pub fn poll_console(fd: i32, writing: bool, delay: i32) -> i32 needs { SandboxSys } {
+    let pair: Vec<i32> = [0, 1, fd, if writing { 4 } else { 1 }]
+    let result = try SandboxSys.poll(mut pair, 2, delay)
+    if result is .Err(e) { return if e.code == 4 { 0 } else { -1 } }
+    let tty = pair[1] >> 16
+    if (tty & 56) != 0 { return -1 }
+    (tty & 1) | (if (pair[3] >> 16) != 0 { 2 } else { 0 })
+}
+
+namespace pdxh.gate
+
+priv fn mux_listen(scope: str, start: u64) -> Reply
+    needs { pdxh.Console, std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let .Some(uid) = std.os.current_euid() else { return .Reject }
+    let path = "/run/user/$uid/pdxh-approve.sock"
+    let .Ok(listener) = try std.sys.Unix.listen(path, 1) else {
+        // Never unlink a socket owned by another session.
+        return chord(-1, start) ?? Reply.Reject
+    }
+    defer std.os.unlink_quiet(path)
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    if chord(listener.borrow().raw_fd(), start) is .Some(answer) { return answer }
+    let peer = std.sys.Unix.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    mux_peer(peer, uid, scope, start)?
 }

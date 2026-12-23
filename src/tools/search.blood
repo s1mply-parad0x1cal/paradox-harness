@@ -1,42 +1,50 @@
 namespace pdxh
 
-priv fn scan(fs: OverlayFs, dir: str, matcher: regex.Matcher, mut ignore: walk.Ignore,
-    mut result: str, mut budget: u64, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if depth > 32 || budget == 0 || result.len() >= 65536 { return }
+priv fn scan(fs: OverlayFs, dir: str, mut ignore: walk.Ignore,
+    mut paths: Vec<str>, mut budget: u64, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 32 || budget == 0 { return }
     let mark = ignore.mark()
     let prefix = if dir == "" { "" } else { "$dir/" }
     let rules = read(fs, "${prefix}.gitignore") ?? ""
     if !rules.is_empty() { ignore.add(dir, rules) }
     let entries = std.sys.Fs.list(if dir == "" { "." } else { dir })?
     for e in entries {
-        if budget == 0 || result.len() >= 65536 { break }
+        if budget == 0 { break }
         budget -= 1
         let path = "$prefix${e.name}"
         if !relative(path) { continue }
         if e.kind == .Dir && !ignore.ignored(path, .Dir) {
-            scan(fs, path, matcher, mut ignore, mut result, mut budget, depth + 1)?
+            scan(fs, path, mut ignore, mut paths, mut budget, depth + 1)?
         } else if e.kind == .File && !ignore.ignored(path, .File) {
-            let text: Option<str> = try read(fs, path)
-            if text is .Some(body) {
-                let n = 0u64
-                for line in body.lines() {
-                    n += 1
-                    if matcher.matches(line) { result.push("$path:$n:$line\n") }
-                    if result.len() >= 65536 { break }
-                }
-            }
+            if !terminal.has_term_hazard(path) { paths.push(path.clone()) }
         }
     }
     ignore.rewind(mark)
+}
+
+pub fn workspace_paths(fs: OverlayFs) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    let ignore = walk.Ignore.empty()
+    let budget = 4096u64
+    scan(fs, "", mut ignore, mut paths, mut budget, 0)?
+    move paths
 }
 
 pub fn code_search(fs: OverlayFs, pattern: str) -> str needs { std.sys.Fs }
     fails { std.sys.IoError, Problem } {
     if pattern.len() > 1024 || pattern.is_empty() { fail .Invalid }
     let .Ok(matcher) = try regex.Matcher.compile(pattern, .{}) else { fail .Invalid }
-    let ignore = walk.Ignore.empty()
     let result = ""
-    let budget = 4096u64
-    scan(fs, "", matcher, mut ignore, mut result, mut budget, 0)?
-    result
+    for path in workspace_paths(fs)? {
+        let text: Option<str> = try read(fs, path)
+        if text is .Some(body) {
+            let n = 0u64
+            for line in body.lines() {
+                n += 1
+                if matcher.matches(line) { result.push("$path:$n:$line\n") }
+                if result.len() >= 65536 { return move result }
+            }
+        }
+    }
+    move result
 }

@@ -24,18 +24,24 @@ pub fn live(model: str, prompt: str, mode: str)
     let tier = if mode == "read" { gate.Tier.Tier1_ReadOnly }
         else if mode == "host" { gate.Tier.Tier3_HostPrivileged } else { gate.Tier.Tier2_WorkspaceWrite }
     let session = std.sys.Env.var("PDXH_WORKTREE_SESSION") ?? "s${std.sys.Clock.now()}"
-    let run = Run { session: session.clone(), turn: 1, tier, dry: mode == "dry", smoke, fs: overlay(), context: freeze() }
+    let run = Run { session: session.clone(), turn: 0, tier, dry: mode == "dry", smoke, fs: overlay(), context: freeze() }
     std.sys.Stdio.eprintln("session $session")
     let input = prompt.clone()
     loop {
-        ledger.begin(session, run.turn)?
-        run.context.messages.push(message("user", input))
-        run_turn(mut run, model, mode)?
-        if mode != "chat" { return }
+        if !input.is_empty() || mode != "chat" {
+            run.turn += 1
+            ledger.begin(session, run.turn)?
+            run.context.messages.push(message("user", input))
+            run_turn(mut run, model, mode)?
+            if mode != "chat" { return }
+        }
         loop {
             std.sys.Stdio.eprintln("pdxh> ")
             let buf = std.bytes.Bytes.new()
-            if std.sys.Stdio.read_in(mut buf)? == 0 { return }
+            while buf.len() <= 8192 {
+                if std.sys.Stdio.read_in_max(mut buf, 1)? == 0 || buf.view_of()[buf.len()-1] == 10 { break }
+            }
+            if buf.len() > 8192 { fail Problem.TooLarge }
             input = buf.to_str()?.trim()
             if input.is_empty() || input == "/quit" { return }
             if input != "/undo" { break }
@@ -43,7 +49,6 @@ pub fn live(model: str, prompt: str, mode: str)
             std.sys.Stdio.write_out("undo: restored\n")?
             run.context.messages.push(message("user", "The previous turn was rolled back."))
         }
-        run.turn += 1
     }
 }
 

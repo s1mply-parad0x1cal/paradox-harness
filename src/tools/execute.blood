@@ -9,7 +9,7 @@ pub struct Call {
 
 pub struct Run {
     pub session: str, pub turn: i64, pub tier: gate.Tier = .Tier2_WorkspaceWrite,
-    pub dry: bool = false, pub scopes: Vec<str> = [], pub smoke: bool = false, pub phase: u8 = 0, pub fs: OverlayFs, pub context: Context,
+    pub interactive: bool = false, pub dry: bool = false, pub scopes: Vec<str> = [], pub smoke: bool = false, pub phase: u8 = 0, pub fs: OverlayFs, pub context: Context,
 }
 
 pub fn receipt(run: Run, call: Call) -> gate.ToolReceipt {
@@ -45,11 +45,17 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
         (shell && (call.command != "grep -qx green value.txt" || call.background)) ||
         (!file && !shell)) { action = .Outside }
     let scope = if shell { "shell_exec ${call.command} timeout_ms=${call.timeout_ms} background=${call.background}" }
+        else if run.interactive && file { "${call.tool} ${call.path}" }
         else { "${call.tool} ${call.action} ${call.path}" }
-    let outcome = gate.authorize(run.tier, action, scope, mut run.scopes)
+    // Defer interactive file approval until the exact preimage and diff are known.
+    let review = run.interactive && run.tier == .Tier2_WorkspaceWrite &&
+        (edit || (write && action == .Destructive)) && action != .Outside
+    let preflight = if review { gate.Action.Write } else { action }
+    if shell && run.dry { fail .Denied }
+    let outcome = gate.authorize(run.tier, preflight, scope, mut run.scopes)
     if outcome == .Rejected { fail .Denied }
     if shell {
-        if run.dry || outcome != .Commit { fail .Denied }
+        if outcome != .Commit { fail .Denied }
         let out = Shell.run(call.command, call.timeout_ms, call.background)?
         r.status = out.status
         return out.output.clone()
@@ -97,6 +103,7 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
         else { call.content.clone() }
     if after.len() > 1048576 { fail .TooLarge }
     let delta = diff.format_unified(before, after, call.path, call.path, 3).to_str()?
+    if review && !run.dry && !gate.review(scope, numbered(delta, before), mut run.scopes) { fail .Denied }
     if outcome == .Commit {
         if run.fs.files.exists(call.path)? { fail .Conflict }
         ledger.save(r, ledger.Image { path: call.path.clone(), existed: exists,
@@ -115,15 +122,23 @@ pub fn flush(mut run: Run) needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.D
     let approved: Vec<ledger.Image> = []
     for r in run.fs.changed {
         if !ledger.pending(r)? { fail .Denied }
-        if run.dry && gate.pre_execute(run.tier, .Destructive, "flush ${r.target}") != .Commit { fail .Denied }
         let img = ledger.staged(r)?
         if img.expected != run.fs.files.read(r.target)? { fail .Conflict }
         let exists = inspect(img.path)?
         if exists != img.existed || (exists && std.sys.Fs.read(img.path)? != img.original) { fail .Stale }
+        if run.dry {
+            let scope = "flush ${r.target}"
+            if run.interactive {
+                let .Ok(before) = try std.text.from_utf8_slice(img.original) else { fail .Invalid }
+                let .Ok(after) = try std.text.from_utf8_slice(img.expected) else { fail .Invalid }
+                let .Ok(delta) = try diff.format_unified(before, after, img.path, img.path, 3).to_str() else { fail .Invalid }
+                if !gate.review(scope, numbered(delta, before), mut run.scopes) { fail .Denied }
+            } else if gate.pre_execute(run.tier, .Destructive, scope) != .Commit { fail .Denied }
+        }
         approved.push(move img)
     }
     for i in 0..approved.len() {
-        commit_image(run.session, run.turn, approved[i], false)?
+        commit_image(run.session, run.fs.changed[i].turn, approved[i], false)?
     }
     run.fs = overlay()
 }

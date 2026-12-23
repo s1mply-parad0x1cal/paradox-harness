@@ -1,0 +1,293 @@
+namespace pdxh
+
+priv fn sample_panel() -> Panel { Panel { model: "offline", port: 1, prefix: "abcdef", fs: "ovl" } }
+
+priv fn keys(mut p: Panel, text: str) {
+    p.pending.push_str(text)
+    decode_input(mut p, 1)
+}
+
+priv fn visible(p: Panel) -> str {
+    let screen = vt.Terminal.new(p.height, p.width)
+    screen.feed(frame(p))
+    let lines = ""
+    for k in 0..p.height { lines.push(screen.row_text(k)) }
+    move lines
+}
+
+test "vt five line trace toggles with Ctrl O and never interprets model ANSI" {
+    let p = sample_panel()
+    p.thinking = "obsolete\nsecond\nthird\nfourth\nfifth\nsixth"
+    p.answer = "start\x1b[2Jend"
+    let view = visible(p)
+    assert view.contains("second") && view.contains("sixth") && !view.contains("obsolete")
+    assert view.contains("start") && view.contains("Z0#abcdef")
+    keys(mut p, "\x0f")
+    assert p.folded && !visible(p).contains("sixth") && visible(p).contains("think")
+    keys(mut p, "\x0f")
+    assert visible(p).contains("sixth")
+}
+
+test "composer multiline queue history steer and rejection note" {
+    let p = sample_panel()
+    p.busy = true
+    keys(mut p, "one\ntwo\r")
+    assert p.queue.len() == 1 && p.queue[0] == "one\ntwo"
+    keys(mut p, "\x1b[A")
+    assert p.editor.text() == "one\ntwo"
+    keys(mut p, "\x13")
+    assert p.stop && p.redirect == p.queue[0]
+    p.approval = "pending"
+    keys(mut p, "Ntry again\r")
+    assert p.decision == .Some(.Reject) && p.redirect == "try again"
+}
+
+test "file picker uses gitignore and masks hidden credentials at any depth" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("src")?
+        for name in [".pdxh", ".pdxh-old", ".git", ".blood", ".toolchain", ".aws", ".codex", ".agents", ".ssh", ".env.local"] {
+            std.sys.Fs.create_dir("src/$name")?
+            std.sys.write_text("src/$name/file", "private")?
+        }
+        std.sys.write_text(".gitignore", "ignoreme\n")?
+        std.sys.write_text("ignoreme", "")?
+        std.sys.write_text(".env", "")?
+        std.sys.write_text("src/file.blood", "")?
+        let p = sample_panel()
+        p.paths = workspace_paths(overlay())?
+        for path in p.paths { assert path == ".gitignore" || path == "src/file.blood" }
+        keys(mut p, "@sfb")
+        assert p.choices.len() == 1
+        keys(mut p, "\r")
+        assert p.editor.text() == "src/file.blood "
+    }
+}
+
+priv fn dispose_pty(move p: pty.Pty) needs { pty.PtySys, std.os.Libc } {
+    let _ = pty.Pty.kill_and_close(move p)
+}
+
+priv fn until(mut p: pty.Pty, needle: str) -> str needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.perf.now_ns() + 5000000000
+    loop {
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        if text.contains(needle) { return move text }
+        let now = std.perf.now_ns()
+        if now >= deadline || buf.len() > 1048576 { fail std.sys.io(.TimedOut, needle) }
+        if p.read_within(mut buf, std.time.nanos(deadline-now))? == 0 { fail std.sys.io(.Invalid, text) }
+    }
+}
+
+test "PTY restores canonical echo on quit SIGINT and SIGTERM" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        for i in 0..3 {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close(move tmp)?
+            let p = pty.Pty.spawn(bin, ["chat", "offline"], pty.SpawnOptions { cwd: tmp.path(), env: .Clear([]) })?
+            defer dispose_pty(move p)
+            let _ = until(mut p, "Z0#")?
+            assert p.line_mode() == .RawNoEcho
+            if i == 0 { p.write_all("/quit\r")? }
+            else { p.signal(if i == 1 { .Interrupt } else { .Terminate })? }
+            for _ in 0..100 {
+                if p.line_mode() == .CanonicalEcho { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            assert p.line_mode() == .CanonicalEcho
+        }
+    }
+}
+
+test "plain TTY and redirected stdin use the line interface without ANSI" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let p = pty.Pty.spawn(bin, ["--plain", "chat", "offline"], pty.SpawnOptions { cwd: tmp.path() })?
+        defer dispose_pty(move p)
+        assert !until(mut p, "pdxh>")?.contains("\x1b")
+        assert p.line_mode() == .CanonicalEcho
+        p.write_all("/quit\r")?
+        for _ in 0..100 {
+            if p.try_wait().is_some() { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert p.try_wait() == .Some(.Exited(0))
+        let cmd = std.sys.command(bin)
+        cmd.args = ["chat", "offline"]
+        cmd.cwd = tmp.path()
+        cmd.timeout_ns = 3000000000
+        let out = std.sys.run_bytes(cmd, 4096)?
+        assert out.status == .Code(0)
+        assert std.text.from_utf8_slice(out.stdout)?.is_empty()
+        assert !std.text.from_utf8_slice(out.stderr)?.contains("\x1b")
+    }
+}
+
+// Exercise the real CLI against a private, ephemeral loopback fixture.
+// No model, router or inference credentials are involved.
+priv fn fixture_request(listener: std.os.Fd, mut body: str, response: str) -> std.os.Fd
+    needs { std.os.Libc, std.sys.Net } fails { std.sys.IoError } {
+    if !test_ready(listener) { fail std.sys.io(.TimedOut, "fixture accept") }
+    let fd = std.sys.Net.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        if !test_ready(fd) || bytes.len() > 65536 || std.sys.Net.recv(fd, mut bytes)? == 0 {
+            fail std.sys.io(.TimedOut, "fixture request")
+        }
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        if (try text.find_from("\r\n\r\n", 0)) is .Ok(pos) {
+            body = text[pos+4..text.len()].clone()
+            if body.ends_with("}") && (try std.json.Cursor.new(body).raw()).is_ok() { break }
+        }
+    }
+    std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n$response")?
+    move fd
+}
+
+priv fn write_event(id: str, value: str) -> str {
+    let args = std.json.encode("{\"path\":\"fixture.txt\",\"content\":\"$value\"}")
+    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"$id\",\"function\":{\"name\":\"fs_write\",\"arguments\":$args}}]}}]}\n\ndata: [DONE]\n\n"
+}
+
+priv fn fixture_answer() -> str { "data: {\"choices\":[{\"delta\":{\"content\":\"finished\"}}]}\n\ndata: [DONE]\n\n" }
+
+test "PTY Ctrl S cancels pending SSE and preserves the system prefix" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let opts = pty.SpawnOptions { cwd: tmp.path(), env: .Clear([("PDXH_ENGINE_PORT", "$port")]) }
+        let p = pty.Pty.spawn(std.sys.Fs.resolve("pdxh")?, ["chat", "offline", "initial"], opts)?
+        defer dispose_pty(move p)
+        let first = ""
+        let fd = fixture_request(listener, mut first, "data: {\"choices\":[{\"delta\":{\"content\":\"<think>discard-me\"}}]}\n\n")?
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = until(mut p, "discard-me")?
+        p.write_all("\x0f")?
+        let _ = until(mut p, "+ think")?
+        p.write_all("redirect\x13")?
+        let second = ""
+        let reply = fixture_request(listener, mut second, fixture_answer())?
+        defer std.sys.Net.close_quiet(move reply)
+        let _ = until(mut p, "finished")?
+        let a = std.json.Cursor.new(first).field("messages")?.index(0)?.raw()?
+        let b = std.json.Cursor.new(second).field("messages")?.index(0)?.raw()?
+        assert a == b && second.contains("redirect") && !second.contains("discard-me")
+        p.write_all("/quit\r")?
+    }
+}
+
+test "PTY MuxApprovalGate reviews real overwrite by chord then Unix peer" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = "${tmp.path()}/fixture.txt"
+        std.sys.write_text(path, "red")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let opts = pty.SpawnOptions { cwd: tmp.path(), env: .Clear([("PDXH_ENGINE_PORT", "$port")]) }
+        let uid = std.os.current_euid() ?? 0
+        let socket = "/run/user/$uid/pdxh-approve.sock"
+        assert !std.sys.Fs.exists(socket)?
+        let p = pty.Pty.spawn(std.sys.Fs.resolve("pdxh")?, ["chat", "offline", "initial"], opts)?
+        defer dispose_pty(move p)
+        let body = ""
+        for value in ["green", "blue"] {
+            let fd = fixture_request(listener, mut body, write_event(value, value))?
+            defer std.sys.Net.close_quiet(move fd)
+            let screen = until(mut p, "Approve?")?
+            assert screen.contains("BLAKE3") && screen.contains("+1 $value")
+            if value == "green" { p.write_all("y")? }
+            else {
+                let peer = std.sys.Unix.connect(socket)?
+                defer std.sys.Net.close_quiet(move peer)
+                let buf = std.bytes.Bytes.new()
+                assert test_ready(peer) && std.sys.Net.recv(peer, mut buf)? > 0
+                assert buf.to_str()? == "{\"scope\":\"fs_write fixture.txt\"}\n"
+                std.sys.Net.send(peer, "{\"decision\":\"allow_once\"}\n")?
+            }
+            let reply = fixture_request(listener, mut body, fixture_answer())?
+            defer std.sys.Net.close_quiet(move reply)
+            let _ = until(mut p, "finished")?
+            assert std.sys.Fs.read_text(path)? == value
+            if value == "green" { p.write_all("next\r")? }
+        }
+        p.write_all("/undo\r")?
+        let _ = until(mut p, "Restored turn 2")?
+        assert std.sys.Fs.read_text(path)? == "green"
+        p.write_all("/quit\r")?
+    }
+}
+
+test "Escape deadline survives frequent SSE ticks and Ctrl C stops a request" {
+    let p = sample_panel()
+    p.busy = true
+    keys(mut p, "\x1b")
+    assert !p.stop
+    for k in 1..101 { decode_input(mut p, k*1000000) }
+    assert p.stop
+    p.stop = false
+    keys(mut p, "\x03")
+    assert p.stop && !p.quit
+}
+
+test "interactive review rejects edits without consent and dry commit retains original turn" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+        ledger.init()?
+        ledger.begin("t", 1)?
+        std.sys.write_text("a", "base")?
+        let run = Run { interactive: true, session: "t", turn: 1, fs: overlay(), context: freeze() }
+        let tag = stamp("base")
+        let read = execute(mut run, Call { tool: "fs_read", id: "read", path: "a" })?
+        assert read.output.contains(tag)
+        let edit = Call { tool: "fs_edit", id: "edit", path: "a", tag, old: "base", content: "next" }
+        assert execute(mut run, edit)?.status == 1
+        assert std.sys.Fs.read_text("a")? == "base" && ledger.committed("t", 1)?.is_empty()
+        run.dry = true
+        edit.id = "stage"
+        assert execute(mut run, edit)?.status == 100
+        run.turn = 2
+        ledger.begin("t", 2)?
+        let rejected: Option<()> = try flush(mut run)
+        assert rejected.is_none() && std.sys.Fs.read_text("a")? == "base"
+        run.scopes.push("flush a")
+        flush(mut run)?
+        assert std.sys.Fs.read_text("a")? == "next"
+        assert ledger.committed("t", 2)?.is_empty()
+        undo_turn("t", 1)?
+        assert std.sys.Fs.read_text("a")? == "base"
+    }
+}
+
+test "PTY shell confirmation queues input during sandbox capture" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let opts = pty.SpawnOptions { cwd: tmp.path(), env: .Clear([("PDXH_ENGINE_PORT", "$port")]) }
+        let p = pty.Pty.spawn(std.sys.Fs.resolve("pdxh")?, ["chat", "offline", "initial"], opts)?
+        defer dispose_pty(move p)
+        let body = ""
+        let args = std.json.encode("{\"command\":\"sleep 0.3; printf queue-ok\",\"timeout_ms\":3000}")
+        let event = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"test\",\"function\":{\"name\":\"shell_exec\",\"arguments\":$args}}]}}]}\n\ndata: [DONE]\n\n"
+        let fd = fixture_request(listener, mut body, event)?
+        defer std.sys.Net.close_quiet(move fd)
+        let screen = until(mut p, "Approve?")?
+        assert screen.contains("timeout_ms=3000")
+        p.write_all("y/tier read\r")?
+        let reply = fixture_request(listener, mut body, fixture_answer())?
+        defer std.sys.Net.close_quiet(move reply)
+        assert body.contains("exit: 0\\nqueue-ok")
+        let _ = until(mut p, "Tier read")?
+        p.write_all("/quit\r")?
+    }
+}

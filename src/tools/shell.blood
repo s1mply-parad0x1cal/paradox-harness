@@ -26,14 +26,20 @@ pub fn shell_exec(command: str, timeout_ms: u64, background: bool) -> ShellResul
     launch("/proc/self/exe", command, timeout_ms, background, mode)?
 }
 
-priv fn launch(binary: str, command: str, timeout_ms: u64, background: bool, mode: str) -> ShellResult
-    needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn sandbox_command(binary: str, command: str, timeout_ms: u64, mode: str) -> std.sys.Command
+    fails { std.sys.IoError } {
     if timeout_ms == 0 || timeout_ms > 600000 || command.is_empty() || command.len() > 16384 ||
         command.contains("\0") { fail std.sys.io(.Invalid, "shell") }
     if mode != "overlay" && mode != "memfd" { fail std.sys.io(.Invalid, "PDXH_SANDBOX_FS") }
     let cmd = std.sys.command(binary)
     cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
     cmd.args = ["__sandbox_init", "$timeout_ms", mode.clone(), command.clone()]
+    move cmd
+}
+
+priv fn launch(binary: str, command: str, timeout_ms: u64, background: bool, mode: str) -> ShellResult
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = sandbox_command(binary, command, timeout_ms, mode)?
     if background {
         let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null,
             own_group: false, reset_sigpipe: true, detached: true }
@@ -64,4 +70,42 @@ priv fn launch(binary: str, command: str, timeout_ms: u64, background: bool, mod
     let stdout = std.text.from_utf8_slice(out.stdout) ?? "[binary stdout]"
     let stderr = std.text.from_utf8_slice(out.stderr) ?? "[binary stderr]"
     ShellResult { status, output: "exit: $status\n$stdout$stderr" }
+}
+
+pub layer InteractiveShell: Shell needs { std.sys.Process, std.sys.Env, std.sys.Clock, Console } {
+    fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError } {
+        if background { return shell_exec(command, timeout_ms, true)? }
+        let mode = std.sys.Env.var("PDXH_SANDBOX_FS") ?? "overlay"
+        let cmd = sandbox_command("/proc/self/exe", command, timeout_ms, mode)?
+        let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout,
+            own_group: true, reset_sigpipe: true }
+        let start = std.sys.Clock.now()
+        let child = std.sys.spawn_io(cmd, opts)?
+        let bytes = std.bytes.Bytes.new()
+        loop {
+            let _ = Console.pump(-1, false, 0)
+            if std.sys.Clock.now()-start > (timeout_ms + 2000)*1000000 {
+                std.sys.IoChild.abort(move child)
+                return ShellResult { status: 124, output: "timeout" }
+            }
+            let read = try child.read_stdout_within(mut bytes, 30000000)
+            if read is .Err(err) {
+                if err.kind == .TimedOut { continue }
+                std.sys.IoChild.abort(move child)
+                fail err.clone()
+            }
+            if bytes.len() > 1048576 {
+                std.sys.IoChild.abort(move child)
+                return ShellResult { status: 125, output: "output limit exceeded" }
+            }
+            if read is .Ok(n) { if n == 0 { break } }
+        }
+        let status = match std.sys.IoChild.wait(move child)? {
+            .Code(code) => code.to_i64(),
+            .Signal(number) => 128 + number.to_i64(),
+            .Unknown => 125,
+        }
+        let text = bytes.to_str() ?? "[binary output]"
+        ShellResult { status, output: "exit: $status\n$text" }
+    }
 }
