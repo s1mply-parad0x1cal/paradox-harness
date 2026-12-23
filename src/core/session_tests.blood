@@ -1,0 +1,105 @@
+namespace pdxh
+
+priv fn saved_run(id: str) -> Run needs { std.sys.Fs } {
+    let run = Run { interactive: true, session: id.clone(), turn: 1, title: "test chat", fs: overlay(), context: freeze() }
+    run.context.messages.push(message("user", "inspect"))
+    move run
+}
+
+test "checkpoints keep frozen context, skills and compacted tools without runtime authority" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        ledger.init()?
+        std.sys.write_text("AGENTS.md", "before")?
+        std.sys.Fs.make_dir_all("skills/dev")?
+        std.sys.write_text("skills/dev/SKILL.md", "---\nname: dev\ndescription: Debug\n---\nTest")?
+        let target = Model { id: "local", port: 8123 }
+        let run = saved_run("one")
+        run.context.seen.push("src/AGENTS.md")
+        run.context.thinking = "verifier"
+        run.tier = .Tier3_HostPrivileged
+        run.scopes.push("NEVER_RESTORE")
+        ledger.checkpoint(run, target, true)?
+        run.context.messages.push("{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"k\",\"type\":\"function\",\"function\":{\"name\":\"fs_read\",\"arguments\":\"{}\"}}]}")
+        run.context.messages.push("{\"role\":\"tool\",\"tool_call_id\":\"k\",\"content\":\"evidence\"}")
+        assert prune_outputs(mut run.context) == 1
+        ledger.checkpoint(run, target, false)?
+        std.sys.write_text("AGENTS.md", "after")?
+        let saved = ledger.restore("one")?
+        assert saved.context.prefix != freeze().prefix
+        assert request(saved.context, target.id) == request(run.context, target.id)
+        assert saved.context.seen == run.context.seen && saved.context.skills.len() == 1
+        assert saved.context.thinking == "verifier" && saved.context.messages[2].contains("[pruned]")
+        let json = sql.scalar<str>("SELECT snapshot FROM chat_sessions", [])?
+        assert !json.contains("NEVER_RESTORE") && !json.contains("HostPrivileged")
+    }
+}
+
+test "history skips legacy receipts and rejects missing corrupt or conflicting snapshots" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        ledger.init()?
+        ledger.begin("legacy", 1)?
+        ledger.init()?
+        assert ledger.history()?.is_empty()
+        let model = Model { id: "local", port: 8123 }
+        let run = saved_run("a")
+        ledger.checkpoint(run, model, true)?
+        ledger.checkpoint(saved_run("b"), model, true)?
+        assert ledger.history()?[0].session == "b"
+        run.turn = 2
+        run.interrupted = true
+        ledger.checkpoint(run, model, true)?
+        let rows = ledger.history()?
+        assert rows.len() == 2 && rows[0].session == "a" && rows[0].interrupted
+        assert (try ledger.checkpoint(run, model, true)).is_err()
+        assert ledger.restore("a")?.turn == 2
+        let _ = sql.exec("UPDATE chat_sessions SET snapshot='{}' WHERE session='a'", [])?
+        let bad: Option<ChatSnapshot> = try ledger.restore("a")
+        let missing: Option<ChatSnapshot> = try ledger.restore("legacy")
+        assert bad.is_none() && missing.is_none()
+        assert ledger.restore("b")?.turn == 1
+    }
+}
+
+test "resuming a dry session drops staged bytes and never applies them to disk" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+        ledger.init()?
+        let run = saved_run("dry")
+        let target = Model { id: "local", port: 8123 }
+        run.dry = true
+        ledger.checkpoint(run, target, true)?
+        let r = execute(mut run, Call { id: "create", tool: "fs_write", path: "draft", content: "staged" })?
+        assert r.status == 100
+        ledger.checkpoint(run, target, false)?
+        let saved = ledger.restore("dry")?
+        assert saved.staged && saved.dry && saved.context.messages[1].contains("discarded")
+        assert !std.sys.Fs.exists("draft")? && ledger.committed("dry", 1)?.is_empty()
+    }
+}
+
+test "failed multi-call exchange keeps committed receipts without saving orphaned calls" {
+    let tape = """
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"create","function":{"name":"fs_write","arguments":"{\\"path\\":\\"first\\",\\"content\\":\\"published\\"}"}},{"index":1,"id":"../bad","function":{"name":"fs_read","arguments":"{}"}}]}}]}
+
+data: [DONE]
+
+"""
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell,
+        DisabledVerifier, gate.HeadlessFailClosedGate, engine.Silent, engine.Tape("$tape\n\n") } {
+        ledger.init()?
+        assert engine.EngineTransport.chat("{}")?.calls.len() == 2
+        let run = saved_run("batch")
+        let target = Model { id: "local", port: 8123 }
+        run.interrupted = true
+        ledger.checkpoint(run, target, true)?
+        let result: Option<Option<str>> = try exchange(mut run, target.id)
+        assert result.is_none() && std.sys.Fs.read_text("first")? == "published"
+        assert ledger.committed("batch", 1)?.len() == 1
+        ledger.checkpoint(run, target, false)?
+        let saved = ledger.restore("batch")?
+        assert saved.interrupted && saved.context.messages.len() == 1
+        assert !request(saved.context, target.id).contains("../bad")
+        undo_turn("batch", 1)?
+        assert !std.sys.Fs.exists("first")?
+        assert ledger.restore("batch")?.context.messages[1].contains("ledger changed")
+    }
+}

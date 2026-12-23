@@ -25,7 +25,9 @@ priv fn schemas() -> str {
 """
 }
 
+@derive(std.Json)
 pub struct Skill { pub name: str, pub summary: str, pub path: str }
+@derive(std.Json)
 pub struct Context {
     pub prefix: str, pub tools: str, pub skills: Vec<Skill> = [],
     pub seen: Vec<str> = [], pub messages: Vec<str> = [],

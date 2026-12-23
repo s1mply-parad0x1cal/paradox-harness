@@ -47,7 +47,8 @@ clock and memory-backed files. The example produces six messages. Append
 
 Run `./pdxh` in a terminal to choose a local model. Type part of its name
 or port to filter, use ↑ and ↓ to move, and press Enter to save the choice
-and open chat. Ctrl+R refreshes the list. Esc exits without changing the
+and open chat. Ctrl+R refreshes the list. Ctrl+P opens saved sessions,
+even when no model is listed. Esc exits without changing the
 default. When the list is empty, start a worker or router and press `r`.
 
 The workspace ledger in `.pdxh/ledger.db` remembers the model ID and port.
@@ -137,6 +138,9 @@ still works. An unanswered prompt rejects after 30 seconds.
 
 | Command | Action |
 | --- | --- |
+| `/sessions`, `/history` or `/resume` | Browse and filter saved conversations in this workspace |
+| `/resume ID` | Continue a saved chat by its exact session ID |
+| `/new` | Start an empty chat with the same model and a newly assembled prefix |
 | `/model` | Reopen the picker and change the workspace default. Esc returns to the current session |
 | `/undo [turn]` | Reverse the specified turn or the current turn after checking the committed bytes |
 | `/diff` | Show net committed changes. In dry mode review staged files and approve or reject flushing them |
@@ -157,6 +161,50 @@ Dry mode disables shell execution and keeps staged bytes in memory until
 block tier changes. Quitting discards unflushed changes. Switching to
 `read` restricts tools within the current chat session, which retains its
 disk ledger. Use the standalone `read` mode for an in-memory ledger.
+
+## Session history and resume
+
+Interactive chat saves the first submitted prompt and each subsequent
+turn in the current workspace's `.pdxh/ledger.db`. Empty chats and
+line-oriented sessions stay out of the picker. Existing ledgers are
+upgraded on open. Older receipt-only sessions retain their undo data.
+
+```sh
+./pdxh sessions           # List recent sessions without terminal controls
+./pdxh resume             # Open the history picker without model discovery
+./pdxh resume SESSION_ID  # Open one saved chat directly
+```
+
+The picker shows up to 500 conversations, newest first, with UTC time,
+turn count and a title from the first prompt. Type to filter by title,
+model, port or ID. Use ↑ and ↓ to select, Enter to resume and Esc to
+cancel. An exclamation mark flags an interrupted turn. Page Up scrolls
+the restored transcript and Up recalls previous prompts.
+
+Resume restores the original model and loopback port, exact frozen
+prefix and tool schemas, messages, skill catalogue, nested instruction
+tracking, thinking policy and turn numbers. Use `/new` to pick up changes
+to startup files. A conflicting `PDXH_ENGINE_PORT` or
+`PDXH_ENGINE_PORTS` blocks resume. Check worker placement before sending
+another prompt, especially if the port has been reused.
+
+The first checkpoint and turn number are written together before the
+request. Checkpoints include complete exchanges and exclude streaming
+reasoning and partial calls. Opening a session sends no prompts and
+executes no tools. After an interruption, inspect `/diff` and the ledger
+before continuing. A tool may have committed after the last checkpoint.
+`/undo TURN` still checks the original receipts and current file bytes.
+
+Approval scopes, host privileges, queued text and unflushed overlays
+never transfer to a resumed session. Read-only and dry restrictions
+carry over. Review staged edits before switching sessions. The
+`--worktree` wrapper archives the isolated ledger with its patch. The
+parent workspace has its own history.
+
+**Treat the ledger and its WAL as sensitive.** Checkpoints are local
+and unencrypted. They include startup documents, prompts, replies, tool
+arguments and scrubbed tool results. The title is scrubbed separately.
+`/clear` only clears the visible log. It does not erase saved data.
 
 ## Data and safety boundaries
 

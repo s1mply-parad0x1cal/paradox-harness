@@ -8,6 +8,7 @@ pub struct Call {
 }
 
 pub struct Run {
+    pub title: str = "", pub prompts: Vec<u64> = [], pub interrupted: bool = false,
     pub session: str, pub turn: i64, pub tier: gate.Tier = .Tier2_WorkspaceWrite,
     pub interactive: bool = false, pub dry: bool = false, pub scopes: Vec<str> = [], pub smoke: bool = false, pub phase: u8 = 0, pub fs: OverlayFs, pub context: Context,
 }

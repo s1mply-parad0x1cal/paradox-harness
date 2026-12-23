@@ -44,6 +44,11 @@ pub fn exchange(mut run: Run, model: str) -> Option<str>
         calls.push("{\"id\":$id,\"type\":\"function\",\"function\":{\"name\":$name,\"arguments\":$args}}")
     }
     let payload = std.text.join(calls, ",")
+    // On a failed tool batch, never retain an assistant call without all
+    // its tool replies. Already completed effects stay in the WAL ledger.
+    let before = run.context.messages.len()
+    let seen = run.context.seen.len()
+    errdefer { run.context.messages.truncate(before); run.context.seen.truncate(seen) }
     run.context.messages.push("{\"role\":\"assistant\",\"content\":${std.json.encode(reply.answer)},\"tool_calls\":[$payload]}")
     for d in reply.calls {
         let call = decode_call(d)?

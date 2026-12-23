@@ -52,6 +52,24 @@ pub fn main()
                 }
                 return
             }
+            let resume: Option<str> = .None
+            if args[0] == "sessions" && args.len() == 1 {
+                let lock = lock_workspace()?
+                defer std.sys.Fs.close_quiet(move lock)
+                provide { sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
+                    open_ledger()?
+                    for row in ledger.history()? { std.sys.Stdio.write_out("${summary_line(row)}\n")? }
+                }
+                return
+            }
+            if args[0] == "resume" && args.len() <= 2 {
+                if plain || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+                    std.sys.Stdio.eprintln("Resume requires a terminal. Use pdxh sessions to list saved chats.")
+                    fail Problem.Invalid
+                }
+                resume = .Some(if args.len() == 2 { args[1].clone() } else { "" })
+                args = ["chat", ""]
+            }
             if args.len() < 2 { fail Problem.Invalid }
             let mode = args[0]
             let model = args[1]
@@ -79,7 +97,7 @@ pub fn main()
                 engine.Loopback(port), PosixShell, ReadOnlyVerifier(model) } {
                 open_ledger()?
                 if mode == "chat" && !plain && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) {
-                    provide { terminal.HostSys, std.os.ExitCleanup } { chat_ui(model, port, prompt)? }
+                    provide { terminal.HostSys, std.os.ExitCleanup } { chat_ui(model, port, prompt, resume)? }
                 } else if smoke {
                     provide { SmokeApproval } { live(model, prompt, mode)? }
                 } else if mode == "socket" {

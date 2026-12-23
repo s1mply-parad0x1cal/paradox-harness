@@ -1,0 +1,83 @@
+namespace pdxh
+
+// Only durable conversation state crosses a process boundary. In particular,
+// do not serialize Run, the approval cache, the editor, or the live trace.
+@derive(std.Json)
+pub struct ChatSnapshot {
+    pub version: u64, pub session: str, pub model: str, pub port: u16,
+    pub turn: i64, pub title: str, pub context: Context, pub prompts: Vec<u64>,
+    pub read_only: bool, pub dry: bool, pub staged: bool, pub interrupted: bool,
+    pub mutation: i64,
+}
+
+@derive(sql.Row)
+pub struct ChatSummary {
+    pub session: str, pub model: str, pub port: u16, pub turn: i64,
+    pub title: str, pub updated: str, pub interrupted: bool,
+}
+
+pub fn summary_line(row: ChatSummary) -> str {
+    let state = if row.interrupted { " · interrupted" } else { "" }
+    let date = row.updated[0..row.updated.floor_char_boundary(std.num.min(row.updated.len(), 16))]
+    terminal.sanitize_visible("$date  ${row.session}  T${row.turn}  ${row.model}:${row.port}$state  ${row.title}")
+}
+
+namespace pdxh.ledger
+
+@derive(sql.Row)
+priv struct StoredChat { snapshot: str, checksum: str }
+
+priv fn latest_mutation(session: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COALESCE(MAX(seq),0) FROM mutation_intents WHERE session=? AND state='COMMITTED'", [sql.text(session)])?
+}
+
+pub fn history() -> Vec<pdxh.ChatSummary> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<pdxh.ChatSummary>("SELECT session,model,port,turn,title,updated,interrupted FROM chat_sessions ORDER BY seq DESC LIMIT 500", [])?
+}
+
+// The first checkpoint and its turn number must survive together. Later
+// checkpoints replace the snapshot atomically and move it up in recency.
+pub fn checkpoint(run: pdxh.Run, target: pdxh.Model, begin_turn: bool)
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if run.turn == 0 { return }
+    let session = run.session.clone()
+    let turn = run.turn
+    let data = pdxh.ChatSnapshot { version: 1, session: session.clone(), turn, model: target.id.clone(),
+        port: target.port, title: run.title.clone(), context: run.context.clone(), prompts: run.prompts.clone(),
+        read_only: run.tier == .Tier1_ReadOnly, dry: run.dry, staged: !run.fs.changed.is_empty(),
+        interrupted: run.interrupted, mutation: latest_mutation(session)? }
+    let payload = std.json.encode(data)
+    let checksum = digest(std.bytes.of_str(payload))
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let write = sql"INSERT OR REPLACE INTO chat_sessions(session,model,port,turn,title,updated,interrupted,snapshot,checksum) VALUES(${session},${target.id},${target.port.to_i64()},${turn},${run.title},${now},${run.interrupted},${payload},${checksum})"
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        if begin_turn {
+            if turn == 1 { let _ = tx.exec(sql"INSERT INTO sessions(session) VALUES(${session})")? }
+            let _ = tx.exec(sql"INSERT INTO turns(session,turn) VALUES(${session},${turn})")?
+        }
+        let _ = tx.exec(write)?
+    })?
+}
+
+pub fn restore(session: str) -> pdxh.ChatSnapshot
+    needs { sql.Db } fails { sql.Error, pdxh.Problem } {
+    let row = sql.query_opt<StoredChat>("SELECT snapshot,checksum FROM chat_sessions WHERE session=?", [sql.text(session)])?
+    let .Some(record) = row else { fail pdxh.Problem.Missing }
+    if digest(std.bytes.of_str(record.snapshot)) != record.checksum { fail pdxh.Problem.Invalid }
+    let .Ok(saved) = try std.json.decode<pdxh.ChatSnapshot>(record.snapshot) else { fail pdxh.Problem.Invalid }
+    if saved.version != 1 || saved.session != session || saved.turn <= 0 ||
+        saved.port == 0 || saved.model.is_empty() || saved.context.limit == 0 ||
+        saved.turn != sql.scalar<i64>("SELECT COALESCE(MAX(turn),0) FROM turns WHERE session=?", [sql.text(session)])? {
+        fail pdxh.Problem.Invalid
+    }
+    for index in saved.prompts {
+        if index >= saved.context.messages.len() { fail pdxh.Problem.Invalid }
+    }
+    if latest_mutation(session)? != saved.mutation {
+        saved.context.messages.push(pdxh.message("user", "The workspace ledger changed since the last checkpoint. Inspect files again before relying on previous results."))
+    }
+    if saved.staged {
+        saved.context.messages.push(pdxh.message("user", "Unflushed dry-run files were discarded. Read the workspace again before editing."))
+    }
+    move saved
+}
