@@ -1,0 +1,129 @@
+namespace pdxh
+
+pub struct ShellResult { pub status: i64, pub output: str }
+pub service Shell {
+    fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError }
+}
+
+pub layer NoShell: Shell {
+    fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError } {
+        let _ = command
+        let _ = timeout_ms
+        let _ = background
+        fail std.sys.io(.Denied, "shell")
+    }
+}
+
+pub layer PosixShell: Shell needs { std.sys.Process } {
+    fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError } {
+        shell_exec(command, timeout_ms, background)?
+    }
+}
+
+// Blood's run_bytes selects SpawnGroup.OwnGroup for every nonzero timeout.
+// Detached jobs use a separate GNU timeout supervisor so the deadline outlives pdxh.
+pub fn shell_exec(command: str, timeout_ms: u64, background: bool) -> ShellResult
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    if timeout_ms == 0 || timeout_ms > 600000 || command.is_empty() || command.len() > 16384 ||
+        command.contains("\0") { fail std.sys.io(.Invalid, "shell") }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", command.clone()]
+    cmd.env = .Some(["PATH=/usr/local/bin:/usr/bin:/bin", "LC_ALL=C"])
+    if background {
+        let millis = 1000 + timeout_ms % 1000
+        let digits = "$millis"
+        let seconds = "${timeout_ms / 1000}.${digits[1..4]}s"
+        cmd.program = "/usr/bin/timeout"
+        cmd.args = ["--kill-after=1s", seconds, "/bin/sh", "-c", command.clone()]
+        let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null,
+            own_group: false, reset_sigpipe: true, detached: true }
+        let child = std.sys.spawn_io(cmd, opts)?
+        let pid = match move std.sys.IoChild.detach(move child) {
+            .Ok(value) => value,
+            .Err(err) => {
+                let std.sys.IoDetachError { child: owned, error } = move err
+                std.sys.IoChild.abort(move owned)
+                fail error
+            },
+        }
+        return ShellResult { status: 0, output: "job: $pid" }
+    }
+    cmd.timeout_ns = timeout_ms * 1000000
+    let out = try { std.sys.run_bytes(cmd, 1048576)? } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == .TimedOut { return ShellResult { status: 124, output: "timeout" } }
+            fail std.sys.io(kind, path)
+        }
+    }
+    if out.truncated { return ShellResult { status: 125, output: "output limit exceeded" } }
+    let status = match out.status {
+        .Code(code) => code.to_i64(),
+        .Signal(number) => 128 + number.to_i64(),
+        .Unknown => 125,
+    }
+    let stdout = std.text.from_utf8_slice(out.stdout) ?? "[binary stdout]"
+    let stderr = std.text.from_utf8_slice(out.stderr) ?? "[binary stderr]"
+    ShellResult { status, output: "exit: $status\n$stdout$stderr" }
+}
+
+namespace pdxh.gate
+
+priv fn socket_reply(scope: str) -> Reply
+    needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let .Some(uid) = std.os.current_euid() else { return .Reject }
+    let path = "/run/user/$uid/pdxh-approve.sock"
+    let listener = std.sys.Unix.listen(path, 1)?
+    defer std.sys.Fs.remove(path)?
+    defer std.sys.Net.close_quiet(move listener)
+    receive(listener, uid, scope)?
+}
+
+priv fn receive(listener: std.os.Fd, uid: u32, scope: str) -> Reply
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 30000000000 {
+        let accepted = try std.sys.Unix.accept(listener)
+        match move accepted {
+            .Ok(fd) => {
+                defer std.sys.Net.close_quiet(move fd)
+                return respond(fd, uid, scope, start)?
+            },
+            .Err(e) => { if e.kind != .WouldBlock { return .Reject } },
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
+    }
+    .Reject
+}
+
+priv fn respond(fd: std.os.Fd, uid: u32, scope: str, start: u64) -> Reply
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if std.sys.Unix.peer(fd)?.uid() != uid { return .Reject }
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.send(fd, "{\"scope\":${std.json.encode(scope)}}\n")?
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Clock.now() - start < 30000000000 && buf.len() <= 1024 {
+        let read = try std.sys.Net.recv(fd, mut buf)
+        if read is .Ok(n) {
+            if n == 0 || buf.len() > 1024 { return .Reject }
+            let text = buf.to_str()?
+            if text.ends_with("\n") {
+                let frame = std.json.Cursor.new(text)
+                let _ = frame.raw()?
+                let answer = frame.field("decision")?.as_str()?
+                if answer == "allow_once" { return .AllowOnce }
+                if answer == "allow_scope" { return .AllowScope }
+                return .Reject
+            }
+        } else if read is .Err(e) { if e.kind != .WouldBlock { return .Reject } }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
+    }
+    return .Reject
+}
+
+pub layer SocketApprovalGate: ApprovalGate needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock } {
+    fn ask(scope: str) -> Reply { socket_reply(scope) ?? Reply.Reject }
+}

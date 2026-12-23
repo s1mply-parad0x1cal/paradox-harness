@@ -1,0 +1,39 @@
+namespace pdxh
+
+test "zone zero remains byte identical for ten turns with dynamic skills and nested rules" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+        ledger.init()?
+        std.sys.Fs.make_dir_all("skills/dev")?
+        std.sys.write_text("skills/dev/SKILL.md", "---\nname: dev\ndescription: code\ntriggers: [blood, check]\n---\nONLY ON DEMAND")?
+        std.sys.write_text("AGENTS.md", "ROOT RULE")?
+        let memory = ""
+        for i in 1..=151 { memory.push("note $i\n") }
+        std.sys.write_text("MEMORY.md", memory)?
+        let run = Run { session: "s", turn: 0, fs: overlay(), context: freeze() }
+        let frozen = run.context.prefix.clone()
+        let schemas = run.context.tools.clone()
+        assert frozen.contains("ROOT RULE")
+        assert frozen.contains("note 150")
+        assert !frozen.contains("note 151")
+        assert frozen.contains("blood")
+        assert !frozen.contains("ONLY ON DEMAND")
+        for i in 1..=10 {
+            run.turn = i.to_i64()
+            ledger.begin("s", run.turn)?
+            std.sys.write_text("AGENTS.md", "changed $i")?
+            std.sys.Fs.make_dir_all("dir$i")?
+            std.sys.write_text("dir$i/AGENTS.md", "nested $i")?
+            std.sys.write_text("dir$i/a", "data")?
+            let loaded = execute(mut run, Call { tool: "harness_ctl", id: "l", action: "load_skill", name: "dev" })?
+            assert loaded.output.contains("ONLY ON DEMAND")
+            run.context.messages.push(loaded.output.clone())
+            let r = execute(mut run, Call { tool: "fs_read", id: "a", path: "dir$i/a" })?
+            assert r.output.contains("nested $i")
+            run.context.messages.push(r.output.clone())
+            let again = execute(mut run, Call { tool: "fs_read", id: "b", path: "dir$i/a" })?
+            assert !again.output.contains("nested")
+            assert run.context.prefix == frozen
+            assert run.context.tools == schemas
+        }
+    }
+}

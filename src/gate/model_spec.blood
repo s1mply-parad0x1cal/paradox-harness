@@ -1,0 +1,79 @@
+namespace pdxh.gate
+
+@derive(Copy, Eq, Hash)
+priv struct State {
+    tier: Tier, action: Action, headless: bool, reply: Reply,
+    outcome: Option<Outcome> = .None, evidence: u8 = 0, result: Completion = .Hold,
+}
+@derive(Copy)
+priv struct PolicyModel {}
+
+priv fn receipt() -> ToolReceipt {
+    ToolReceipt { session: "s", turn: 1, call_id: "id", tool: "fs_edit", target: "a", status: 0, output: "" }
+}
+
+// One representative per mismatch, missing evidence, failure and success.
+priv fn sample(n: u8) -> Option<ToolReceipt> {
+    if n == 1 { return .None }
+    let r = receipt()
+    if n == 2 { r.status = 1 }
+    if n == 3 { r.session = "other" }
+    if n == 4 { r.turn = 2 }
+    if n == 5 { r.call_id = "other" }
+    if n == 6 { r.tool = "fs_read" }
+    if n == 7 { r.target = "other" }
+    .Some(move r)
+}
+
+impl verify.Model<State, u8> for PolicyModel {
+    fn init(m: Self, mut out: Vec<State>) {
+        let _ = m
+        let tiers: Vec<Tier> = [.Tier0_PureSim, .Tier1_ReadOnly, .Tier2_WorkspaceWrite, .Tier3_HostPrivileged]
+        let actions: Vec<Action> = [.Read, .Simulate, .Write, .Destructive, .Outside, .Shell]
+        let replies: Vec<Reply> = [.Reject, .AllowOnce, .AllowScope]
+        for tier in tiers {
+            for action in actions {
+                out.push(State { tier, action, headless: true, reply: .Reject })
+                for reply in replies { out.push(State { tier, action, headless: false, reply }) }
+            }
+        }
+    }
+    fn actions(m: Self, s: State, mut out: Vec<u8>) {
+        let _ = m
+        if s.outcome.is_none() { out.push(0) }
+        else if s.evidence == 0 { for n in 1u8..=8u8 { out.push(n) } }
+    }
+    fn step(m: Self, s: State, a: u8) -> Option<State> {
+        let _ = m
+        if s.outcome.is_none() && a == 0 {
+            let o = if s.headless {
+                provide { HeadlessFailClosedGate } { pre_execute(s.tier, s.action, "test") }
+            } else { resolve(s.action, classify(s.tier, s.action), s.reply) }
+            return .Some(State { outcome: .Some(o), ..s })
+        }
+        if s.outcome.is_some() && s.evidence == 0 && a > 0 && a <= 8 {
+            return .Some(State { evidence: a, result: complete(receipt(), sample(a)), ..s })
+        }
+        .None
+    }
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let _ = m
+        let .Some(o) = s.outcome else { return }
+        if (s.tier == .Tier0_PureSim || s.tier == .Tier1_ReadOnly) && o == .Commit {
+            broken.push(verify.FailureId.invariant("tiers", .Custom("host mutation")))
+        }
+        if s.headless && classify(s.tier, s.action) == .Ask && o != .Rejected {
+            broken.push(verify.FailureId.invariant("headless", .Custom("ask accepted")))
+        }
+        if (s.result == .Pass) != (s.evidence == 8) {
+            broken.push(verify.FailureId.invariant("completion", .Custom("receipt mismatch")))
+        }
+    }
+}
+
+test "all permission transitions and receipt classes are proved" {
+    let spec = verify.spec<PolicyModel, State, u8>(PolicyModel {})
+    let space = spec.explore(.{ name: "pdxh.policy" })
+    assert space.is_exhausted()
+    assert space.states_len() == 960
+}

@@ -1,0 +1,168 @@
+namespace pdxh
+
+pub struct Call {
+    pub tool: str, pub id: str, pub path: str = "", pub first: u64 = 1, pub last: u64 = 0,
+    pub tag: str = "", pub old: str = "", pub content: str = "", pub fuzzy: bool = false,
+    pub pattern: str = "", pub action: str = "", pub name: str = "",
+    pub command: str = "", pub timeout_ms: u64 = 0, pub background: bool = false,
+}
+
+pub struct Run {
+    pub session: str, pub turn: i64, pub tier: gate.Tier = .Tier2_WorkspaceWrite,
+    pub dry: bool = false, pub scopes: Vec<str> = [], pub smoke: bool = false, pub phase: u8 = 0, pub fs: OverlayFs, pub context: Context,
+}
+
+pub fn receipt(run: Run, call: Call) -> gate.ToolReceipt {
+    gate.ToolReceipt { session: run.session.clone(), turn: run.turn, call_id: call.id.clone(),
+        tool: call.tool.clone(), target: call.path.clone(), status: 1, output: "" }
+}
+
+pub fn estimate(c: Context) -> u64 {
+    let bytes = c.prefix.len() + c.tools.len()
+    for msg in c.messages { bytes += msg.len() }
+    (bytes + 3) / 4
+}
+
+priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
+    needs { std.sys.Fs, gate.ApprovalGate, sql.Db, Shell, Verifier }
+    fails { Problem, std.sys.IoError, std.Malformed, sql.Error } {
+    let edit = call.tool == "fs_edit"
+    let write = call.tool == "fs_write"
+    let file = edit || write || call.tool == "fs_read"
+    let action = gate.Action.Read
+    let log = call.tool == "fs_read" && scratch(call.path)
+    if file && !log && !relative(call.path) { action = .Outside }
+    else if edit || write {
+        if run.tier == .Tier0_PureSim { action = .Simulate }
+        else if write && inspect(call.path)? { action = .Destructive }
+        else { action = .Write }
+    }
+    let ctl = call.tool == "harness_ctl"
+    let shell = call.tool == "shell_exec"
+    if shell { action = .Shell }
+    if ctl && call.action == "undo_turn" { action = .Destructive }
+    if run.smoke && ((file && call.path != "value.txt") || write ||
+        (shell && (call.command != "grep -qx green value.txt" || call.background)) ||
+        (!file && !shell)) { action = .Outside }
+    let scope = if shell { "shell_exec ${call.command} timeout_ms=${call.timeout_ms} background=${call.background}" }
+        else { "${call.tool} ${call.action} ${call.path}" }
+    let outcome = gate.authorize(run.tier, action, scope, mut run.scopes)
+    if outcome == .Rejected { fail .Denied }
+    if shell {
+        if run.dry || outcome != .Commit { fail .Denied }
+        let out = Shell.run(call.command, call.timeout_ms, call.background)?
+        r.status = out.status
+        return out.output.clone()
+    }
+    if ctl && call.action == "undo_turn" {
+        if run.dry || outcome != .Commit { fail .Denied }
+        undo_turn(run.session, run.turn)?
+        return "turn restored"
+    }
+    if ctl && call.action == "verify_subagent" {
+        if run.tier == .Tier0_PureSim { fail .Denied }
+        let evidence = compact(std.text.join(run.context.messages, "\n"))
+        match Verifier.verify_subagent(call.name, evidence) {
+            .Pass => return "Pass",
+            .Hold(reason) => { r.status = 1; return "Hold: $reason" },
+        }
+    }
+    if ctl && call.action == "prune_subtask" {
+        for i in 0..run.context.messages.len() {
+            let msg = std.json.Cursor.new(run.context.messages[i])
+            if (msg.str_or("role", "") ?? "") == "tool" &&
+                (msg.str_or("tool_call_id", "") ?? "") == call.name {
+                run.context.messages[i] = "{\"role\":\"tool\",\"tool_call_id\":${std.json.encode(call.name)},\"content\":\"[pruned]\"}"
+                return "pruned"
+            }
+        }
+        fail .Missing
+    }
+    if call.tool == "code_search" { return code_search(run.fs, call.pattern)? }
+    if call.tool == "harness_ctl" && call.action == "load_skill" {
+        return load_skill(run.context, run.fs, call.name)?
+    }
+    if !file { fail .Invalid }
+    if log { return lines(scratch_text(call.path)?, call.first, call.last)? }
+    let exists = run.fs.files.exists(call.path)? || inspect(call.path)?
+    let before = if exists { read(run.fs, call.path)? } else { "" }
+    if !write && !exists { fail .Missing }
+    if !edit && !write {
+        let body = lines(before, call.first, call.last)?
+        return "$body${attach(mut run.context, run.fs, call.path)}"
+    }
+    if edit && !ledger.observed(r, call.tag)? { fail .Stale }
+    let after = if edit { patch(before, call)? }
+        else { call.content.clone() }
+    if after.len() > 1048576 { fail .TooLarge }
+    let delta = diff.format_unified(before, after, call.path, call.path, 3).to_str()?
+    if outcome == .Commit {
+        if run.fs.files.exists(call.path)? { fail .Conflict }
+        ledger.save(r, ledger.Image { path: call.path.clone(), existed: exists,
+            original: std.bytes.of_str(before), expected: std.bytes.of_str(after) })?
+        r.status = 100
+    }
+    if (try std.path.parent(call.path)) is .Ok(parent) { run.fs.files.make_dir_all(parent)? }
+    run.fs.files.write(call.path, std.bytes.of_str(after))?
+    let extra = if edit { attach(mut run.context, run.fs, call.path) } else { "" }
+    "stamp: ${stamp(after)}\n$delta$extra"
+}
+
+pub fn flush(mut run: Run) needs { std.sys.Fs, gate.ApprovalGate, sql.Db }
+    fails { Problem, std.sys.IoError, sql.Error } {
+    if run.tier != .Tier2_WorkspaceWrite && run.tier != .Tier3_HostPrivileged { fail .Denied }
+    for r in run.fs.changed {
+        if !ledger.pending(r)? { fail .Denied }
+        if run.dry && gate.pre_execute(run.tier, .Destructive, "flush ${r.target}") != .Commit { fail .Denied }
+        let data = run.fs.files.read(r.target)?
+        let valid = false
+        for img in ledger.images(r.session, r.turn)? {
+            if img.path != r.target || img.expected != data { continue }
+            let exists = inspect(img.path)?
+            if exists != img.existed || (exists && std.sys.Fs.read(img.path)? != img.original) { fail .Stale }
+            valid = true
+        }
+        if !valid { fail .Conflict }
+    }
+    for r in run.fs.changed {
+        std.sys.Fs.write(r.target, run.fs.files.read(r.target)?)?
+        ledger.finish(r, 0)?
+    }
+    run.fs = overlay()
+}
+
+pub fn execute(mut run: Run, call: Call) -> gate.ToolReceipt
+    needs { std.sys.Fs, gate.ApprovalGate, sql.Db, Shell, Verifier }
+    fails { Problem, std.sys.IoError, sql.Error } {
+    let r = receipt(run, call)
+    let result = try {
+        r.status = 0
+        plan(mut run, call, mut r)?
+    } catch {
+        Problem.Stale => { r.status = 1; "error: stale stamp" },
+        Problem.Ambiguous => { r.status = 1; "error: ambiguous hunk" },
+        Problem.Denied => { r.status = 1; "error: rejected" },
+        Problem.Missing => { r.status = 1; "error: not found" },
+        Problem.Outside => { r.status = 1; "error: outside workspace" },
+        Problem.Invalid => { r.status = 1; "error: invalid request" },
+        Problem.TooLarge => { r.status = 1; "error: size limit" },
+        Problem.Conflict => { r.status = 1; "error: staged conflict" },
+        std.Malformed { .. } => { r.status = 1; "error: invalid UTF-8" },
+        std.sys.IoError { .. } => { r.status = 1; "error: filesystem failure" },
+        _ => ?
+    }
+    post_execute(mut r, result, estimate(run.context), run.context.limit, run.tier != .Tier1_ReadOnly)?
+    if r.status == 100 && (call.tool == "fs_write" || call.tool == "fs_edit") {
+        run.fs.changed.push(r.clone())
+        if !run.dry {
+            flush(mut run)?
+            r.status = 0
+        }
+    }
+    if run.smoke && r.status == 0 {
+        if run.phase == 0 && call.tool == "fs_read" { run.phase = 1 }
+        else if run.phase == 1 && call.tool == "fs_edit" { run.phase = 2 }
+        else if run.phase == 2 && call.tool == "shell_exec" { run.phase = 3 }
+    }
+    move r
+}

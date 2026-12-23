@@ -1,0 +1,17 @@
+data: {"choices": [{"delta": {"content": "<thi"}, "finish_reason": null}]}
+
+data: {"choices": [{"delta": {"content": "nk>hidden</think>"}, "finish_reason": null}]}
+
+data: {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "1", "function": {"name": "fs_write", "arguments": "{\"path\": \"demo.txt\", \"content\": \"hello\"}"}}]}, "finish_reason": null}]}
+
+data: [DONE]
+
+---
+data: {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "2", "function": {"name": "fs_read", "arguments": "{\"path\": \"demo.txt\"}"}}]}, "finish_reason": null}]}
+
+data: [DONE]
+
+---
+data: {"choices": [{"delta": {"content": "Done."}, "finish_reason": null}]}
+
+data: [DONE]

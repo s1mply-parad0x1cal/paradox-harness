@@ -1,0 +1,68 @@
+namespace pdxh.engine
+
+pub struct Splitter { pub thinking: bool = false, pub pending: str = "" }
+pub struct Chunk { pub answer: str = "", pub trace: str = "" }
+
+pub fn split(mut state: Splitter, data: str) -> Chunk {
+    let out = Chunk {}
+    state.pending.push(data)
+    let offset = 0u64
+    while offset < state.pending.len() {
+        let tag = if state.thinking { "</think>" } else { "<think>" }
+        let rest = state.pending[offset..state.pending.len()]
+        if tag.starts_with(rest) && rest.len() < tag.len() { break }
+        if rest.starts_with(tag) {
+            state.thinking = !state.thinking
+            offset += tag.len()
+            continue
+        }
+        let next = state.pending.find_from("<", offset + 1) ?? state.pending.len()
+        if state.thinking { out.trace.push(state.pending[offset..next]) }
+        else { out.answer.push(state.pending[offset..next]) }
+        offset = next
+    }
+    state.pending = state.pending[offset..state.pending.len()].clone()
+    move out
+}
+
+pub struct Delta {
+    pub id: str = "", pub name: str = "", pub args: str = "",
+}
+pub struct Response {
+    pub state: Splitter = Splitter {}, pub answer: str = "",
+    pub calls: Vec<Delta> = [], pub done: bool = false,
+}
+
+@derive(Copy)
+pub enum Error { Cancelled, Incomplete, Limit, Invalid, Transport }
+
+pub fn event(mut response: Response, data: str) -> str fails { Error, std.json.Bad } {
+    if response.done { fail .Invalid }
+    if data == "[DONE]" {
+        if response.state.thinking { fail .Incomplete }
+        response.answer.push(response.state.pending)
+        response.done = true
+        return ""
+    }
+    let root = std.json.Cursor.new(data)
+    let choices = root.field("choices")?
+    let .Ok(choice) = try choices.index(0) else { return "" }
+    if choice.str_or("finish_reason", "")? == "length" { fail .Incomplete }
+    let .Some(delta) = choice.opt_field("delta")? else { return "" }
+    let part = split(mut response.state, delta.str_or("content", "")?)
+    response.answer.push(part.answer)
+    if delta.opt_field("tool_calls")? is .Some(items) {
+        while items.next_elem()? is .Some(item) {
+            let i = item.u64_or("index", 0)?
+            if i >= 16 || i > response.calls.len() { fail .Limit }
+            if i == response.calls.len() { response.calls.push(Delta {}) }
+            response.calls[i].id.push(item.str_or("id", "")?)
+            if item.opt_field("function")? is .Some(f) {
+                response.calls[i].name.push(f.str_or("name", "")?)
+                response.calls[i].args.push(f.str_or("arguments", "")?)
+            }
+        }
+    }
+    let reasoning = delta.str_or("reasoning_content", "")?
+    "$reasoning${part.trace}"
+}

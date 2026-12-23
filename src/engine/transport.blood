@@ -1,0 +1,61 @@
+namespace pdxh.engine
+
+pub service EngineTransport {
+    fn chat(body: str) -> Response fails { Error, std.json.Bad }
+}
+
+pub service Monitor {
+    fn trace(chunk: str)
+    fn cancelled() -> bool
+}
+
+pub layer Silent: Monitor {
+    fn trace(chunk: str) { let _ = chunk }
+    fn cancelled() -> bool { false }
+}
+
+pub fn replay(tape: str) -> Response needs { Monitor } fails { Error, std.json.Bad } {
+    let parser = http.SseParser.new()
+    let pos = 0u64
+    let response = Response {}
+    while pos < tape.len() {
+        if Monitor.cancelled() { fail .Cancelled }
+        let .Ok(next) = try parser.step(tape, mut pos) else { fail .Invalid }
+        let .Some(msg) = next else { break }
+        let trace = event(mut response, msg.data)?
+        if !trace.is_empty() { Monitor.trace(trace) }
+        if response.done { return move response }
+    }
+    fail .Incomplete
+}
+
+pub layer Tape(tape: str): EngineTransport needs { Monitor } {
+    fn chat(body: str) -> Response fails { Error, std.json.Bad } {
+        let _ = body
+        replay(tape)?
+    }
+}
+
+pub layer Loopback(port: u16): EngineTransport needs {
+    Monitor, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock
+} {
+    fn chat(body: str) -> Response fails { Error, std.json.Bad } {
+        if Monitor.cancelled() { fail .Cancelled }
+        let req = http.ClientRequest.post("http://127.0.0.1:$port/v1/chat/completions").with_json_body(body)
+        req.timeout = http.ClientTimeout { headers_ms: 120000, total_ms: 300000, idle_ms: 60000 }
+        let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(8388608) }
+        let stream = try { http.HttpStream.open(req, config)? } catch { _ => fail Error.Transport }
+        defer http.HttpStream.close(move stream)
+        if !stream.is_ok() { fail .Transport }
+        let parser = http.SseParser.new()
+        let response = Response {}
+        while !response.done {
+            if Monitor.cancelled() { fail .Cancelled }
+            let .Ok(next) = try stream.next_sse(mut parser) else { fail .Transport }
+            let .Some(msg) = next else { fail .Incomplete }
+            let trace = event(mut response, msg.data)?
+            if !trace.is_empty() { Monitor.trace(trace) }
+        }
+        move response
+    }
+}

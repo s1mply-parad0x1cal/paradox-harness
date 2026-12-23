@@ -1,0 +1,89 @@
+namespace pdxh
+
+pub fn request(c: Context, model: str) -> str {
+    let history = std.text.join(c.messages, ",")
+    let system = std.json.encode(c.prefix)
+    let name = std.json.encode(model)
+    let profile = if model == "Qwen3.5-9B-pdx" { "\"enable_thinking\":false," } else { "" }
+    "{${profile}\"model\":$name,\"stream\":true,\"temperature\":0,\"max_tokens\":1024,\"messages\":[{\"role\":\"system\",\"content\":$system},$history],\"tools\":${c.tools}}"
+}
+
+pub fn message(role: str, text: str) -> str {
+    "{\"role\":${std.json.encode(role)},\"content\":${std.json.encode(text)}}"
+}
+
+pub fn decode_call(d: engine.Delta) -> Call fails { std.json.Bad, Problem } {
+    if d.id.is_empty() || d.id.len() > 128 || d.id.contains("/") || !relative(d.id) { fail Problem.Invalid }
+    let a = std.json.Cursor.new(d.args)
+    let c = Call { id: d.id.clone(), tool: d.name.clone(),
+        path: a.str_or("path", "")?, first: a.u64_or("first", 1)?, last: a.u64_or("last", 0)?,
+        tag: a.str_or("stamp", "")?, old: a.str_or("old", "")?,
+        content: if d.name == "fs_edit" { a.field("replacement")?.as_str()? }
+            else if d.name == "fs_write" { a.field("content")?.as_str()? } else { "" },
+        fuzzy: a.bool_or("fuzzy", false)?, pattern: a.str_or("pattern", "")?,
+        action: a.str_or("action", "")?, name: a.str_or("name", "")?,
+        command: a.str_or("command", "")?, timeout_ms: a.u64_or("timeout_ms", 0)?,
+        background: a.bool_or("background", false)? }
+    move c
+}
+
+pub fn exchange(mut run: Run, model: str) -> Option<str>
+    needs { engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db }
+    fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
+    let reply = engine.EngineTransport.chat(request(run.context, model))?
+    if reply.calls.is_empty() {
+        run.context.messages.push(message("assistant", reply.answer))
+        return .Some(reply.answer.clone())
+    }
+    let calls: Vec<str> = []
+    for d in reply.calls {
+        let id = std.json.encode(d.id)
+        let name = std.json.encode(d.name)
+        let args = std.json.encode(d.args)
+        calls.push("{\"id\":$id,\"type\":\"function\",\"function\":{\"name\":$name,\"arguments\":$args}}")
+    }
+    let payload = std.text.join(calls, ",")
+    run.context.messages.push("{\"role\":\"assistant\",\"content\":${std.json.encode(reply.answer)},\"tool_calls\":[$payload]}")
+    for d in reply.calls {
+        let call = decode_call(d)?
+        let r = execute(mut run, call)?
+        let answer = std.json.encode(r.output)
+        let id = std.json.encode(d.id)
+        run.context.messages.push("{\"role\":\"tool\",\"tool_call_id\":$id,\"content\":$answer}")
+        if (call.tool == "fs_edit" || call.tool == "fs_write") && r.status == 0 &&
+            ledger.check_claim(r)? != .Pass { fail .Conflict }
+    }
+    .None
+}
+
+pub fn replay_run(tape: str) -> str needs { std.sys.Fs, sql.Db, gate.ApprovalGate, Shell, Verifier, engine.Monitor }
+    fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
+    ledger.init()?
+    let run = Run { session: "replay", turn: 1, tier: .Tier0_PureSim, fs: overlay(), context: freeze() }
+    ledger.begin("replay", 1)?
+    run.context.messages.push(message("user", "Replay the recorded task."))
+    let answer: Option<str> = .None
+    for part in tape.replace("\r\n", "\n").split("\n---\n") {
+        if answer.is_some() { fail Problem.Invalid }
+        let chunk = "$part\n\n"
+        provide { engine.Tape(chunk) } { answer = exchange(mut run, "replay")? }
+        std.sys.write_text("replay.checkpoint", std.text.join(run.context.messages, "\n"))?
+    }
+    let .Some(text) = answer else { fail engine.Error.Incomplete }
+    let n = run.context.messages.len()
+    "replay: $n messages\n$text\n"
+}
+
+pub fn simulate(tape: str, fault: bool) -> str
+    fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
+    provide { sql.sqlite.Memory, gate.HeadlessFailClosedGate, NoShell, DisabledVerifier, engine.Silent, std.sys.Clock.Fixed } {
+        if fault {
+            provide { std.sim.SimDisk(), std.sys.SimFs } {
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1, space: 65536 })
+                replay_run(tape)?
+            }
+        } else {
+            provide { std.sys.MemFs } { replay_run(tape)? }
+        }
+    }
+}

@@ -1,0 +1,47 @@
+namespace pdxh
+
+test "two tool rounds replay deterministically and SimFs fails closed on EIO" {
+    let tape = """
+data: {"choices":[{"delta":{"tool_calls":[{"id":"one","function":{"name":"fs_write","arguments":"{\\"path\\":\\"a\\",\\"content\\":\\"v\\"}"}}]}}]}
+
+data: [DONE]
+---
+data: {"choices":[{"delta":{"tool_calls":[{"id":"two","function":{"name":"fs_read","arguments":"{\\"path\\":\\"a\\"}"}}]}}]}
+
+data: [DONE]
+---
+data: {"choices":[{"delta":{"content":"done"}}]}
+
+data: [DONE]
+"""
+    assert simulate(tape, false)? == "replay: 6 messages\ndone\n"
+    assert simulate(tape, false)? == simulate(tape, false)?
+    let failed: Option<str> = try simulate(tape, true)
+    assert failed.is_none()
+}
+
+test "read tier rejects writes and has no scratch spill" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, gate.HeadlessFailClosedGate, NoShell, DisabledVerifier } {
+        ledger.init()?
+        ledger.begin("read", 1)?
+        let run = Run { session: "read", turn: 1, tier: .Tier1_ReadOnly, fs: overlay(), context: freeze() }
+        let text = ""
+        for i in 0..1000 { text.push("0123456789") }
+        std.sys.write_text("file", text)?
+        let r = execute(mut run, Call { id: "read", tool: "fs_read", path: "file" })?
+        assert r.output.contains("omitted")
+        let w = execute(mut run, Call { id: "write", tool: "fs_write", path: "file", content: "blocked" })?
+        assert w.status != 0
+        assert std.sys.Fs.read_text("file")? == text
+        assert !std.sys.Fs.exists(".pdxh")?
+        let shell = execute(mut run, Call { id: "shell", tool: "shell_exec", command: "true", timeout_ms: 1000 })?
+        assert shell.status != 0
+    }
+}
+
+test "verifier rejects anything except an explicit pass without calls" {
+    let tape = "data: {\"choices\":[{\"delta\":{\"content\":\"Hold: no evidence\"}}]}\n\ndata: [DONE]\n\n"
+    provide { engine.Silent, engine.Tape(tape), ReadOnlyVerifier("test") } {
+        assert Verifier.verify_subagent("task", "") is .Hold(_)
+    }
+}

@@ -1,0 +1,27 @@
+namespace pdxh.ledger
+
+test "SQLite rejects orphan and duplicate receipts and preserves binary undo data" {
+    provide { std.sys.MemFs, sql.sqlite.Memory } {
+        init()?
+        init()?
+        let r = pdxh.gate.ToolReceipt { session: "it's bound", turn: 1, call_id: "a", tool: "fs_edit", target: "x", status: 0, output: "" }
+        assert (try record(r)).is_err()
+        begin(r.session, 1)?
+        assert check_claim(r)? == .Hold
+        save(r, Image { path: "x", existed: true, original: [0, 255], expected: [] })?
+        record(r)?
+        assert check_claim(r)? == .Pass
+        assert (try record(r)).is_err()
+        r.target = "y"
+        assert check_claim(r)? == .Hold
+        r.call_id = "b"
+        r.status = 1
+        record(r)?
+        assert check_claim(r)? == .Hold
+        let rows = images(r.session, 1)?
+        assert rows.len() == 1
+        assert rows[0].original[1] == 255
+        assert rows[0].existed
+        assert images(r.session, 2)?.is_empty()
+    }
+}

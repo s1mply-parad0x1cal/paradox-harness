@@ -1,0 +1,63 @@
+namespace pdxh
+
+pub fn banner() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("pdxh (paradox-harness)\n")?
+}
+
+pub fn main()
+    fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() { banner()?; return }
+        if args[0] == "replay" && (args.len() == 2 || (args.len() == 3 && args[2] == "--fault")) {
+            let tape = std.sys.Fs.read_text(args[1])?
+            if tape.len() > 8388608 { fail .TooLarge }
+            std.sys.Stdio.write_out(simulate(tape, args.len() == 3)?)?
+            return
+        }
+        if args[0] == "/undo" && (args.len() == 2 || args.len() == 3) {
+            prepare()?
+            provide { sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
+                let turn = if args.len() == 3 { std.num.parse_i64(args[2]) ?? 0 } else { 1 }
+                if turn <= 0 { fail Problem.Invalid }
+                undo_turn(args[1], turn)?
+                std.sys.Stdio.write_out("undo: restored\n")?
+            }
+            return
+        }
+        if args.len() < 2 { fail Problem.Invalid }
+        let mode = args[0]
+        let model = args[1]
+        let smoke = mode == "smoke"
+        let modes: Vec<str> = ["run", "chat", "read", "dry", "socket", "headless", "host"]
+        if !smoke && (args.len() != 3 || !modes.contains(mode)) { fail Problem.Invalid }
+        if smoke && (args.len() != 2 || std.sys.Fs.list(".")?.len() != 1 ||
+            !inspect("value.txt")? || std.sys.Fs.read_text("value.txt")? != "red\n") { fail Problem.Invalid }
+        let prompt = if smoke {
+            "Use three tools in order. First fs_read value.txt. Then fs_edit value.txt using the exact returned stamp, old red and replacement green, preserving the newline. Then shell_exec with command exactly grep -qx green value.txt and timeout_ms 5000. Do not use other tools. Report the exit code."
+        } else { args[2].clone() }
+        let verbose = std.sys.Env.var("PDXH_VERBOSE") == .Some("1")
+        if mode == "read" {
+            provide { sql.sqlite.Memory, LiveMonitor(verbose, mode == "chat"), http.LiteralLookup, http.TlsNone,
+                engine.Loopback(18080), NoShell, ReadOnlyVerifier(model), gate.HeadlessFailClosedGate } {
+                ledger.init()?
+                live(model, prompt, mode)?
+            }
+            return
+        }
+        prepare()?
+        provide { sql.sqlite.Open(".pdxh/ledger.db", .{}), LiveMonitor(verbose, mode == "chat"), http.LiteralLookup, http.TlsNone,
+            engine.Loopback(18080), PosixShell, ReadOnlyVerifier(model) } {
+            ledger.init()?
+            if smoke {
+                provide { SmokeApproval } { live(model, prompt, mode)? }
+            } else if mode == "socket" {
+                provide { gate.SocketApprovalGate } { live(model, prompt, mode)? }
+            } else if mode == "headless" {
+                provide { gate.HeadlessFailClosedGate } { live(model, prompt, mode)? }
+            } else {
+                provide { gate.TuiApprovalGate } { live(model, prompt, mode)? }
+            }
+        }
+    }
+}

@@ -1,0 +1,43 @@
+namespace pdxh.gate
+
+@derive(Copy, Eq, Hash, Ord)
+pub enum Reply { AllowOnce, AllowScope, Reject }
+
+pub service ApprovalGate {
+    fn ask(scope: str) -> Reply
+}
+
+pub layer HeadlessFailClosedGate: ApprovalGate {
+    fn ask(scope: str) -> Reply {
+        let _ = scope
+        .Reject
+    }
+}
+
+pub fn pre_execute(tier: Tier, action: Action, scope: str) -> Outcome needs { ApprovalGate } {
+    let d = classify(tier, action)
+    let reply = if d == .Ask { ApprovalGate.ask(scope) } else { Reply.Reject }
+    resolve(action, d, reply)
+}
+
+pub layer TuiApprovalGate: ApprovalGate needs { std.sys.Stdio } {
+    fn ask(scope: str) -> Reply {
+        std.sys.Stdio.eprintln("Approve ${std.json.encode(scope)}? [once/scope/reject]")
+        let input = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut input) ?? 0
+        if n == 0 || n > 32 { return .Reject }
+        let answer = input.to_str() ?? ""
+        if answer.trim() == "once" { return .AllowOnce }
+        if answer.trim() == "scope" { return .AllowScope }
+        .Reject
+    }
+}
+
+pub fn authorize(tier: Tier, action: Action, scope: str, mut scopes: Vec<str>) -> Outcome needs { ApprovalGate } {
+    let d = classify(tier, action)
+    if d != .Ask { return pre_execute(tier, action, scope) }
+    if scopes.contains(scope) { return resolve(action, d, .AllowScope) }
+    let reply = ApprovalGate.ask(scope)
+    if reply == .AllowScope { scopes.push(scope.clone()) }
+    resolve(action, d, reply)
+}

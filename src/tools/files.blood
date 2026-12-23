@@ -1,0 +1,110 @@
+namespace pdxh
+
+@derive(Copy)
+pub enum Problem { Outside, TooLarge, Stale, Ambiguous, Invalid, Denied, Missing, Conflict }
+
+pub fn relative(path: str) -> bool {
+    if path.len() > 1024 || path.contains("\0") || path.contains("\\") { return false }
+    for part in path.split("/") {
+        if part == "" || part == "." || part == ".." || part == ".git" || part == ".blood" ||
+            part == ".pdxh" || part == ".toolchain" { return false }
+    }
+    !path.is_empty()
+}
+
+// The process working directory is the workspace root. Reject links at every level,
+// including dangling links. A missing final component is valid only for creation.
+pub fn inspect(path: str) -> bool needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !relative(path) { fail .Outside }
+    let current = ""
+    for part in path.split("/") {
+        if !current.is_empty() { current.push("/") }
+        current.push(part)
+        let meta = try std.sys.Fs.lstat(current)
+        match meta {
+            .Err(e) => {
+                if current == path && e.kind == .NotFound { return false }
+                fail e
+            },
+            .Ok(info) => {
+                if current != path {
+                    if info.kind != .Dir { fail .Outside }
+                } else {
+                    if info.kind != .File { fail .Outside }
+                    if info.len > 1048576 { fail .TooLarge }
+                }
+            },
+        }
+    }
+    true
+}
+
+pub struct OverlayFs {
+    pub files: std.r#test.MemFs,
+    pub changed: Vec<gate.ToolReceipt> = [],
+}
+
+pub fn overlay() -> OverlayFs { OverlayFs { files: std.r#test.MemFs.new() } }
+
+pub fn read(fs: OverlayFs, path: str) -> str needs { std.sys.Fs }
+    fails { Problem, std.sys.IoError, std.Malformed } {
+    if !relative(path) { fail .Outside }
+    if fs.files.exists(path)? { return fs.files.read_text(path)? }
+    if !inspect(path)? { fail .Missing }
+    std.sys.Fs.read_text(path)?
+}
+
+pub fn stamp(text: str) -> str {
+    let tag = "b3-"
+    std.enc.push_hex(mut tag, std.hash.blake3(text), 12)
+    tag
+}
+
+pub fn lines(text: str, first: u64, last: u64) -> str fails { Problem } {
+    if first == 0 || (last != 0 && last < first) { fail .Invalid }
+    let result = "stamp: ${stamp(text)}\n"
+    let n = 0u64
+    for line in text.lines() {
+        n += 1
+        if last > 0 && n > last { break }
+        if n >= first { result.push("$n: $line\n") }
+    }
+    result
+}
+
+// Fuzzy mode permits only boundary whitespace changes on up to 32 whole lines.
+pub fn patch(text: str, edit: Call) -> str fails { Problem } {
+    let tag = edit.tag
+    let old = edit.old
+    let replacement = edit.content
+    let fuzzy = edit.fuzzy
+    if tag != stamp(text) { fail .Stale }
+    if old.is_empty() || old.len() > 65536 { fail .Invalid }
+    let exact = try text.find(old)
+    if exact is .Ok(pos) {
+        if (try text.find_from(old, pos + 1)).is_ok() { fail .Ambiguous }
+        return text.replace(old, replacement)
+    }
+    if !fuzzy || old.ends_with("\n") { fail .Missing }
+    let rows = text.split("\n")
+    let wanted = old.split("\n")
+    if wanted.len() > 32 || rows.len() > 16384 || old.trim().is_empty() { fail .Invalid }
+    let hit: Option<u64> = .None
+    for i in 0..rows.len() {
+        if i + wanted.len() > rows.len() { break }
+        let ok = for j in 0..wanted.len() {
+            if rows[i+j].trim() != wanted[j].trim() { break false }
+        } else { true }
+        if ok {
+            if hit.is_some() { fail .Ambiguous }
+            hit = .Some(i)
+        }
+    }
+    let .Some(at) = hit else { fail .Missing }
+    let edited: Vec<str> = []
+    for i in 0..rows.len() {
+        if i == at { edited.push(replacement.clone()) }
+        if i < at || i >= at + wanted.len() { edited.push(rows[i].clone()) }
+    }
+    std.text.join(edited, "\n")
+}

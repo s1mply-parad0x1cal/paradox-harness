@@ -1,0 +1,86 @@
+namespace pdxh.ledger
+
+pub fn init() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+CREATE TABLE IF NOT EXISTS sessions(session TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS turns(session TEXT REFERENCES sessions, turn INTEGER,
+ PRIMARY KEY(session, turn));
+CREATE TABLE IF NOT EXISTS tool_receipts(session TEXT, turn INTEGER, call_id TEXT,
+ tool TEXT NOT NULL, target TEXT NOT NULL, status INTEGER NOT NULL, output TEXT NOT NULL,
+ PRIMARY KEY(session, turn, call_id), FOREIGN KEY(session, turn) REFERENCES turns);
+CREATE TABLE IF NOT EXISTS undo_blobs(seq INTEGER PRIMARY KEY, session TEXT, turn INTEGER,
+ call_id TEXT, path TEXT NOT NULL, existed INTEGER NOT NULL, original BLOB NOT NULL,
+ expected BLOB NOT NULL, UNIQUE(session, turn, call_id, path),
+ FOREIGN KEY(session, turn) REFERENCES turns);
+""")?
+}
+
+pub fn begin(session: str, turn: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT OR IGNORE INTO sessions VALUES(?)", [sql.text(session)])?
+    let _ = sql.exec("INSERT INTO turns VALUES(?,?)", [sql.text(session), sql.int(turn)])?
+}
+
+pub fn record(r: pdxh.gate.ToolReceipt) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO tool_receipts VALUES(?,?,?,?,?,?,?)",
+        [sql.text(r.session), sql.int(r.turn), sql.text(r.call_id), sql.text(r.tool),
+         sql.text(r.target), sql.int(r.status), sql.text(r.output)])?
+}
+
+pub fn check_claim(r: pdxh.gate.ToolReceipt) -> pdxh.gate.Completion needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_opt<pdxh.gate.ToolReceipt>(
+        "SELECT * FROM tool_receipts WHERE session=? AND turn=? AND call_id=?",
+        [sql.text(r.session), sql.int(r.turn), sql.text(r.call_id)])?
+    pdxh.gate.complete(r, row)
+}
+
+@derive(sql.Row)
+pub struct Image {
+    pub path: str, pub existed: bool, pub original: Vec<u8>, pub expected: Vec<u8>,
+}
+
+pub fn save(r: pdxh.gate.ToolReceipt, image: Image) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO undo_blobs(session,turn,call_id,path,existed,original,expected) VALUES(?,?,?,?,?,?,?)",
+        [sql.text(r.session), sql.int(r.turn), sql.text(r.call_id), sql.text(image.path),
+         sql.bool(image.existed), sql.bytes(image.original), sql.bytes(image.expected)])?
+}
+
+pub fn images(session: str, turn: i64) -> Vec<Image> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Image>("SELECT path,existed,original,expected FROM undo_blobs WHERE session=? AND turn=? ORDER BY seq DESC",
+        [sql.text(session), sql.int(turn)])?
+}
+
+pub fn pending(r: pdxh.gate.ToolReceipt) -> bool needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_opt<pdxh.gate.ToolReceipt>(
+        "SELECT * FROM tool_receipts WHERE session=? AND turn=? AND call_id=? AND status=100",
+        [sql.text(r.session), sql.int(r.turn), sql.text(r.call_id)])?
+    if row is .Some(found) { return found == r }
+    false
+}
+
+pub fn finish(r: pdxh.gate.ToolReceipt, status: i64) needs { sql.Db } fails { sql.Error } {
+    let count = sql.exec("UPDATE tool_receipts SET status=? WHERE session=? AND turn=? AND call_id=? AND status=100",
+        [sql.int(status), sql.text(r.session), sql.int(r.turn), sql.text(r.call_id)])?
+    if count != 1 { fail sql.Error.Internal }
+}
+
+pub fn committed(session: str, turn: i64) -> Vec<Image> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Image>("SELECT u.path,u.existed,u.original,u.expected FROM undo_blobs u JOIN tool_receipts r ON r.session=u.session AND r.turn=u.turn AND r.call_id=u.call_id WHERE u.session=? AND u.turn=? AND r.status=0 ORDER BY u.seq DESC",
+        [sql.text(session), sql.int(turn)])?
+}
+
+pub fn mark_undone(session: str, turn: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE tool_receipts SET status=101 WHERE session=? AND turn=? AND status=0 AND tool IN ('fs_edit','fs_write')", [sql.text(session), sql.int(turn)])?
+}
+
+pub fn successful_checks(session: str, turn: i64) -> Vec<pdxh.gate.ToolReceipt> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<pdxh.gate.ToolReceipt>("SELECT * FROM tool_receipts WHERE session=? AND turn=? AND tool='shell_exec' AND status=0 ORDER BY rowid DESC",
+        [sql.text(session), sql.int(turn)])?
+}
+
+pub fn observed(r: pdxh.gate.ToolReceipt, tag: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let prior = sql.query_opt<pdxh.gate.ToolReceipt>(
+        "SELECT * FROM tool_receipts WHERE session=? AND tool='fs_read' AND target=? AND status=0 ORDER BY rowid DESC LIMIT 1",
+        [sql.text(r.session), sql.text(r.target)])?
+    if prior is .Some(row) { return row.output.starts_with("stamp: $tag\n") }
+    false
+}

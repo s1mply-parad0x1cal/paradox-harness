@@ -1,0 +1,43 @@
+namespace pdxh.engine
+
+test "split every byte boundary and suppress past reasoning" {
+    let data = "a<think>private</think>b<think>c</think>end"
+    for i in 0..=data.len() {
+        let state = Splitter {}
+        let one = split(mut state, data[0..i])
+        let two = split(mut state, data[i..data.len()])
+        assert "${one.answer}${two.answer}" == "abend"
+        assert "${one.trace}${two.trace}" == "privatec"
+        assert !state.thinking
+        assert state.pending.is_empty()
+    }
+}
+
+priv layer Cancel: Monitor {
+    fn trace(chunk: str) { let _ = chunk }
+    fn cancelled() -> bool { true }
+}
+
+test "SSE fragmented tools, cancellation, partial stream and malformed data" {
+    let tape = """
+data: {"choices":[{"delta":{"content":"<think>hidden</think>ok","tool_calls":[{"index":0,"id":"1","function":{"name":"fs_","arguments":"{"}}]}}]}
+
+data: {"choices":[{"delta":{"content":null,"tool_calls":[{"index":0,"function":{"name":"read","arguments":"}"}}]}}]}
+
+data: [DONE]
+
+"""
+    provide { Silent } {
+        let reply = replay("$tape\n\n")?
+        assert reply.answer == "ok"
+        assert reply.calls[0].name == "fs_read"
+        assert reply.calls[0].args == "{}"
+        let partial: Option<Response> = try replay("data: {\"choices\":[]}\n\n")
+        let malformed: Option<Response> = try replay("data: oops\n\n")
+        assert partial.is_none() && malformed.is_none()
+    }
+    provide { Cancel } {
+        let result: Option<Response> = try replay(tape)
+        assert result.is_none()
+    }
+}

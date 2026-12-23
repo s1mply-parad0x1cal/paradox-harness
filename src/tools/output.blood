@@ -1,0 +1,57 @@
+namespace pdxh
+
+// Drop whole lines containing credential material, including multiline PEM keys.
+pub fn scrub(text: str) -> str {
+    let result = ""
+    let pem = false
+    for line in text.lines() {
+        let s = std.text.ascii_lower_str(line)
+        if s.contains("-----begin") && s.contains("private key") { pem = true }
+        if pem || s.contains("authorization:") || s.contains("bearer ") || s.contains("password") ||
+            s.contains("api_key") || s.contains("api-key") || s.contains("apikey") ||
+            s.contains("token") || s.contains("secret") || s.contains("sk-") ||
+            s.contains("ghp_") || s.contains("github_pat_") || s.contains("akia") {
+            result.push("[redacted]\n")
+        } else { result.push(line); result.push("\n") }
+        if s.contains("-----end") && s.contains("private key") { pem = false }
+    }
+    result
+}
+
+pub fn compact(text: str) -> str {
+    if text.len() <= 8192 { return text.clone() }
+    let left = text.floor_char_boundary(4050)
+    let right = text.floor_char_boundary(text.len() - 4050)
+    "${text[0..left]}\n... [middle omitted] ...\n${text[right..text.len()]}"
+}
+
+pub fn post_execute(mut r: gate.ToolReceipt, raw: str, estimate: u64, limit: u64, spill: bool)
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError, Problem } {
+    let clean = scrub(raw)
+    r.output = compact(clean)
+    if spill && (raw.len() > 8192 || clean.len() > 8192) {
+        if !relative(r.call_id) || r.call_id.contains("/") { fail .Invalid }
+        for dir in [".pdxh", ".pdxh/scratch"] {
+            if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 448)? }
+            if std.sys.Fs.lstat(dir)?.kind != .Dir { fail .Outside }
+        }
+        let path = ".pdxh/scratch/${r.call_id}.log"
+        std.sys.Fs.write(path, std.bytes.of_str(raw))?
+        r.output.push("\n[raw: $path]")
+    }
+    r.output.push("\n[ctx: $estimate/$limit | turn: ${r.turn}]")
+    ledger.record(r)?
+}
+
+pub fn scratch(path: str) -> bool {
+    if !path.starts_with(".pdxh/scratch/") || !path.ends_with(".log") { return false }
+    let leaf = path[14..path.len()]
+    relative(leaf) && !leaf.contains("/")
+}
+
+pub fn scratch_text(path: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError, std.Malformed } {
+    if !scratch(path) || std.sys.Fs.lstat(".pdxh")?.kind != .Dir ||
+        std.sys.Fs.lstat(".pdxh/scratch")?.kind != .Dir ||
+        std.sys.Fs.lstat(path)?.kind != .File { fail .Outside }
+    std.sys.Fs.read_text(path)?
+}

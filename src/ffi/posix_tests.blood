@@ -1,0 +1,45 @@
+namespace pdxh
+
+test "shell requires a bounded timeout and preserves exit status" {
+    provide { std.sys.SystemProcess } {
+        assert (try shell_exec("true", 0, false)).is_err()
+        assert (try shell_exec("true", 600001, false)).is_err()
+        let result = shell_exec("printf hello; exit 7", 3000, false)?
+        assert result.status == 7 && result.output.contains("hello")
+        assert shell_exec("sleep 5 & wait", 50, false)?.status == 124
+        assert shell_exec("true", 1000, true)?.output.starts_with("job: ")
+    }
+}
+
+test "terminal approval rejects empty input and remembers only exact scopes" {
+    provide { std.sys.Stdio.Capture, gate.TuiApprovalGate } {
+        let scopes: Vec<str> = []
+        std.sys.Stdio.Capture.feed_text("scope\n")
+        assert gate.authorize(.Tier2_WorkspaceWrite, .Shell, "test", mut scopes) == .Commit
+        assert gate.authorize(.Tier2_WorkspaceWrite, .Shell, "test", mut scopes) == .Commit
+        assert gate.authorize(.Tier2_WorkspaceWrite, .Shell, "different", mut scopes) == .Rejected
+    }
+}
+
+namespace pdxh.gate
+
+test "Unix approval checks peer and routes one JSON frame" {
+    provide { std.sys.Host } {
+        let uid = std.os.current_euid() ?? 0
+        for value in ["allow_once", "reject", "unknown"] {
+            let (peer, server) = std.sys.Unix.pair()?
+            defer std.sys.Net.close_quiet(move peer)
+            defer std.sys.Net.close_quiet(move server)
+            std.sys.Net.send(peer, "{\"decision\":\"$value\"}\n")?
+            let answer = respond(server, uid, "test", std.sys.Clock.now())?
+            assert (answer == .AllowOnce) == (value == "allow_once")
+            let response = std.bytes.Bytes.new()
+            assert std.sys.Net.recv(peer, mut response)? > 0
+            assert response.to_str()? == "{\"scope\":\"test\"}\n"
+        }
+        let (client, wrong) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move wrong)
+        assert respond(wrong, uid ^ 1, "test", std.sys.Clock.now())? == .Reject
+    }
+}

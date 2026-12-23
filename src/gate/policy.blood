@@ -1,0 +1,50 @@
+namespace pdxh.gate
+
+@derive(Copy, Eq, Hash, Ord)
+pub enum Tier { Tier0_PureSim, Tier1_ReadOnly, Tier2_WorkspaceWrite, Tier3_HostPrivileged }
+@derive(Copy, Eq, Hash, Ord)
+pub enum Action { Read, Simulate, Write, Destructive, Outside, Shell }
+@derive(Copy, Eq, Hash, Ord)
+pub enum Decision { Allow, Ask, Deny }
+@derive(Copy, Eq, Hash, Ord)
+pub enum Outcome { Rejected, ReadOnly, Staged, Commit }
+@derive(Copy, Eq, Hash, Ord)
+pub enum Completion { Hold, Pass }
+
+pub fn classify(tier: Tier, action: Action) -> Decision {
+    if action == .Read { return .Allow }
+    if action == .Simulate { return if tier == .Tier1_ReadOnly { .Deny } else { .Allow } }
+    match tier {
+        .Tier0_PureSim => .Deny,
+        .Tier1_ReadOnly => .Deny,
+        .Tier2_WorkspaceWrite => if action == .Write { .Allow } else { .Ask },
+        .Tier3_HostPrivileged => .Allow,
+    }
+}
+
+pub fn resolve(action: Action, decision: Decision, reply: Reply) -> Outcome {
+    if decision == .Deny || (decision == .Ask && reply == .Reject) { return .Rejected }
+    match action {
+        .Read => .ReadOnly,
+        .Simulate => .Staged,
+        .Outside => .Rejected,
+        .Write => .Commit,
+        .Destructive => .Commit,
+        .Shell => .Commit,
+    }
+}
+
+@derive(Eq, sql.Row)
+pub struct ToolReceipt {
+    pub session: str, pub turn: i64, pub call_id: str, pub tool: str,
+    pub target: str, pub status: i64, pub output: str,
+}
+
+pub fn complete(claim: ToolReceipt, evidence: Option<ToolReceipt>) -> Completion {
+    let .Some(r) = evidence else { return .Hold }
+    if r.status == 0 && r.session == claim.session && r.turn == claim.turn &&
+        r.call_id == claim.call_id && r.tool == claim.tool && r.target == claim.target {
+        return .Pass
+    }
+    .Hold
+}

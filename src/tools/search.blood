@@ -1,0 +1,41 @@
+namespace pdxh
+
+priv fn scan(fs: OverlayFs, dir: str, matcher: regex.Matcher, mut ignore: walk.Ignore,
+    mut result: str, mut budget: u64, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 32 || budget == 0 || result.len() >= 65536 { return }
+    let mark = ignore.mark()
+    let rules = read(fs, "${dir}.gitignore") ?? ""
+    if !rules.is_empty() { ignore.add(dir, rules) }
+    let entries = std.sys.Fs.list(if dir == "" { "." } else { dir })?
+    for e in entries {
+        if budget == 0 || result.len() >= 65536 { break }
+        budget -= 1
+        let path = "$dir${e.name}"
+        if !relative(path) { continue }
+        if e.kind == .Dir && !ignore.ignored(path, .Dir) {
+            scan(fs, "$path/", matcher, mut ignore, mut result, mut budget, depth + 1)?
+        } else if e.kind == .File && !ignore.ignored(path, .File) {
+            let text: Option<str> = try read(fs, path)
+            if text is .Some(body) {
+                let n = 0u64
+                for line in body.lines() {
+                    n += 1
+                    if matcher.matches(line) { result.push("$path:$n:$line\n") }
+                    if result.len() >= 65536 { break }
+                }
+            }
+        }
+    }
+    ignore.rewind(mark)
+}
+
+pub fn code_search(fs: OverlayFs, pattern: str) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, Problem } {
+    if pattern.len() > 1024 || pattern.is_empty() { fail .Invalid }
+    let .Ok(matcher) = try regex.Matcher.compile(pattern, .{}) else { fail .Invalid }
+    let ignore = walk.Ignore.empty()
+    let result = ""
+    let budget = 4096u64
+    scan(fs, "", matcher, mut ignore, mut result, mut budget, 0)?
+    result
+}

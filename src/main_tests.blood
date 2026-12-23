@@ -1,0 +1,16 @@
+namespace pdxh
+
+test "main identifies the harness on stdout only" {
+    provide { std.sys.Stdio.Capture } {
+        banner()?
+        assert std.sys.Stdio.Capture.stdout_text()? == "pdxh (paradox-harness)\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "main propagates a broken output pipe" {
+    provide { std.sys.Stdio.BrokenPipe } {
+        let result = try banner()
+        assert result.is_err()
+    }
+}

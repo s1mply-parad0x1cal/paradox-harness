@@ -1,0 +1,11 @@
+.blood/
+.pdxh/
+/.toolchain/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/pdxh
