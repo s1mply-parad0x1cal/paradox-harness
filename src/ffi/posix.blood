@@ -526,6 +526,11 @@ priv fn pinned_write(root: std.os.DirFd, path: str, data: Vec<u8>)
     let dir = descend(root, parts, parts.len() - 1)?
     defer std.os.DirFd.close_quiet(move dir)
     let leaf = parts[parts.len() - 1]
+    // Exports are create-only, even if a competing writer wins the name.
+    if path.starts_with(".pdxh/exports/") {
+        publish(root, dir, parts, data, .None, .None)?
+        return
+    }
     let prior: Option<std.sys.Stat> = try { .Some(leaf_stat(dir, leaf)?) } catch {
         std.sys.IoError { kind: .NotFound, .. } => .None,
         _ => ?

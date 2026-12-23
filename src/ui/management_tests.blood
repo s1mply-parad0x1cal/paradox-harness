@@ -1,0 +1,125 @@
+namespace pdxh
+
+priv fn seed_chats(root: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+    std.sys.Fs.create_dir_mode("$root/.pdxh", 448)?
+    provide { sql.sqlite.Open("$root/.pdxh/ledger.db", .{}) } {
+        ledger.init()?
+        for id in ["alpha", "beta"] {
+            let run = Run { session: id.clone(), turn: 1, title: id.clone(), fs: overlay(),
+                context: Context { prefix: "frozen", tools: "[]", messages: [message("user", "prompt $id")] } }
+            ledger.checkpoint(run, Model { id: "fixture", port: 8123 }, true)?
+        }
+    }
+}
+
+test "PTY manages filtered history without inference and confirms only the selected deletion" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        seed_chats(tmp.path())?
+        let opts = pty.SpawnOptions { cwd: tmp.path(), env: .Clear([("PDXH_ENGINE_PORT", "8123")]) }
+        let p = pty.Pty.spawn(std.sys.Fs.resolve("pdxh")?, ["resume"], opts)?
+        defer dispose_pty(move p)
+        let _ = until(mut p, "Enter resume")?
+        p.write_all("alpha\x0e")?
+        let _ = until(mut p, "New title")?
+        p.write_all("first chat\r")?
+        let _ = until(mut p, "Renamed")?
+        p.write_all("\x05")?
+        let _ = until(mut p, "Exported .pdxh/exports")?
+        p.write_all("beta\x18")?
+        let _ = until(mut p, "Type delete")?
+        p.write_all("yes\r")?
+        let _ = until(mut p, "Cancelled")?
+        p.write_all("beta\x18")?
+        let _ = until(mut p, "Type delete")?
+        p.write_all("delete\r")?
+        let _ = until(mut p, "Deleted chat beta")?
+        p.write_all("\x06")?
+        let view = until(mut p, "T1 OK0")?
+        assert view.contains("Fork · first chat") && view.contains("prompt alpha")
+        leave_session(mut p)?
+        provide { sql.sqlite.Open("${tmp.path()}/.pdxh/ledger.db", .{}) } {
+            let list = ledger.history()?
+            assert list.len() == 2 && list[0].session != "alpha" && list[1].title == "first chat"
+            assert ledger.restore(list[0].session)?.context.prefix == "frozen"
+            assert ledger.restore("alpha")?.title == "first chat"
+        }
+        let files = std.sys.Fs.list("${tmp.path()}/.pdxh/exports")?
+        assert files.len() == 1 && files[0].name.ends_with(".md")
+    }
+}
+
+test "PTY active rename persists through checkpoint and fork clears host and queued prompts" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        seed_chats(tmp.path())?
+        let opts = pty.SpawnOptions { cwd: tmp.path(), env: .Clear([("PDXH_ENGINE_PORT", "8123")]) }
+        let p = pty.Pty.spawn(std.sys.Fs.resolve("pdxh")?, ["resume", "alpha"], opts)?
+        defer dispose_pty(move p)
+        let _ = until(mut p, "T1 OK0")?
+        p.write_all("/rename source\r/tier host\r")?
+        let _ = until(mut p, "host/ovl")?
+        p.write_all("/fork child\r/quit\r")?
+        let view = until(mut p, "turn 1 · child")?
+        assert view.contains("chat/ovl") && view.contains("prompt alpha")
+        p.write_all("/export json\r")?
+        let _ = until(mut p, "Exported .pdxh/exports")?
+        p.write_all("/delete\r")?
+        let _ = until(mut p, "Type delete")?
+        p.write_all("delete\r")?
+        let _ = until(mut p, "Deleted chat")?
+        p.write_all("/rename unsaved\r")?
+        let _ = until(mut p, "Send a prompt first")?
+        leave_session(mut p)?
+        provide { sql.sqlite.Open("${tmp.path()}/.pdxh/ledger.db", .{}) } {
+            assert ledger.history()?.len() == 2 && ledger.restore("alpha")?.title == "source"
+        }
+        let dir = "${tmp.path()}/.pdxh/exports"
+        let files = std.sys.Fs.list(dir)?
+        assert files.len() == 1 && files[0].name.ends_with(".json")
+        let doc = std.json.decode<Transcript>(std.sys.Fs.read_text("$dir/${files[0].name}")?)?
+        assert doc.title == "child" && doc.messages[0].content == "prompt alpha"
+    }
+}
+
+test "session editor follows the caret and keeps it visible on narrow screens" {
+    let menu = ModelMenu { active: true, question: "New title" }
+    menu.filter.set_text("ab界")
+    model_key(mut menu, terminal.KEY_LEFT, 0)
+    assert menu_frame(menu, 24, 5).contains("ab▏界")
+    model_key(mut menu, 'c', 0)
+    assert menu_frame(menu, 24, 5).contains("abc▏界")
+    assert menu_frame(menu, 4, 5).contains("▏")
+    model_key(mut menu, terminal.KEY_ENTER, 0)
+    let .Submitted(title) = menu.result else { assert false; return }
+    assert title == "abc界"
+}
+
+test "PTY blocked history fork creates no branch and cancellation preserves both chats" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        seed_chats(tmp.path())?
+        let opts = pty.SpawnOptions { cwd: tmp.path(), env: .Clear([("PDXH_ENGINE_PORT", "8124")]) }
+        let p = pty.Pty.spawn(std.sys.Fs.resolve("pdxh")?, ["chat", "fixture"], opts)?
+        defer dispose_pty(move p)
+        let _ = until(mut p, "Z0#")?
+        p.write_all("/sessions\r")?
+        let _ = until(mut p, "Enter resume")?
+        p.write_all("\x06")?
+        let _ = until(mut p, "blocked by engine port")?
+        p.write_all("\x18")?
+        let _ = until(mut p, "Type delete")?
+        p.write_all("\x03")?
+        let _ = until(mut p, "Cancelled")?
+        p.write_all("\x03")?
+        let _ = until(mut p, "T0 OK0")?
+        leave_session(mut p)?
+        provide { sql.sqlite.Open("${tmp.path()}/.pdxh/ledger.db", .{}) } {
+            assert ledger.history()?.len() == 2
+            assert sql.scalar<i64>("SELECT count(*) FROM sessions", [])? == 2
+        }
+    }
+}

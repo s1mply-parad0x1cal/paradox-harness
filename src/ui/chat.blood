@@ -99,7 +99,7 @@ priv fn slash(mut run: Run, input: str) needs { Console, sql.Db, Changes, std.sy
             .Hold(reason) => Console.say("Hold · $reason"),
         }
     } else {
-        Console.say("/sessions   /resume [id]   /new   /model\n/undo [turn]   /diff   /tier read|dry|chat|host   /think on|off|verifier\n/skill name   /verify [task]   /compact   /clear   /quit")
+        Console.say("/sessions   /resume [id]   /new   /model\n/rename [title]   /fork [title]   /export [md|json]   /delete\n/undo [turn]   /diff   /tier read|dry|chat|host   /think on|off|verifier\n/skill name   /verify [task]   /compact   /clear   /quit")
     }
 }
 
@@ -126,7 +126,7 @@ priv fn conversation(mut run: Run, target: Model, input: str)
     needs { Console, Changes, engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db, std.sys.Clock }
     fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, std.Malformed, sql.Error } {
     run.turn += 1
-    if run.turn == 1 { run.title = ui.tokens.fit(scrub(input).trim().replace("\n", " "), 72, .Right) }
+    if run.turn == 1 { run.title = automatic_title(input) }
     run.interrupted = true
     run.prompts.push(run.context.messages.len())
     run.context.messages.push(message("user", input))
@@ -164,6 +164,7 @@ priv fn chat_loop(mut run: Run, target: Model) -> Selection
         let .Some(input) = Console.next() else { return .Cancel }
         let cmd = input.trim()
         if cmd == "/quit" { return .Cancel }
+        if session_command(cmd, run) is .Some(op) { return .Manage(op.clone()) }
         if cmd == "/model" || cmd == "/sessions" || cmd == "/history" || cmd == "/resume" ||
             cmd.starts_with("/resume ") || cmd == "/new" {
             if !run.fs.changed.is_empty() { Console.say("Pending edits · /diff to review"); continue }
@@ -230,16 +231,6 @@ priv fn choose_model(switching: bool) -> Selection
     }
 }
 
-priv fn choose_history() -> Selection needs { Console, sql.Db } fails { sql.Error } {
-    loop {
-        let menu = ModelMenu { active: true, history: true, sessions: ledger.history()? }
-        filter_models(mut menu)
-        let selection = Console.choose(menu)
-        if selection is .Refresh { continue }
-        return move selection
-    }
-}
-
 priv fn open_saved(id: str) -> ChatSnapshot needs { sql.Db, std.sys.Env } fails { sql.Error, Problem } {
     let saved = ledger.restore(id)?
     let pin = std.sys.Env.var("PDXH_ENGINE_PORT")
@@ -266,7 +257,7 @@ priv fn restore_log(mut panel: Panel, run: Run) {
         if text.len() <= 8192 && !text.trim().starts_with("/") { panel.history.push(move text) }
     }
     panel.position = panel.history.len()
-    log_line(mut panel, "Resumed ${run.session} · turn ${run.turn}")
+    log_line(mut panel, "Resumed ${run.session} · turn ${run.turn} · ${run.title}")
     if run.interrupted { log_line(mut panel, "Interrupted turn · check /diff before continuing. No tools replayed.") }
 }
 
@@ -297,11 +288,13 @@ pub fn chat_ui(model: str, port: u16, prompt: str, resume: Option<str>)
         if resume is .Some(id) { action = if id.is_empty() { Selection.History } else { Selection.Resume(id.clone()) } }
         loop {
             let first = run.session.is_empty()
+            let notice = ""
             if action is .Models { action = choose_model(!first)? }
             if action is .History {
-                action = choose_history()?
+                action = choose_history(mut run, mut notice)?
                 if (action is .Cancel) && first && resume.is_none() { action = .Models; continue }
             }
+            if action is .Manage(op) { action = manage_session(mut run, op, mut notice)? }
             if action is .Cancel { if first { return } }
             let fresh = action is .Fresh
             if action is .Chosen(choice) {
@@ -348,6 +341,7 @@ pub fn chat_ui(model: str, port: u16, prompt: str, resume: Option<str>)
                     activate(run, active, initial, "")
                 }
             }
+            if !notice.is_empty() { Console.say(notice) }
             action = provide { Interactive(active.port), ReadOnlyVerifier(active.id) } {
                 chat_loop(mut run, active)?
             }

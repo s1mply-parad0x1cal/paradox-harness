@@ -140,6 +140,10 @@ still works. An unanswered prompt rejects after 30 seconds.
 | --- | --- |
 | `/sessions`, `/history` or `/resume` | Browse and filter saved conversations in this workspace |
 | `/resume ID` | Continue a saved chat by its exact session ID |
+| `/rename [title]` | Rename the current saved chat. Omit the title to open the editor |
+| `/fork [title]` | Start an independent branch at the current checkpoint |
+| `/export [md\|json]` | Save a private transcript, Markdown by default |
+| `/delete` | Confirm deletion of the active chat, then start an empty chat |
 | `/new` | Start an empty chat with the same model and a newly assembled prefix |
 | `/model` | Reopen the picker and change the workspace default. Esc returns to the current session |
 | `/undo [turn]` | Reverse the specified turn or the current turn after checking the committed bytes |
@@ -180,6 +184,36 @@ turn count and a title from the first prompt. Type to filter by title,
 model, port or ID. Use ↑ and ↓ to select, Enter to resume and Esc to
 cancel. An exclamation mark flags an interrupted turn. Page Up scrolls
 the restored transcript and Up recalls previous prompts.
+
+### Manage saved chats
+
+In the history picker, filter and highlight a row. Ctrl+N opens the
+title editor, Ctrl+F opens a new fork, Ctrl+E exports Markdown and
+Ctrl+X asks for deletion. These actions work from `pdxh resume` without
+model discovery. They send no prompts. Esc cancels an editor or
+confirmation. Titles must fit on one line in 128 UTF-8 bytes. The
+first prompt stays unchanged when the title changes.
+
+A fork copies the conversation, frozen prefix, model, port and turn
+numbers. Its next prompt continues at the next turn. Both chats share
+workspace files. Only new tool calls in the fork contribute to its
+receipt count, `/diff` and `/undo`. Read fresh stamps before editing.
+Resolve staged changes before switching chats, forking or deleting.
+
+To delete, type `delete` and press Enter in the confirmation prompt.
+This removes the saved chat from history and resume. Workspace files,
+forks, exports, receipts, scratch data and rollback records remain.
+Keep the session ID for `pdxh /undo SESSION_ID TURN`. Deletion does
+not securely erase SQLite pages, WAL files or backups.
+
+Exports go to a new owner-only file under `.pdxh/exports/`. The TUI
+shows the path. Markdown and JSON contain chat metadata and scrubbed
+user, assistant and tool messages. They omit the system prefix, tool
+arguments and private reasoning. Loaded skills and file contents can
+appear in messages. Review exports before sharing, since credential
+filtering is heuristic.
+
+### Resume behavior
 
 Resume restores the original model and loopback port, exact frozen
 prefix and tool schemas, messages, skill catalogue, nested instruction

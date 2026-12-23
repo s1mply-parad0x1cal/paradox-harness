@@ -1,0 +1,53 @@
+namespace pdxh
+
+// Export a projection, never the resumable snapshot or raw tool arguments.
+@derive(std.Json)
+priv struct TranscriptLine { role: str, content: str }
+
+@derive(std.Json)
+priv struct Transcript {
+    session: str, title: str, model: str, turn: i64, interrupted: bool,
+    messages: Vec<TranscriptLine> = [],
+}
+
+priv fn export_text(text: str) -> str {
+    let clean = scrub(terminal.sanitize(text))
+    if clean.ends_with("\n") { return clean[0..clean.len()-1].clone() }
+    move clean
+}
+
+priv fn transcript(data: ChatSnapshot, format: str) -> str fails { Problem, std.json.Bad } {
+    let doc = Transcript { session: export_text(data.session), title: export_text(data.title),
+        model: export_text(data.model), turn: data.turn, interrupted: data.interrupted }
+    for entry in data.context.messages {
+        let msg = std.json.Cursor.new(entry)
+        let role = msg.str_or("role", "")?
+        if role != "user" && role != "assistant" && role != "tool" { continue }
+        let content = export_text(msg.str_or("content", "")?)
+        if !content.is_empty() { doc.messages.push(TranscriptLine { role: move role, content: move content }) }
+    }
+    if format == "json" { return std.json.encode(doc) }
+    if format != "md" { fail .Invalid }
+    // Indent every untrusted line as literal Markdown, including the title.
+    let state = if doc.interrupted { " (interrupted)" } else { "" }
+    let text = "# pdxh chat · turn ${doc.turn}$state\n\n"
+    for line in [doc.title, doc.session, doc.model] { text.push("    ${line.replace("\n", "\n    ")}\n") }
+    for item in doc.messages {
+        text.push("\n## ${item.role}\n\n    ${item.content.replace("\n", "\n    ")}\n")
+    }
+    move text
+}
+
+priv fn export_chat(data: ChatSnapshot, format: str) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { Problem, std.json.Bad, std.sys.IoError } {
+    let body = transcript(data, format)?
+    let dir = ".pdxh/exports"
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 448)? }
+    let info = std.sys.Fs.lstat(dir)?
+    if info.kind != .Dir || (info.mode & 63) != 0 { fail .Outside }
+    let tag = ledger.digest(std.bytes.of_str(data.session))
+    let path = "$dir/${tag[0..12]}-${std.sys.Clock.wall().ns}.$format"
+    if std.sys.Fs.exists(path)? { fail .Conflict }
+    std.sys.write_text(path, body)?
+    move path
+}

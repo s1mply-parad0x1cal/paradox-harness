@@ -22,6 +22,12 @@ pub fn summary_line(row: ChatSummary) -> str {
     terminal.sanitize_visible("$date  ${row.session}  T${row.turn}  ${row.model}:${row.port}$state  ${row.title}")
 }
 
+priv fn automatic_title(source: str) -> str {
+    let safe = scrub(terminal.sanitize(source)).trim().replace("\n", " ")
+    let title = ui.tokens.fit(safe, 72, .Right)
+    title[0..title.floor_char_boundary(std.num.min(title.len(), 128))].clone()
+}
+
 namespace pdxh.ledger
 
 @derive(sql.Row)
@@ -35,6 +41,13 @@ pub fn history() -> Vec<pdxh.ChatSummary> needs { sql.Db } fails { sql.Error } {
     sql.query_as<pdxh.ChatSummary>("SELECT session,model,port,turn,title,updated,interrupted FROM chat_sessions ORDER BY seq DESC LIMIT 500", [])?
 }
 
+priv fn snapshot_write(data: pdxh.ChatSnapshot) -> sql.Query needs { std.sys.Clock } {
+    let payload = std.json.encode(data)
+    let checksum = digest(std.bytes.of_str(payload))
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    sql"INSERT OR REPLACE INTO chat_sessions(session,model,port,turn,title,updated,interrupted,snapshot,checksum) VALUES(${data.session},${data.model},${data.port.to_i64()},${data.turn},${data.title},${now},${data.interrupted},${payload},${checksum})"
+}
+
 // The first checkpoint and its turn number must survive together. Later
 // checkpoints replace the snapshot atomically and move it up in recency.
 pub fn checkpoint(run: pdxh.Run, target: pdxh.Model, begin_turn: bool)
@@ -46,10 +59,7 @@ pub fn checkpoint(run: pdxh.Run, target: pdxh.Model, begin_turn: bool)
         port: target.port, title: run.title.clone(), context: run.context.clone(), prompts: run.prompts.clone(),
         read_only: run.tier == .Tier1_ReadOnly, dry: run.dry, staged: !run.fs.changed.is_empty(),
         interrupted: run.interrupted, mutation: latest_mutation(session)? }
-    let payload = std.json.encode(data)
-    let checksum = digest(std.bytes.of_str(payload))
-    let now = std.time.format_rfc3339(std.sys.Clock.wall())
-    let write = sql"INSERT OR REPLACE INTO chat_sessions(session,model,port,turn,title,updated,interrupted,snapshot,checksum) VALUES(${session},${target.id},${target.port.to_i64()},${turn},${run.title},${now},${run.interrupted},${payload},${checksum})"
+    let write = snapshot_write(data)
     sql.tx_write(|mut tx: sql.Tx| -> () {
         if begin_turn {
             if turn == 1 { let _ = tx.exec(sql"INSERT INTO sessions(session) VALUES(${session})")? }
@@ -59,7 +69,7 @@ pub fn checkpoint(run: pdxh.Run, target: pdxh.Model, begin_turn: bool)
     })?
 }
 
-pub fn restore(session: str) -> pdxh.ChatSnapshot
+pub fn verified(session: str) -> pdxh.ChatSnapshot
     needs { sql.Db } fails { sql.Error, pdxh.Problem } {
     let row = sql.query_opt<StoredChat>("SELECT snapshot,checksum FROM chat_sessions WHERE session=?", [sql.text(session)])?
     let .Some(record) = row else { fail pdxh.Problem.Missing }
@@ -73,6 +83,12 @@ pub fn restore(session: str) -> pdxh.ChatSnapshot
     for index in saved.prompts {
         if index >= saved.context.messages.len() { fail pdxh.Problem.Invalid }
     }
+    move saved
+}
+
+pub fn restore(session: str) -> pdxh.ChatSnapshot
+    needs { sql.Db } fails { sql.Error, pdxh.Problem } {
+    let saved = verified(session)?
     if latest_mutation(session)? != saved.mutation {
         saved.context.messages.push(pdxh.message("user", "The workspace ledger changed since the last checkpoint. Inspect files again before relying on previous results."))
     }
@@ -80,4 +96,48 @@ pub fn restore(session: str) -> pdxh.ChatSnapshot
         saved.context.messages.push(pdxh.message("user", "Unflushed dry-run files were discarded. Read the workspace again before editing."))
     }
     move saved
+}
+
+priv fn clean_title(title: str) -> str fails { pdxh.Problem } {
+    if title.trim().is_empty() || title.len() > 128 || title.contains("\n") ||
+        title.contains("\r") || terminal.has_term_hazard(title) { fail .Invalid }
+    pdxh.scrub(title).trim()
+}
+
+pub fn rename_chat(session: str, title: str) -> str
+    needs { sql.Db, std.sys.Clock } fails { sql.Error, pdxh.Problem } {
+    // Renaming must not persist recovery messages or acknowledge unseen mutations.
+    let data = verified(session)?
+    data.title = clean_title(title)?
+    let write = snapshot_write(data)
+    sql.tx_write(|mut tx: sql.Tx| -> () { let _ = tx.exec(write)? })?
+    data.title.clone()
+}
+
+// Copy the conversation and its turn numbering only. A branch has no claims,
+// approvals, undo rights or read stamps in the parent's ledger.
+pub fn fork_chat(parent: pdxh.ChatSnapshot, title: str, current: pdxh.Run) -> str
+    needs { sql.Db, std.sys.Clock } fails { sql.Error, pdxh.Problem } {
+    let data = parent.clone()
+    let id = "s${std.sys.Clock.wall().ns}"
+    data.session = id.clone()
+    data.title = if title.is_empty() { pdxh.automatic_title("Fork · ${parent.title}") }
+        else { clean_title(title)? }
+    data.mutation = 0
+    data.staged = false
+    data.read_only = current.tier == .Tier1_ReadOnly || parent.read_only
+    data.dry = current.dry || parent.dry
+    let write = snapshot_write(data)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"INSERT INTO sessions(session) VALUES(${id})")?
+        let _ = tx.exec(sql"INSERT INTO turns(session,turn) SELECT ${id},turn FROM turns WHERE session=${parent.session}")?
+        let _ = tx.exec(write)?
+    })?
+    move id
+}
+
+pub fn delete_chat(session: str) needs { sql.Db } fails { sql.Error, pdxh.Problem } {
+    if unresolved()?.is_some() { fail .Conflict }
+    let count = sql.exec("DELETE FROM chat_sessions WHERE session=?", [sql.text(session)])?
+    if count == 0 { fail .Missing }
 }

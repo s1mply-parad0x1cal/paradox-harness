@@ -1,0 +1,129 @@
+namespace pdxh
+
+test "rename updates both title copies and checksum without consuming recovery notes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        ledger.init()?
+        let run = saved_run("a")
+        run.interrupted = true
+        run.fs.changed.push(receipt(run, Call { tool: "fs_write", id: "staged" }))
+        ledger.checkpoint(run, Model { id: "local", port: 8123 }, true)?
+        for bad in ["  ", "x\ny", "\x1b[31mred"] {
+            let result: Option<str> = try ledger.rename_chat("a", bad)
+            assert result.is_none()
+        }
+        assert ledger.rename_chat("a", "  O'Brien · α  ")? == "O'Brien · α"
+        let saved = ledger.verified("a")?
+        assert saved.title == ledger.history()?[0].title && saved.title == "O'Brien · α"
+        assert saved.staged && saved.interrupted && saved.context.messages.len() == 1
+        assert ledger.restore("a")?.context.messages.len() == 2
+        assert ledger.rename_chat("a", "api_key=hidden")? == "[redacted]"
+        let _ = sql.exec("UPDATE chat_sessions SET checksum='broken'", [])?
+        let denied: Option<str> = try ledger.rename_chat("a", "repair")
+        assert denied.is_none()
+    }
+}
+
+test "fork preserves prefix and prompts but isolates evidence and delete preserves rollback" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell,
+        DisabledVerifier, gate.HeadlessFailClosedGate } {
+        ledger.init()?
+        let run = saved_run("parent")
+        run.prompts.push(0)
+        let model = Model { id: "local", port: 8123 }
+        ledger.checkpoint(run, model, true)?
+        let r = execute(mut run, Call { id: "create", tool: "fs_write", path: "first", content: "published" })?
+        assert r.status == 0
+        run.turn = 2
+        run.tier = .Tier1_ReadOnly
+        ledger.checkpoint(run, model, true)?
+        let parent = ledger.restore("parent")?
+        let child = ledger.fork_chat(parent, "branch", run)?
+        let copy = ledger.restore(child)?
+        assert copy.read_only && copy.turn == 2 && copy.title == "branch" && copy.prompts[0] == 0
+        assert request(copy.context, copy.model) == request(run.context, model.id)
+        assert ledger.committed(child, 1)?.is_empty() && ledger.committed("parent", 1)?.len() == 1
+        assert copy.mutation == 0 && !copy.staged
+        let collision: Option<str> = try ledger.fork_chat(parent, "collision", run)
+        assert collision.is_none() && ledger.restore(child)?.title == "branch"
+        ledger.delete_chat("parent")?
+        let gone: Option<ChatSnapshot> = try ledger.restore("parent")
+        assert gone.is_none() && ledger.history()?.len() == 1 && ledger.restore(child)?.turn == 2
+        assert std.sys.Fs.read_text("first")? == "published"
+        undo_turn("parent", 1)?
+        assert !std.sys.Fs.exists("first")?
+    }
+}
+
+test "delete holds during pending WAL reconciliation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        ledger.init()?
+        let run = saved_run("a")
+        ledger.checkpoint(run, Model { id: "local", port: 8123 }, true)?
+        ledger.record(receipt(run, Call { id: "one", tool: "fs_edit", path: "file" }))?
+        ledger.journal("a", 1, ledger.Image { call_id: "one", path: "file", existed: true,
+            original: [65], expected: [66] }, false)?
+        let denied: Option<()> = try ledger.delete_chat("a")
+        assert denied.is_none() && ledger.history()?.len() == 1
+    }
+}
+
+test "exports omit prefix, arguments and credentials and quote untrusted Markdown" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        ledger.init()?
+        let run = saved_run("a")
+        run.context.prefix = "private-prefix"
+        run.context.messages.push("{\"role\":\"assistant\",\"content\":\"answer\",\"tool_calls\":[{\"arguments\":\"private-args\"}]}")
+        run.context.messages.push(message("tool", "ok\nAuthorization: abc123\n<script>bad()</script>\n\x1b[31mred"))
+        ledger.checkpoint(run, Model { id: "local", port: 8123 }, true)?
+        let data = ledger.verified("a")?
+        let md = transcript(data, "md")?
+        let json = transcript(data, "json")?
+        assert md.contains("\n    <script>") && std.json.decode<Transcript>(json)?.messages.len() == 3
+        for text in [md, json] {
+            assert !text.contains("private-prefix") && !text.contains("private-args") && !text.contains("abc123")
+            assert text.contains("[redacted]") && text.contains("answer") && !text.contains("\x1b")
+        }
+        let invalid: Option<str> = try transcript(data, "../escape")
+        assert invalid.is_none()
+    }
+}
+
+test "exports are private create-only files under the pinned workspace" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs, sql.sqlite.Memory } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("root")?
+        std.sys.Fs.create_dir(root)?
+        provide { WorkspaceFs(root) } {
+            let lock = lock_workspace()?
+            defer std.sys.Fs.close_quiet(move lock)
+            ledger.init()?
+            ledger.checkpoint(saved_run("a"), Model { id: "local", port: 8123 }, true)?
+            let data = ledger.verified("a")?
+            let path = export_chat(data, "md")?
+            assert (std.sys.Fs.lstat(path)?.mode & 63) == 0 && !relative(path)
+            assert (try std.sys.write_text(path, "clobber")).is_err()
+            assert std.sys.Fs.read_text(path)? == transcript(data, "md")?
+            provide { std.sys.Host } {
+                std.sys.Fs.rename("$root/.pdxh/exports", "$root/.pdxh/old")?
+                std.sys.Fs.symlink(tmp.path(), "$root/.pdxh/exports")?
+            }
+            let denied: Option<str> = try export_chat(data, "json")
+            assert denied.is_none()
+        }
+    }
+}
+
+test "automatic and fork titles respect the UTF-8 byte limit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        ledger.init()?
+        let run = saved_run("parent")
+        run.title = ""
+        for _ in 0..64 { run.title.push("é") }
+        ledger.checkpoint(run, Model { id: "local", port: 8123 }, true)?
+        let child = ledger.fork_chat(ledger.restore("parent")?, "", run)?
+        let title = ledger.restore(child)?.title
+        assert title.starts_with("Fork · ") && title.len() == 128 && title.ends_with("é")
+        assert automatic_title("a${run.title}").len() == 127
+    }
+}

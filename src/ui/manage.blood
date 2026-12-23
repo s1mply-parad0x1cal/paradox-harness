@@ -1,0 +1,100 @@
+namespace pdxh
+
+@derive(Copy, Eq)
+pub enum Operation { Rename, Delete, Fork, Export }
+pub struct SessionOp { kind: Operation, id: str, title: str, arg: str = "" }
+
+priv fn session_command(cmd: str, run: Run) -> Option<SessionOp> {
+    let end = cmd.find_from(" ", 0) ?? cmd.len()
+    let name = cmd[0..end]
+    let kind = if name == "/rename" { Operation.Rename } else if name == "/fork" { Operation.Fork }
+        else if name == "/delete" { Operation.Delete } else if name == "/export" { Operation.Export }
+        else { return .None }
+    .Some(SessionOp { kind, id: run.session.clone(), title: run.title.clone(), arg: cmd[end..cmd.len()].trim() })
+}
+
+priv fn ask_session(op: SessionOp, question: str) -> Selection needs { Console } {
+    Console.choose(ModelMenu { active: true, question: question.clone(), notice: "${op.id} · ${op.title}" })
+}
+
+// A completed operation either keeps the caller's current view, or crosses
+// the same authority-reset boundary as /new and /resume.
+priv fn apply_session(mut run: Run, op: SessionOp, mut notice: str) -> Selection
+    needs { Console, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env }
+    fails { sql.Error, Problem, std.sys.IoError, std.json.Bad } {
+    let active = op.id == run.session
+    if op.id.is_empty() || (active && run.turn == 0) {
+        notice = "Send a prompt first"
+        return .Cancel
+    }
+    if !run.fs.changed.is_empty() && (op.kind == .Fork || op.kind == .Delete) {
+        notice = "Pending edits · /diff to review"
+        return .Cancel
+    }
+    match op.kind {
+        .Rename => {
+            let value = op.arg.clone()
+            if value.is_empty() {
+                let .Submitted(text) = ask_session(op, "New title · Enter save · Esc cancel") else { return .Cancel }
+                value = text.clone()
+            }
+            let title = ledger.rename_chat(op.id, value)?
+            if active { run.title = title.clone() }
+            notice = "Renamed · $title"
+        },
+        .Fork => {
+            let parent = open_saved(op.id)?
+            let child = ledger.fork_chat(parent, op.arg, run)?
+            return .Resume(move child)
+        },
+        .Delete => {
+            if !op.arg.is_empty() { notice = "Use /delete without arguments"; return .Cancel }
+            let .Submitted(text) = ask_session(op, "Type delete to remove chat · Keeps files, receipts and undo · Esc cancel") else { return .Cancel }
+            if text != "delete" { return .Cancel }
+            ledger.delete_chat(op.id)?
+            notice = "Deleted chat ${op.id}"
+            if active { return .Fresh }
+        },
+        .Export => {
+            let format = if op.arg.is_empty() { "md" } else { op.arg.clone() }
+            if format != "md" && format != "json" { notice = "Use /export md or /export json"; return .Cancel }
+            let path = export_chat(ledger.verified(op.id)?, format)?
+            notice = "Exported $path"
+        },
+    }
+    .Cancel
+}
+
+priv fn manage_session(mut run: Run, op: SessionOp, mut notice: str) -> Selection
+    needs { Console, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    notice = "Cancelled"
+    try { return apply_session(mut run, op, mut notice)? } catch {
+        Problem.Denied => notice = "Session blocked by engine port settings",
+        Problem.Missing => notice = "Session not found",
+        Problem.Conflict => notice = "Workspace conflict",
+        Problem.Outside => notice = "Unsafe export directory",
+        Problem.Invalid => notice = "Invalid checkpoint or title · use 1–128 bytes on one line",
+        Problem.Stale | Problem.Ambiguous | Problem.TooLarge => notice = "Invalid session",
+        std.json.Bad { .. } => notice = "Invalid transcript",
+        std.sys.IoError { .. } => notice = "Export failed · check private .pdxh/exports directory",
+        _ => ?
+    }
+    .Cancel
+}
+
+priv fn choose_history(mut run: Run, mut notice: str) -> Selection
+    needs { Console, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { sql.Error } {
+    loop {
+        let menu = ModelMenu { active: true, history: true, sessions: ledger.history()?, notice: notice.clone() }
+        filter_models(mut menu)
+        let selection = Console.choose(menu)
+        if selection is .Refresh { notice = ""; continue }
+        if selection is .Manage(op) {
+            let result = manage_session(mut run, op, mut notice)?
+            if (result is .Cancel) && !Console.interrupted() { continue }
+            return move result
+        }
+        notice = ""
+        return move selection
+    }
+}

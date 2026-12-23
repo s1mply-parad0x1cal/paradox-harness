@@ -1,10 +1,12 @@
 namespace pdxh
 
-pub enum Selection { Waiting, Cancel, Refresh, Chosen(Model), Models, History, Resume(str), Fresh }
+pub enum Selection { Waiting, Cancel, Refresh, Chosen(Model), Models, History, Resume(str), Fresh,
+    Manage(SessionOp), Submitted(str) }
 
 pub struct ModelMenu {
     active: bool = false, switching: bool = false, ports: Vec<u16> = [],
     history: bool = false, sessions: Vec<ChatSummary> = [],
+    notice: str = "", question: str = "",
     items: Vec<Model> = [], saved: Option<Model> = .None, available: bool = false,
     filter: tui.TextInputState = tui.TextInputState.single_line(),
     visible: Vec<u64> = [], cursor: u64 = 0, result: Selection = .Waiting,
@@ -48,6 +50,16 @@ priv fn model_key(mut menu: ModelMenu, code: u32, mods: u8) {
     let n = menu.visible.len()
     if code == terminal.KEY_ESCAPE || (ctrl && (code == 'c' || code == 'd')) {
         menu.result = .Cancel
+    } else if !menu.question.is_empty() {
+        if code == terminal.KEY_ENTER { menu.result = .Submitted(menu.filter.text()) }
+        else if menu.filter.text().len() < 128 || code == terminal.KEY_BACKSPACE || ctrl {
+            let _ = menu.filter.handle_key(tui.KeyEvent { code, mods })
+        }
+    } else if menu.history && ctrl && n > 0 && (code == 'n' || code == 'f' || code == 'e' || code == 'x') {
+        let row = menu.sessions[menu.visible[menu.cursor]]
+        let kind = if code == 'n' { Operation.Rename } else if code == 'f' { Operation.Fork }
+            else if code == 'e' { Operation.Export } else { Operation.Delete }
+        menu.result = .Manage(SessionOp { kind, id: row.session.clone(), title: row.title.clone() })
     } else if ctrl && code == 'p' && !menu.history {
         menu.result = .History
     } else if (ctrl && code == 'r') || (!menu.history && menu.items.is_empty() && code == 'r') {
@@ -66,20 +78,38 @@ priv fn model_key(mut menu: ModelMenu, code: u32, mods: u8) {
     }
 }
 
+priv fn menu_input(editor: tui.TextInputState, label: str, width: u64) -> str {
+    let text = editor.text()
+    let i = editor.caret()
+    let left = terminal.sanitize_visible(text[0..i])
+    let right = terminal.sanitize_visible(text[i..text.len()])
+    let space = tail_start(width, 1)
+    let before = ui.tokens.fit("$label$left", space, .Left)
+    let after = ui.tokens.fit(right, tail_start(space, ui.tokens.str_width_with(before, .Unicode)), .Right)
+    "${before}▏$after"
+}
+
 priv fn menu_frame(menu: ModelMenu, width: u64, height: u64) -> str {
     let out = "\x1b[H\x1b[0m\x1b[J"
+    if !menu.question.is_empty() {
+        let label = terminal.sanitize_visible(menu.notice)
+        if height > 2 { out.push("\x1b[1;96m${ui.tokens.fit(label, width, .Right)}\x1b[0m\r\n") }
+        out.push("${ui.tokens.fit(menu.question, width, .Right)}\r\n")
+        out.push(menu_input(menu.filter, "› ", width))
+        return move out
+    }
     let ports: Vec<str> = []
     for port in menu.ports { ports.push(":$port") }
-    let title = if menu.history { "pdxh  /  Session history · newest first · UTC" } else { "pdxh  /  Workspace default     127.0.0.1  ${std.text.join(ports, " ")}" }
+    let title = if !menu.notice.is_empty() { terminal.sanitize_visible(menu.notice) }
+        else if menu.history { "pdxh  /  Session history · newest first · UTC" } else { "pdxh  /  Workspace default     127.0.0.1  ${std.text.join(ports, " ")}" }
     if height >= 5 { out.push("\x1b[1;96m${ui.tokens.fit(title, width, .Right)}\x1b[0m\r\n") }
-    let hint = if menu.history { "↑↓ select · Enter resume · Esc back" }
+    let hint = if menu.history { "↑↓ · Enter resume · ^N rename · ^F fork · ^E export · ^X delete · Esc back" }
         else if menu.items.is_empty() { "No models found · r retry · ^P sessions · Esc exit" }
         else if menu.switching { "Enter save & start fresh chat · ^R refresh · Esc back" }
         else { "↑↓ select · Enter save & chat · ^P sessions · ^R refresh · Esc exit" }
     if height >= 4 {
         let notice = if menu.saved.is_some() && !menu.available { "Saved model unavailable · " } else { "" }
-        let filter = terminal.sanitize_visible(menu.filter.text())
-        out.push("${ui.tokens.fit("${notice}Filter › $filter▏", width, .Left)}\r\n")
+        out.push("${menu_input(menu.filter, "${notice}Filter › ", width)}\r\n")
     }
     let detail = menu.history && height >= 6 && !menu.visible.is_empty()
     let space = if detail { height-4 } else if height >= 5 { height-3 } else if height >= 4 { height-2 } else { tail_start(height, 1) }
