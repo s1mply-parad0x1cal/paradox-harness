@@ -60,7 +60,7 @@ pub fn worktree(args: Vec<str>, plain: bool) needs {
     let verbose = std.sys.Env.var("PDXH_VERBOSE") ?? "0"
     let env: Vec<str> = ["PATH=/usr/bin:/bin", "PDXH_WORKTREE_SESSION=$id", "PDXH_VERBOSE=$verbose",
         "PDXH_SANDBOX_FS=$mode"]
-    for name in ["PDXH_ENGINE_PORT", "PDXH_ENGINE_PORTS", "TERM"] {
+    for name in ["PDXH_ENGINE_PORT", "PDXH_ENGINE_PORTS", "TERM", "PDXH_CONTEXT_LIMIT", "PDXH_MAX_TOKENS", "PDXH_CONTEXT_PRESSURE"] {
         if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") }
     }
     cmd.env = .Some(move env)

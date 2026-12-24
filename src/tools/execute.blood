@@ -8,6 +8,7 @@ pub struct Call {
 }
 
 pub struct Run {
+    pub probed: bool = false,
     pub title: str = "", pub prompts: Vec<u64> = [], pub interrupted: bool = false,
     pub session: str, pub turn: i64, pub tier: gate.Tier = .Tier2_WorkspaceWrite,
     pub interactive: bool = false, pub dry: bool = false, pub scopes: Vec<str> = [], pub smoke: bool = false, pub phase: u8 = 0, pub fs: OverlayFs, pub context: Context,
@@ -21,12 +22,6 @@ pub fn receipt(run: Run, call: Call) -> gate.ToolReceipt {
         else { "" }
     gate.ToolReceipt { session: run.session.clone(), turn: run.turn, call_id: call.id.clone(),
         tool: call.tool.clone(), target, status: 1, output: "" }
-}
-
-pub fn estimate(c: Context) -> u64 {
-    let bytes = c.prefix.len() + c.tools.len()
-    for msg in c.messages { bytes += msg.len() }
-    (bytes + 3) / 4
 }
 
 priv fn proposal(r: gate.ToolReceipt, scope: str, preview: str) -> gate.Request {
@@ -89,15 +84,10 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
         }
     }
     if ctl && call.action == "prune_subtask" {
-        for i in 0..run.context.messages.len() {
-            let msg = std.json.Cursor.new(run.context.messages[i])
-            if (msg.str_or("role", "") ?? "") == "tool" &&
-                (msg.str_or("tool_call_id", "") ?? "") == call.name {
-                run.context.messages[i] = "{\"role\":\"tool\",\"tool_call_id\":${std.json.encode(call.name)},\"content\":\"[pruned]\"}"
-                return "pruned"
-            }
-        }
-        fail .Missing
+        if !valid_id(call.name) { fail .Invalid }
+        let .Some(cut) = plan_reduction(run, "tool", call.name)? else { fail .Missing }
+        run.context.reductions.push(move cut)
+        return "pruned"
     }
     if call.tool == "code_search" { return code_search(run.fs, call.pattern)? }
     if call.tool == "harness_ctl" && call.action == "load_skill" {
@@ -198,6 +188,10 @@ pub fn execute(mut run: Run, call: Call) -> gate.ToolReceipt
         std.Malformed { .. } => { r.status = 1; "error: invalid UTF-8" },
         std.sys.IoError { .. } => { r.status = 1; "error: filesystem failure" },
         _ => ?
+    }
+    if r.status == 0 && call.tool == "fs_read" && call.first == 1 && call.last == 0 &&
+        (call.path == "AGENTS.md" || call.path.ends_with("/AGENTS.md")) && !run.context.seen.contains(call.path) {
+        run.context.seen.push(call.path.clone())
     }
     let rules = if (r.status == 0 || r.status == 100) && relative(call.path) &&
         (call.tool == "fs_read" || call.tool == "fs_write" || call.tool == "fs_edit") {

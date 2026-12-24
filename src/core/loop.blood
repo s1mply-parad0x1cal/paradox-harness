@@ -1,12 +1,36 @@
 namespace pdxh
 
+priv fn wire_messages(entries: Vec<str>) -> str {
+    let out: Vec<str> = []
+    let pending: Option<str> = .None
+    for entry in entries {
+        let m = std.json.Cursor.new(entry)
+        if (m.str_or("role", "") ?? "") == "user" {
+            let text = m.str_or("content", "") ?? ""
+            if pending is .Some(prior) { pending = .Some("$prior\n\n$text") }
+            else { pending = .Some(text) }
+        } else {
+            if pending is .Some(prior) {
+                out.push(message("user", prior))
+                pending = .None
+            }
+            out.push(entry.clone())
+        }
+    }
+    if pending is .Some(prior) { out.push(message("user", prior)) }
+    if out.is_empty() { return "" }
+    ",${std.text.join(out, ",")}"
+}
+
 pub fn request(c: Context, model: str) -> str {
-    let history = std.text.join(c.messages, ",")
+    let output = output_budget(c, estimate(c))
+    if output == 0 { return "" }
+    let history = wire_messages(projected(c))
     let system = std.json.encode(c.prefix)
     let name = std.json.encode(model)
     let profile = if c.thinking == "on" { "\"enable_thinking\":true," }
         else if c.thinking != "default" || model == "Qwen3.5-9B-pdx" || model.starts_with("Qwen3.5-9B-idp-") { "\"enable_thinking\":false," } else { "" }
-    "{${profile}\"model\":$name,\"stream\":true,\"temperature\":0,\"max_tokens\":1024,\"messages\":[{\"role\":\"system\",\"content\":$system},$history],\"tools\":${c.tools}}"
+    "{${profile}\"model\":$name,\"stream\":true,\"temperature\":0,\"stream_options\":{\"include_usage\":true},\"max_tokens\":$output,\"messages\":[{\"role\":\"system\",\"content\":$system}$history],\"tools\":${c.tools}}"
 }
 
 pub fn message(role: str, text: str) -> str {
@@ -31,7 +55,13 @@ pub fn decode_call(d: engine.Delta) -> Call fails { std.json.Bad, Problem } {
 pub fn exchange(mut run: Run, model: str) -> Option<str>
     needs { Changes, engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db }
     fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
-    let reply = engine.EngineTransport.chat(request(run.context, model))?
+    let body = request(run.context, model)
+    if body.is_empty() { fail engine.Error.Limit }
+    let reply = engine.EngineTransport.chat(body)?
+    run.context.metrics = reply.metrics.clone()
+    run.context.metrics.messages = run.context.messages.len()
+    run.context.metrics.reductions = run.context.reductions.len()
+    run.context.metrics.policy = run.context.thinking.clone()
     if reply.calls.is_empty() {
         run.context.messages.push(message("assistant", reply.answer))
         return .Some(reply.answer.clone())
@@ -51,7 +81,12 @@ pub fn exchange(mut run: Run, model: str) -> Option<str>
     // its tool replies. Already completed effects stay in the WAL ledger.
     let before = run.context.messages.len()
     let seen = run.context.seen.len()
-    errdefer { run.context.messages.truncate(before); run.context.seen.truncate(seen) }
+    let changes = run.context.reductions.len()
+    errdefer {
+        run.context.messages.truncate(before)
+        run.context.seen.truncate(seen)
+        run.context.reductions.truncate(changes)
+    }
     run.context.messages.push("{\"role\":\"assistant\",\"content\":${std.json.encode(reply.answer)},\"tool_calls\":[$payload]}")
     for d in reply.calls {
         let call = decode_call(d)?
@@ -70,11 +105,13 @@ pub fn replay_run(tape: str) -> str needs { Changes, std.sys.Fs, sql.Db, gate.Ap
     ledger.init()?
     let run = Run { session: "replay", turn: 1, tier: .Tier0_PureSim, fs: overlay(), context: freeze() }
     ledger.begin("replay", 1)?
+    run.prompts.push(0)
     run.context.messages.push(message("user", "Replay the recorded task."))
     let answer: Option<str> = .None
     for part in tape.replace("\r\n", "\n").split("\n---\n") {
         if answer.is_some() { fail Problem.Invalid }
         let chunk = "$part\n\n"
+        let _ = auto_compact(mut run)?
         provide { engine.Tape(chunk) } { answer = exchange(mut run, "replay")? }
         std.sys.write_text("replay.checkpoint", std.text.join(run.context.messages, "\n"))?
     }

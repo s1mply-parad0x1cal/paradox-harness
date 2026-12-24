@@ -143,6 +143,15 @@ priv fn fixture_request(listener: std.os.Fd, mut body: str, response: str) -> st
         }
         let text = std.text.from_utf8_lossy(bytes.view_of())
         if (try text.find_from("\r\n\r\n", 0)) is .Ok(pos) {
+            if text.starts_with("GET /v1/models HTTP/1.1\r\n") {
+                std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}")?
+                if !test_ready(listener) { fail std.sys.io(.TimedOut, "fixture after catalogue") }
+                let next = std.sys.Net.accept(listener)?
+                std.sys.Net.close_quiet(move fd)
+                fd = move next
+                bytes = std.bytes.Bytes.new()
+                continue
+            }
             body = text[pos+4..text.len()].clone()
             if body.ends_with("}") && (try std.json.Cursor.new(body).raw()).is_ok() { break }
         }

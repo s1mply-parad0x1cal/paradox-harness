@@ -1,0 +1,55 @@
+namespace pdxh
+
+priv fn budget_text(c: Context) -> str {
+    let used = estimate(c)
+    let b = c.budget
+    let worker = if b.worker == 0 { "unknown" } else { "${b.worker}" }
+    let generation = output_budget(c, used)
+    "Context ~$used/${c.limit} · worker $worker · next output $generation/${desired_output(c)} (includes reasoning) · reserve ${reserve(c)}\nPressure ${pressure(c, used)}% · warn ${b.warn}% · compact ${b.auto}% · ceiling ${b.stop}%"
+}
+
+priv fn context_text(c: Context) -> str {
+    let messages = projected(c)
+    let user = 0u64
+    let assistant = 0u64
+    let tools = 0u64
+    for entry in messages {
+        let role = std.json.Cursor.new(entry).str_or("role", "") ?? ""
+        if role == "user" { user += token_cost(entry) }
+        else if role == "tool" { tools += token_cost(entry) }
+        else { assistant += token_cost(entry) }
+    }
+    let saved = 0u64
+    for cut in c.reductions { saved += cut.before-cut.after }
+    "${budget_text(c)}\nLocal estimates · prefix ${token_cost(c.prefix)} · schemas ${token_cost(c.tools)} · user $user · assistant/calls $assistant · tools $tools\n${c.reductions.len()} checkpoints · ~$saved tokens saved"
+}
+
+priv fn reduction_text(cut: Reduction) -> str {
+    "T${cut.turn} ${cut.mode} · ${cut.omitted.len()} outputs · ~${cut.before} → ${cut.after} (saved ${cut.before-cut.after}) · first changed message ${cut.first+1}"
+}
+
+priv fn context_command(mut run: Run, cmd: str, arg: str)
+    needs { Console, sql.Db } fails { sql.Error, Problem } {
+    if cmd == "/compact" {
+        if !arg.is_empty() && arg != "preview" { fail .Invalid }
+        let .Some(change) = plan_reduction(run, "manual", "")? else {
+            Console.say("No eligible completed tool outputs")
+            return
+        }
+        if arg == "preview" {
+            Console.say("Preview · ${reduction_text(change)}")
+            for item in change.omitted {
+                Console.say("T${item.turn} · ${item.tool} ${item.call_id} · keep call and replace output")
+            }
+        } else {
+            Console.say("Compacted · ${reduction_text(change)}")
+            run.context.reductions.push(move change)
+        }
+    } else if cmd == "/context" && arg == "history" {
+        if run.context.reductions.is_empty() { Console.say("No compaction checkpoints") }
+        for cut in run.context.reductions { Console.say(reduction_text(cut)) }
+    } else if !arg.is_empty() { fail .Invalid }
+    else if cmd == "/context" { Console.say(context_text(run.context)) }
+    else if cmd == "/stats" { Console.say(engine.stats(run.context.metrics)) }
+    else { Console.say(budget_text(run.context)) }
+}

@@ -29,6 +29,8 @@ priv fn schemas() -> str {
 pub struct Skill { pub name: str, pub summary: str, pub path: str, pub digest: Option<str> = .None }
 @derive(std.Json)
 pub struct Context {
+    pub budget: ContextBudget = ContextBudget {}, pub metrics: engine.Metrics = engine.Metrics {},
+    pub reductions: Vec<Reduction> = [],
     pub prefix: str, pub tools: str, pub skills: Vec<Skill> = [],
     pub seen: Vec<str> = [], pub messages: Vec<str> = [],
     pub limit: u64 = 32768, pub thinking: str = "default",

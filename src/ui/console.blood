@@ -7,7 +7,7 @@ pub service Console {
     fn pump(fd: i32, writing: bool, delay: i32) -> bool
     fn next() -> Option<str>
     fn busy(active: bool)
-    fn status(tier: str, turn: i64, tokens: u64, receipts: i64)
+    fn status(tier: str, turn: i64, tokens: u64, limit: u64, receipts: i64)
     fn say(text: str)
     fn clear()
     fn stream(trace: str, answer: str)
@@ -90,7 +90,7 @@ pub layer Dashboard(initial: Panel): Console needs {
     fn pump(fd: i32, writing: bool, delay: i32) -> bool { screen_pump(screen, fd, writing, delay) }
     fn next() -> Option<str> { screen_next(screen) }
     fn busy(active: bool) { screen_busy(screen, active) }
-    fn status(tier: str, turn: i64, tokens: u64, receipts: i64) { screen_status(screen, tier, turn, tokens, receipts) }
+    fn status(tier: str, turn: i64, tokens: u64, limit: u64, receipts: i64) { screen_status(screen, tier, turn, tokens, limit, receipts) }
     fn say(text: str) { screen_say(screen, text) }
     fn clear() { screen_clear(screen) }
     fn stream(trace: str, answer: str) { screen_stream(screen, trace, answer) }
@@ -127,11 +127,12 @@ priv fn screen_busy(screen: std.sync.Mutex<Screen>, active: bool) needs { std.sy
     }
 }
 
-priv fn screen_status(screen: std.sync.Mutex<Screen>, tier: str, turn: i64, tokens: u64, receipts: i64) {
+priv fn screen_status(screen: std.sync.Mutex<Screen>, tier: str, turn: i64, tokens: u64, limit: u64, receipts: i64) {
     screen.with { mut pane =>
         pane.panel.tier = tier.clone()
         pane.panel.turn = turn
         pane.panel.tokens = tokens
+        pane.panel.limit = limit
         pane.panel.receipts = receipts
         pane.panel.dirty = true
     }

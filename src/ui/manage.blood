@@ -43,7 +43,8 @@ priv fn apply_session(mut run: Run, op: SessionOp, mut notice: str) -> Selection
             notice = "Renamed · $title"
         },
         .Fork => {
-            let parent = open_saved(op.id)?
+            let parent = ledger.verified(op.id)?
+            check_port(parent.port)?
             let child = ledger.fork_chat(parent, op.arg, run)?
             return .Resume(move child)
         },

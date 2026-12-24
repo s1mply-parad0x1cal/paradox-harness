@@ -1,0 +1,130 @@
+namespace pdxh
+
+test "context discovery selects only the exact worker model and smaller advertised bound" {
+    let text = "{\"data\":[{\"id\":\"aa\",\"context_length\":2048},{\"id\":\"a\",\"context_length\":131072,\"max_model_len\":65536}]}"
+    assert worker_capacity(text, "a")? == 65536
+    assert worker_capacity(text, "other")? == 0
+    assert worker_capacity("{\"data\":[{\"id\":\"a\",\"context_length\":524288}]}", "a")? == 262144
+    assert worker_capacity("{\"data\":[{\"id\":\"a\",\"context_length\":-1}]}", "a")? == 0
+    assert worker_capacity("{\"data\":[{\"id\":\"a\",\"task\":\"embedding\",\"context_length\":8192}]}", "a")? == 0
+    assert catalog("{\"data\":[{\"id\":\"e\",\"task\":\"embedding\"},{\"id\":\"c\"}]}", 8080)?.len() == 1
+}
+
+test "context overrides cannot raise a smaller worker limit" {
+    assert effective_limit(ContextBudget {}) == 32768
+    assert effective_limit(ContextBudget { requested: 262144, worker: 32768 }) == 32768
+    let b = settings(ContextBudget { worker: 131072 }, .Some("8192"), .Some("512"), .Some("61,82,92"))?
+    assert effective_limit(b) == 8192 && b.output == 512 && b.auto == 82 && b.warn == 61 && b.stop == 92
+}
+
+test "invalid capacities pressure ordering and output budgets fail closed" {
+    let b = ContextBudget {}
+    for bad in ["-2", "0", "262145", "184467440737095516150", ""] {
+        assert (try settings(b, .Some(bad.clone()), .None, .None)).is_err()
+    }
+    for bad in ["10,10,99","70,84","60,81,102","5,88,95","90,60,95"] {
+        assert (try settings(b, .None, .None, .Some(bad.clone()))).is_err()
+    }
+    assert (try settings(b, .None, .Some("20"), .None)).is_err()
+}
+
+test "generation shrinks to keep follow-up space and never sends an exhausted request" {
+    let c = Context { prefix: "p", tools: "[]", limit: 4096 }
+    assert output_budget(c, 1500) == 1024
+    c.thinking = "on"
+    assert output_budget(c, 1500) == 2048
+    c.budget.output = 1024
+    assert output_budget(c, 1500) == 1024
+    for used in 3000..4200 {
+        let n = output_budget(c, used)
+        assert n == 0 || (n >= 64 && used+n+reserve(c) <= c.limit*c.budget.stop/100)
+    }
+}
+
+test "fallback accounts for multibyte text code and structured JSON" {
+    assert token_cost("你好") > token_cost("abcdef")
+    assert token_cost("a[b]={};") > token_cost("abcdefgh")
+    let text = ""
+    for _ in 0..4096 { text.push("{\"v\":0},") }
+    assert token_cost(text) > text.len()/3
+}
+
+test "request budget and tools are stable for a fixed projection" {
+    let c = Context { prefix: "frozen", tools: "[]", messages: [message("user","hello")] }
+    c.budget.output = 724
+    let body = request(c, "q")
+    assert body == request(c, "q")
+    assert std.json.Cursor.new(body).u64_or("max_tokens", 0)? == 724
+    assert body.contains("\"include_usage\":true")
+}
+
+test "an exhausted context cannot reach the tape or mutate receipts" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, engine.Silent, engine.Tape("bad"), NoChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+        ledger.init()?
+        let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
+        run.context.limit = 128
+        let stopped = try { let _ = exchange(mut run, "offline")?; false } catch {
+            engine.Error.Limit => true,
+            _ => ?
+        }
+        assert stopped && run.context.messages.is_empty()
+        assert sql.scalar<i64>("SELECT count(*) FROM tool_receipts", [])? == 0
+    }
+}
+
+test "worker usage anchors only the exact projected prompt and thinking policy" {
+    let c = Context { prefix: "frozen", tools: "[]", messages: [message("user","hello")] }
+    c.metrics = engine.Metrics { messages: 1, policy: "default",
+        usage: .Some(engine.Usage { prompt: 200, generated: 3, reasoning: .None, cached: .None }) }
+    assert estimate(c) == 200
+    let answer = message("assistant", "one")
+    c.messages.push(answer.clone())
+    assert estimate(c) == 200+token_cost(answer)
+    c.thinking = "on"
+    assert estimate(c) == local_count(c, c.messages)
+}
+
+test "asymmetric reduction credit handles 256K bounds and probe retries transient failure" {
+    assert reduced_credit(196608, 262144, 393216) == 131072
+    assert reduced_credit(65536, 262144, 131072) == 65536
+    assert valid_metrics(engine.Metrics {})
+    assert !valid_metrics(engine.Metrics { usage: .Some(engine.Usage { prompt: 262145, generated: 1, cached: .None, reasoning: .None }) })
+    provide { std.sys.Host, std.os.Libc, http.LiteralLookup, http.TlsNone } {
+        let port = {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.local_port(listener)?
+        }
+        let run = Run { session: "p", turn: 1, fs: overlay(), context: Context { prefix: "p", tools: "[]" } }
+        probe_budget(mut run, Model { id: "q", port })
+        assert !run.probed && run.context.limit == 32768
+    }
+}
+
+namespace pdxh.engine
+
+test "SSE usage frame preserves cached and reasoning counts without trace text" {
+    let r = Response {}
+    let _ = event(mut r, "{\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}")?
+    mark_time(mut r, 10, 10000010, "")
+    let _ = event(mut r, "{\"choices\":[],\"usage\":{\"prompt_tokens\":400,\"completion_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":321},\"completion_tokens_details\":{\"reasoning_tokens\":5}}}")?
+    let _ = event(mut r, "[DONE]")?
+    mark_time(mut r, 10, 510000010, "")
+    let .Some(u) = r.metrics.usage else { fail Error.Invalid }
+    assert u.prompt == 400 && u.generated == 10 && u.cached == .Some(321) && u.reasoning == .Some(5)
+    assert r.answer == "answer" && stats(r.metrics).contains("18 tok/s")
+}
+
+test "invalid or absent worker metrics stay unknown" {
+    let r = Response {}
+    let _ = event(mut r, "{\"choices\":[],\"usage\":{\"prompt_tokens\":-1,\"completion_tokens\":2}}")?
+    assert r.metrics.usage.is_none() && stats(r.metrics).contains("unknown")
+    let _ = event(mut r, "{\"choices\":[],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":31}}}")?
+    assert stats(r.metrics).contains("cached unknown") && stats(r.metrics).contains("reasoning unknown")
+    let tail = Response {}
+    let _ = event(mut tail, "{\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":60}}}")?
+    let .Some(u) = tail.metrics.usage else { fail Error.Invalid }
+    assert u.prompt == 120 && u.generated == 4 && u.cached == .Some(60) && u.reasoning.is_none()
+    let bad: Option<str> = try event(mut tail, "{\"unexpected\":1}")
+    assert bad.is_none()
+}

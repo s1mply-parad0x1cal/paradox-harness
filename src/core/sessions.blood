@@ -55,7 +55,7 @@ pub fn checkpoint(run: pdxh.Run, target: pdxh.Model, begin_turn: bool)
     if run.turn == 0 { return }
     let session = run.session.clone()
     let turn = run.turn
-    let data = pdxh.ChatSnapshot { version: 1, session: session.clone(), turn, model: target.id.clone(),
+    let data = pdxh.ChatSnapshot { version: 2, session: session.clone(), turn, model: target.id.clone(),
         port: target.port, title: run.title.clone(), context: run.context.clone(), prompts: run.prompts.clone(),
         read_only: run.tier == .Tier1_ReadOnly, dry: run.dry, staged: !run.fs.changed.is_empty(),
         interrupted: run.interrupted, mutation: latest_mutation(session)? }
@@ -75,20 +75,57 @@ pub fn verified(session: str) -> pdxh.ChatSnapshot
     let .Some(record) = row else { fail pdxh.Problem.Missing }
     if digest(std.bytes.of_str(record.snapshot)) != record.checksum { fail pdxh.Problem.Invalid }
     let .Ok(saved) = try std.json.decode<pdxh.ChatSnapshot>(record.snapshot) else { fail pdxh.Problem.Invalid }
-    if saved.version != 1 || saved.session != session || saved.turn <= 0 ||
-        saved.port == 0 || saved.model.is_empty() || saved.context.limit == 0 ||
+    if (saved.version != 1 && saved.version != 2) || saved.session != session || saved.turn <= 0 ||
+        saved.port == 0 || saved.model.is_empty() || saved.context.limit == 0 || saved.context.limit > 262144 ||
+        !pdxh.valid_budget(saved.context.budget) || !pdxh.valid_metrics(saved.context.metrics) ||
+        !pdxh.valid_projection(saved.context) ||
         saved.turn != sql.scalar<i64>("SELECT COALESCE(MAX(turn),0) FROM turns WHERE session=?", [sql.text(session)])? {
         fail pdxh.Problem.Invalid
     }
+    let previous = 0u64
+    for cut in saved.context.reductions {
+        if cut.turn <= 0 || cut.turn > saved.turn { fail pdxh.Problem.Invalid }
+        for item in cut.omitted {
+            if item.turn.to_u64() > saved.prompts.len() { fail pdxh.Problem.Invalid }
+            let t = item.turn.to_u64()-1
+            if item.index <= saved.prompts[t] || (t+1 < saved.prompts.len() && item.index >= saved.prompts[t+1]) {
+                fail pdxh.Problem.Invalid
+            }
+        }
+    }
     for index in saved.prompts {
-        if index >= saved.context.messages.len() { fail pdxh.Problem.Invalid }
+        if index < previous || index >= saved.context.messages.len() { fail pdxh.Problem.Invalid }
+        previous = index+1
     }
     move saved
 }
 
+priv const LEGACY_PRUNE_NOTICE: str = "Legacy v1 compaction omitted earlier tool and skill outputs. Reload needed skills or re-read files before editing."
+
 pub fn restore(session: str) -> pdxh.ChatSnapshot
     needs { sql.Db } fails { sql.Error, pdxh.Problem } {
     let saved = verified(session)?
+    if saved.version == 1 {
+        let retained: Vec<str> = []
+        for file in saved.context.seen {
+            let keep = if file == "AGENTS.md" && saved.context.prefix.contains("\n## AGENTS.md\n") { true }
+                else {
+                    for entry in saved.context.messages {
+                        if (std.json.Cursor.new(entry).str_or("content", "") ?? "").contains("[$file]") { break true }
+                    } else { false }
+                }
+            if keep && !retained.contains(file) { retained.push(file.clone()) }
+        }
+        saved.context.seen = move retained
+        let pruned = for entry in saved.context.messages {
+            let msg = std.json.Cursor.new(entry)
+            if (msg.str_or("role", "") ?? "") == "tool" && (msg.str_or("content", "") ?? "") == "[pruned]" { break true }
+        } else { false }
+        if pruned {
+            let notice = pdxh.message("user", LEGACY_PRUNE_NOTICE)
+            if !saved.context.messages.contains(notice) { saved.context.messages.push(move notice) }
+        }
+    }
     if latest_mutation(session)? != saved.mutation {
         saved.context.messages.push(pdxh.message("user", "The workspace ledger changed since the last checkpoint. Inspect files again before relying on previous results."))
     }
@@ -120,6 +157,7 @@ pub fn fork_chat(parent: pdxh.ChatSnapshot, title: str, current: pdxh.Run) -> st
     needs { sql.Db, std.sys.Clock } fails { sql.Error, pdxh.Problem } {
     let data = parent.clone()
     let id = "s${std.sys.Clock.wall().ns}"
+    data.version = 2
     data.session = id.clone()
     data.title = if title.is_empty() { pdxh.automatic_title("Fork · ${parent.title}") }
         else { clean_title(title)? }

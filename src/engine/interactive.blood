@@ -9,7 +9,7 @@ pub layer Interactive(port: u16): engine.EngineTransport needs {
         let verify = !body.contains("\"tools\":")
         let policy = Console.policy("")
         let content = if verify && (policy == "on" || policy == "verifier") {
-            body.replace("\"enable_thinking\":false", "\"enable_thinking\":true")
+            body.replace("\"enable_thinking\":false", "\"enable_thinking\":true").replace("\"max_tokens\":512", "\"max_tokens\":1536")
         } else { body.clone() }
         try { interactive_stream(port, content, verify)? } catch {
             std.sys.IoError { .. } => fail engine.Error.Transport,
@@ -110,6 +110,7 @@ priv fn interactive_stream(port: u16, body: str, verify: bool) -> engine.Respons
             if msg.event != "message" { fail .Invalid }
             let offset = response.answer.len()
             let trace = engine.event(mut response, msg.data)?
+            engine.mark_time(mut response, start, std.sys.Clock.now(), trace)
             Console.stream(trace, if verify { "" } else { response.answer[offset..response.answer.len()].clone() })
             if response.done { break }
         }

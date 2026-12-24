@@ -1,0 +1,134 @@
+namespace pdxh
+
+@derive(std.Json, Copy)
+pub struct ContextBudget {
+    pub requested: u64 = 0, pub worker: u64 = 0, pub output: u64 = 0,
+    pub warn: u64 = 70, pub auto: u64 = 85, pub stop: u64 = 95,
+}
+
+pub fn valid_budget(b: ContextBudget) -> bool {
+    (b.requested == 0 || (b.requested >= 2048 && b.requested <= 262144)) &&
+    b.worker <= 262144 && (b.output == 0 || (b.output >= 64 && b.output <= 16384)) &&
+    b.warn >= 10 && b.warn < b.auto && b.auto < b.stop && b.stop <= 100
+}
+
+priv fn setting(text: str) -> u64 fails { Problem } {
+    let n = std.num.parse_u64(text) ?? 0
+    if n == 0 { fail .Invalid }
+    n
+}
+
+pub fn settings(base: ContextBudget, capacity: Option<str>, output: Option<str>, pressure: Option<str>)
+    -> ContextBudget fails { Problem } {
+    let b = base
+    if capacity is .Some(s) { b.requested = setting(s)? }
+    if output is .Some(s) { b.output = setting(s)? }
+    if pressure is .Some(s) {
+        let parts = s.split(",")
+        if parts.len() != 3 { fail .Invalid }
+        b.warn = setting(parts[0])?
+        b.auto = setting(parts[1])?
+        b.stop = setting(parts[2])?
+    }
+    if !valid_budget(b) { fail .Invalid }
+    move b
+}
+
+priv fn configure_budget(mut c: Context) needs { std.sys.Env } fails { Problem } {
+    c.budget = settings(c.budget, std.sys.Env.var("PDXH_CONTEXT_LIMIT"), std.sys.Env.var("PDXH_MAX_TOKENS"),
+        std.sys.Env.var("PDXH_CONTEXT_PRESSURE"))?
+    c.limit = effective_limit(c.budget)
+}
+
+pub fn effective_limit(b: ContextBudget) -> u64 {
+    if b.requested == 0 { return if b.worker == 0 { 32768 } else { b.worker } }
+    if b.worker == 0 { return b.requested }
+    std.num.min(b.worker, b.requested)
+}
+
+// Allow for message framing, UTF-8, escapes and punctuation-heavy source.
+// A reported prompt count anchors only an unchanged prefix of this projection.
+pub fn token_cost(text: str) -> u64 {
+    let weight = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 128 { weight += 3 }
+        else if b == 32 || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { weight += 1 }
+        else { weight += 2 }
+    }
+    (weight+2)/3+8
+}
+
+pub fn local_count(c: Context, messages: Vec<str>) -> u64 {
+    let n = token_cost(c.prefix)+token_cost(c.tools)
+    for entry in messages { n += token_cost(entry) }
+    n
+}
+
+pub fn valid_metrics(m: engine.Metrics) -> bool {
+    let .Some(u) = m.usage else { return true }
+    if u.prompt == 0 || u.prompt > 262144 || u.generated > 262144 { return false }
+    if u.cached is .Some(n) { if n > u.prompt { return false } }
+    if u.reasoning is .Some(n) { if n > u.generated { return false } }
+    true
+}
+
+priv fn anchor_local_count(c: Context) -> u64 {
+    let base: Vec<str> = []
+    for i in 0..c.metrics.messages { base.push(c.messages[i].clone()) }
+    for k in 0..c.metrics.reductions {
+        for item in c.reductions[k].omitted {
+            if item.index < base.len() { base[item.index] = item.marker.clone() }
+        }
+    }
+    local_count(c, base)
+}
+
+pub fn reduced_credit(raw_saved: u64, prompt: u64, local_anchor: u64) -> u64 {
+    let scaled_saved = if local_anchor > 0 {
+        if prompt > 0 && raw_saved > std.u64.MAX / prompt {
+            (raw_saved / local_anchor) * prompt
+        } else { (raw_saved * prompt) / local_anchor }
+    } else { raw_saved }
+    std.num.min(raw_saved, scaled_saved)
+}
+
+pub fn estimate(c: Context) -> u64 {
+    if c.metrics.usage is .Some(u) {
+        if c.metrics.messages <= c.messages.len() && c.metrics.reductions <= c.reductions.len() &&
+            c.metrics.policy == c.thinking {
+            let gross = u.prompt
+            for i in c.metrics.messages..c.messages.len() { gross += token_cost(c.messages[i]) }
+            if c.metrics.reductions == c.reductions.len() { return gross }
+            let local_anchor = anchor_local_count(c)
+            let credit = 0u64
+            for k in c.metrics.reductions..c.reductions.len() {
+                let cut = c.reductions[k]
+                let raw_saved = if cut.before > cut.after { cut.before - cut.after } else { 0 }
+                credit += reduced_credit(raw_saved, u.prompt, local_anchor)
+            }
+            let floor = std.num.min(gross, token_cost(c.prefix) + token_cost(c.tools))
+            return gross - std.num.min(credit, gross - floor)
+        }
+    }
+    if c.reductions.is_empty() { return local_count(c, c.messages) }
+    local_count(c, projected(c))
+}
+
+pub fn reserve(c: Context) -> u64 { std.num.min(512, c.limit/16) }
+
+pub fn desired_output(c: Context) -> u64 {
+    if c.budget.output != 0 { return c.budget.output }
+    if c.thinking == "on" { 2048 } else { 1024 }
+}
+
+pub fn output_budget(c: Context, used: u64) -> u64 {
+    let ceiling = c.limit*c.budget.stop/100
+    if used+reserve(c)+64 > ceiling { return 0 }
+    std.num.min(desired_output(c), ceiling-used-reserve(c))
+}
+
+pub fn pressure(c: Context, used: u64) -> u64 {
+    if c.limit == 0 { return 100 }
+    (used+reserve(c)+std.num.min(desired_output(c), c.limit/4))*100/c.limit
+}

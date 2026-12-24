@@ -1,0 +1,82 @@
+namespace pdxh
+
+// Message offsets disambiguate call IDs reused across turns. The retained set
+// is the complement of all omissions through the checkpoint's message count.
+@derive(std.Json)
+pub struct Omission {
+    pub index: u64, pub turn: i64, pub call_id: str, pub tool: str, pub marker: str,
+}
+
+@derive(std.Json)
+pub struct Reduction {
+    pub version: u64 = 1, pub session: str, pub turn: i64, pub mode: str, pub through: u64,
+    pub before: u64, pub after: u64, pub first: u64, pub frozen: str, pub checksum: str,
+    pub omitted: Vec<Omission>,
+}
+
+pub fn projected(c: Context) -> Vec<str> {
+    let messages = c.messages.clone()
+    for change in c.reductions {
+        for item in change.omitted { messages[item.index] = item.marker.clone() }
+    }
+    move messages
+}
+
+priv fn frozen_digest(c: Context) -> str {
+    let frozen: Vec<str> = [c.prefix.clone(), c.tools.clone()]
+    ledger.digest(std.bytes.of_str(std.json.encode(frozen)))
+}
+
+priv fn projection_digest(messages: Vec<str>, through: u64) -> str {
+    let text = ""
+    for i in 0..through { text.push(messages[i]); text.push("\n") }
+    ledger.digest(std.bytes.of_str(text))
+}
+
+priv fn tool_id(entry: str) -> str {
+    let msg = std.json.Cursor.new(entry)
+    if (msg.str_or("role", "") ?? "") != "tool" { return "" }
+    msg.str_or("tool_call_id", "") ?? ""
+}
+
+priv fn valid_stamp_line(line: str) -> bool {
+    if line.len() != 34 || !line.starts_with("stamp: b3-") { return false }
+    for i in 10..34 {
+        let b = line.byte(i)
+        if (b < 48 || b > 57) && (b < 97 || b > 102) { return false }
+    }
+    true
+}
+
+priv fn marker(id: str, content: str) -> str {
+    let summary = "[pruned]"
+    let n = content.find_from("\n", 0) ?? 0
+    if n == 34 && valid_stamp_line(content[0..n]) { summary.push(" ${content[0..n]}") }
+    "{\"role\":\"tool\",\"tool_call_id\":${std.json.encode(id)},\"content\":${std.json.encode(summary)}}"
+}
+
+// Validate a checkpoint before using offsets, including on fork and resume.
+// Each checksum covers exactly the projected history at that point in time.
+pub fn valid_projection(c: Context) -> bool {
+    if c.reductions.is_empty() { return true }
+    let frozen = frozen_digest(c)
+    let messages = c.messages.clone()
+    let through = 0u64
+    for cut in c.reductions {
+        if cut.version != 1 || cut.frozen != frozen || cut.through < through ||
+            cut.through > messages.len() || cut.omitted.is_empty() || cut.before <= cut.after { return false }
+        through = cut.through
+        let first = through
+        for item in cut.omitted {
+            if item.index >= through || item.turn < 1 || item.turn > cut.turn || !valid_id(item.call_id) { return false }
+            let entry = messages[item.index]
+            if entry != c.messages[item.index] || tool_id(entry) != item.call_id { return false }
+            let content = std.json.Cursor.new(entry).str_or("content", "") ?? ""
+            if item.marker != marker(item.call_id, content) || item.marker == entry { return false }
+            first = std.num.min(first, item.index)
+            messages[item.index] = item.marker.clone()
+        }
+        if first != cut.first || projection_digest(messages, through) != cut.checksum { return false }
+    }
+    true
+}

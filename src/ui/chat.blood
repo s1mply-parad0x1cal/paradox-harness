@@ -4,7 +4,7 @@ priv fn update_bar(run: Run) needs { Console, sql.Db } fails { sql.Error } {
     let tier = if run.dry { "dry" } else if run.tier == .Tier1_ReadOnly { "read" }
         else if run.tier == .Tier3_HostPrivileged { "host" } else { "chat" }
     let count = sql.scalar<i64>("SELECT count(*) FROM tool_receipts WHERE session=? AND status=0", [sql.text(run.session)])?
-    Console.status(tier, run.turn, estimate(run.context), count)
+    Console.status(tier, run.turn, estimate(run.context), run.context.limit, count)
 }
 
 priv fn committed_changes(session: str) -> Vec<ledger.Image> needs { sql.Db } fails { sql.Error } {
@@ -50,19 +50,6 @@ priv fn session_diff(run: Run) needs { sql.Db, Console } fails { sql.Error } {
     if !committed && !pending { Console.say("No changes") }
 }
 
-priv fn prune_outputs(mut context: Context) -> u64 {
-    let count = 0u64
-    for k in 0..context.messages.len() {
-        let msg = std.json.Cursor.new(context.messages[k])
-        if (msg.str_or("role", "") ?? "") != "tool" { continue }
-        let id = msg.str_or("tool_call_id", "") ?? ""
-        if id.is_empty() || (msg.str_or("content", "") ?? "") == "[pruned]" { continue }
-        context.messages[k] = "{\"role\":\"tool\",\"tool_call_id\":${std.json.encode(id)},\"content\":\"[pruned]\"}"
-        count += 1
-    }
-    count
-}
-
 priv fn slash(mut run: Run, input: str) needs { Console, sql.Db, Changes, std.sys.Fs, gate.ApprovalGate, Verifier }
     fails { Problem, sql.Error, std.sys.IoError, std.Malformed } {
     let n = input.find_from(" ", 0) ?? input.len()
@@ -103,11 +90,15 @@ priv fn slash(mut run: Run, input: str) needs { Console, sql.Db, Changes, std.sy
         Console.say("Thinking $arg")
     } else if cmd == "/skill" {
         let body = load_skill(run.context, run.fs, arg)?
-        run.context.messages.push(message("user", scrub(body)))
-        Console.say("Loaded skill $arg")
-    } else if cmd == "/compact" {
-        let count = prune_outputs(mut run.context)
-        Console.say("Pruned $count tool outputs")
+        let entry = message("user", compact(scrub(body)))
+        if output_budget(run.context, estimate(run.context) + token_cost(entry)) == 0 {
+            Console.say("Skill exceeds context budget · /compact or /new")
+        } else {
+            run.context.messages.push(move entry)
+            Console.say("Loaded skill $arg")
+        }
+    } else if cmd == "/compact" || cmd == "/context" || cmd == "/stats" || cmd == "/budget" {
+        context_command(mut run, cmd, arg)?
     } else if cmd == "/verify" {
         let task = if arg.is_empty() { "Verify the most recent task against the tool evidence." } else { arg.clone() }
         match verify_receipts(run, task)? {
@@ -115,7 +106,7 @@ priv fn slash(mut run: Run, input: str) needs { Console, sql.Db, Changes, std.sy
             .Hold(reason) => Console.say("Hold · $reason"),
         }
     } else {
-        Console.say("/sessions   /resume [id]   /new   /model\n/rename [title]   /fork [title]   /export [md|json]   /delete\n/undo [turn]   /diff   /discard   /tier read|dry|chat|host   /think on|off|verifier\n/skill name   /verify [task]   /compact   /clear   /quit")
+        Console.say("/sessions   /resume [id]   /new   /model\n/rename [title]   /fork [title]   /export [md|json]   /delete\n/undo [turn]   /diff   /discard   /tier read|dry|chat|host   /think on|off|verifier\n/skill name   /verify [task]   /clear   /quit\n/context [history]   /compact [preview]   /budget   /stats")
     }
 }
 
@@ -136,17 +127,41 @@ priv fn redirect_turn(mut run: Run) needs { Console, std.sys.Fs }
 }
 
 priv fn conversation(mut run: Run, target: Model, input: str)
-    needs { Console, Changes, engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db, std.sys.Clock }
+    needs { Console, Changes, engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db, std.sys.Clock,
+        http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
     fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, std.Malformed, sql.Error } {
+    probe_budget(mut run, target)
+    let prior_interrupted = run.interrupted
+    let prior_cuts = run.context.reductions.len()
     run.turn += 1
-    if run.turn == 1 { run.title = automatic_title(input) }
     run.interrupted = true
     run.prompts.push(run.context.messages.len())
     run.context.messages.push(message("user", input))
     for round in 0..12 {
+        let changed = auto_compact(mut run)?
+        let used = estimate(run.context)
+        if output_budget(run.context, used) == 0 && round == 0 {
+            let _ = run.context.messages.try_pop()
+            let _ = run.prompts.try_pop()
+            run.turn -= 1
+            run.interrupted = prior_interrupted
+            run.context.reductions.truncate(prior_cuts)
+            Console.say("Prompt exceeds context budget · shorten it, /compact or /new")
+            return
+        }
+        if changed {
+            Console.say("Compacted · ${reduction_text(run.context.reductions[run.context.reductions.len()-1])}")
+        }
+        if round == 0 && run.turn == 1 { run.title = automatic_title(input) }
         ledger.checkpoint(run, target, round == 0)?
         update_bar(run)?
-        if estimate(run.context) >= run.context.limit { fail engine.Error.Limit }
+        if output_budget(run.context, used) == 0 {
+            Console.say("Context exhausted · completed tools saved · /compact or /new")
+            return
+        }
+        if pressure(run.context, used) >= run.context.budget.warn {
+            Console.say("Context pressure ${pressure(run.context, used)}% · /context")
+        }
         let prior = run.context.messages.len()
         let reply = try { exchange(mut run, target.id)? } catch {
             engine.Error.Cancelled => {
@@ -170,7 +185,8 @@ priv fn conversation(mut run: Run, target: Model, input: str)
 }
 
 priv fn chat_loop(mut run: Run, target: Model) -> Selection
-    needs { Console, Changes, engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db, std.sys.Clock }
+    needs { Console, Changes, engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db, std.sys.Clock,
+        http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
     fails { sql.Error, Problem } {
     loop {
         update_bar(run)?
@@ -244,11 +260,15 @@ priv fn choose_model(switching: bool) -> Selection
     }
 }
 
-priv fn open_saved(id: str) -> ChatSnapshot needs { sql.Db, std.sys.Env } fails { sql.Error, Problem } {
-    let saved = ledger.restore(id)?
+priv fn check_port(port: u16) needs { std.sys.Env } fails { Problem } {
     let pin = std.sys.Env.var("PDXH_ENGINE_PORT")
     let ports = std.sys.Env.var("PDXH_ENGINE_PORTS")
-    if (pin.is_some() || ports.is_some()) && !discovery_ports(pin, ports)?.contains(saved.port) { fail .Denied }
+    if (pin.is_some() || ports.is_some()) && !discovery_ports(pin, ports)?.contains(port) { fail .Denied }
+}
+
+priv fn open_saved(id: str) -> ChatSnapshot needs { sql.Db, std.sys.Env } fails { sql.Error, Problem } {
+    let saved = ledger.restore(id)?
+    check_port(saved.port)?
     move saved
 }
 
@@ -323,6 +343,7 @@ pub fn chat_ui(model: str, port: u16, prompt: str, resume: Option<str>)
                 run = Run { interactive: true, session: move id, turn: 0,
                     tier: if read_only { gate.Tier.Tier1_ReadOnly } else { gate.Tier.Tier2_WorkspaceWrite },
                     dry: run.dry, fs: overlay(), context: freeze() }
+                configure_budget(mut run.context)?
                 activate(run, active, initial, if first { prompt } else { "" })
             } else if action is .Resume(id) {
                 let selected: Option<ChatSnapshot> = try {
@@ -351,6 +372,7 @@ pub fn chat_ui(model: str, port: u16, prompt: str, resume: Option<str>)
                         prompts: saved.prompts.clone(),
                         tier: if read_only || saved.read_only { gate.Tier.Tier1_ReadOnly } else { gate.Tier.Tier2_WorkspaceWrite },
                         dry: run.dry || saved.dry, fs: overlay(), context: saved.context.clone(), interrupted: saved.interrupted }
+                    configure_budget(mut run.context)?
                     activate(run, active, initial, "")
                 }
             }

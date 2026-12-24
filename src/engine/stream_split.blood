@@ -33,6 +33,7 @@ pub struct Delta {
     pub id: str = "", pub name: str = "", pub args: str = "",
 }
 pub struct Response {
+    pub metrics: Metrics = Metrics {},
     pub state: Splitter = Splitter {}, pub answer: str = "",
     pub calls: Vec<Delta> = [], pub done: bool = false,
 }
@@ -49,7 +50,12 @@ pub fn event(mut response: Response, data: str) -> str fails { Error, std.json.B
         return ""
     }
     let root = std.json.Cursor.new(data)
-    let choices = root.field("choices")?
+    let _ = root.raw()?
+    if usage_frame(root) is .Some(usage) { response.metrics.usage = .Some(usage) }
+    let .Some(choices) = root.opt_field("choices")? else {
+        if root.opt_field("usage")?.is_some() { return "" }
+        fail .Invalid
+    }
     let .Ok(choice) = try choices.index(0) else { return "" }
     let reason = choice.str_or("finish_reason", "")?
     if reason == "length" || reason == "content_filter" { fail .Incomplete }

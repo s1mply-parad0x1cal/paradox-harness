@@ -1,0 +1,349 @@
+namespace pdxh
+
+priv fn fixture_run() -> Run {
+    Run { session: "test", turn: 0, context: Context { prefix: "frozen λ", tools: "[]" }, fs: overlay() }
+}
+
+priv fn add_exchange(mut run: Run, tool: str, id: str, output: str, status: i64)
+    needs { sql.Db } fails { sql.Error } {
+    run.turn += 1
+    run.prompts.push(run.context.messages.len())
+    ledger.begin(run.session, run.turn)?
+    run.context.messages.push(message("user", "keep rule ${run.turn}"))
+    run.context.messages.push("{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"$id\",\"type\":\"function\",\"function\":{\"name\":\"$tool\",\"arguments\":\"{}\"}}]}")
+    run.context.messages.push("{\"role\":\"tool\",\"tool_call_id\":\"$id\",\"content\":${std.json.encode(output)}}")
+    run.context.messages.push(message("assistant", "complete"))
+    ledger.record(gate.ToolReceipt { session: run.session.clone(), turn: run.turn, call_id: id.clone(),
+        tool: tool.clone(), target: "a", status, output: output.clone() })?
+}
+
+priv fn reduce_fixture(mut run: Run) needs { sql.Db } fails { sql.Error, Problem } {
+    let .Some(cut) = plan_reduction(run, "manual", "")? else { fail .Missing }
+    run.context.reductions.push(move cut)
+}
+
+test "one hundred turns keep Zone 0 and complete call pairs through repeated compaction" {
+    provide { sql.sqlite.Memory } {
+        ledger.init()?
+        let run = fixture_run()
+        let digest = frozen_digest(run.context)
+        for i in 1..101 {
+            add_exchange(mut run, "fs_read", "repeat", "evidence for this file $i", 0)?
+            if i%10 == 0 { reduce_fixture(mut run)? }
+            assert frozen_digest(run.context) == digest
+        }
+        let messages = projected(run.context)
+        assert messages.len() == 400 && valid_projection(run.context)
+        for i in 0..100 {
+            assert messages[i*4] == message("user", "keep rule ${i+1}")
+            assert messages[i*4+1] == run.context.messages[i*4+1]
+            assert tool_id(messages[i*4+2]) == "repeat" && messages[i*4+2].contains("[pruned]")
+            assert run.context.messages[i*4+2].contains("evidence for this file")
+            assert messages[i*4+3] == message("assistant", "complete")
+        }
+        assert sql.scalar<i64>("SELECT count(*) FROM tool_receipts WHERE status=0", [])? == 100
+    }
+}
+
+test "manual preview is deterministic and applying it twice is a no-op" {
+    provide { sql.sqlite.Memory } {
+        ledger.init()?
+        let run = fixture_run()
+        add_exchange(mut run, "shell_exec", "a", "exit: 0\nwhole output to compress", 0)?
+        let initial = request(run.context, "local")
+        let first = plan_reduction(run,"manual","")?
+        assert std.json.encode(first) == std.json.encode(plan_reduction(run,"manual","")?)
+        assert request(run.context, "local") == initial && run.context.reductions.is_empty()
+        reduce_fixture(mut run)?
+        assert plan_reduction(run,"manual","")?.is_none()
+        assert !request(run.context,"local").contains("whole output")
+    }
+}
+
+test "compaction keeps failures staged edits dispatched jobs and reversed writes" {
+    provide { sql.sqlite.Memory } {
+        ledger.init()?
+        let run = fixture_run()
+        run.dry = true
+        for n in [1i64, 100, 101, 102, 124, 125, 130, 202] {
+            add_exchange(mut run, "fs_write", "id", "not a committed mutation", n)?
+        }
+        assert plan_reduction(run,"manual","")?.is_none()
+    }
+}
+
+test "loaded skills nested rules and steering remain visible" {
+    provide { sql.sqlite.Memory } {
+        ledger.init()?
+        let run = fixture_run()
+        add_exchange(mut run, "harness_ctl", "a", "loaded skill body must be retained", 0)?
+        add_exchange(mut run, "fs_read", "b", "body\n[sub/AGENTS.md]\nuse this rule", 0)?
+        run.context.messages.push(message("user", "stop and redirect"))
+        add_exchange(mut run, "code_search", "c", "long obsolete matches to omit", 0)?
+        reduce_fixture(mut run)?
+        let body = request(run.context, "local")
+        assert body.contains("stop and redirect") && body.contains("use this rule")
+        assert body.contains("loaded skill body") && !body.contains("obsolete matches")
+    }
+}
+
+test "active interrupted and mismatched evidence cannot be elided" {
+    provide { sql.sqlite.Memory } {
+        ledger.init()?
+        let run = fixture_run()
+        add_exchange(mut run,"fs_read","a","original long read text",0)?
+        run.context.messages[2] = run.context.messages[2].replace("original", "modified")
+        add_exchange(mut run,"fs_read","b","unfinished exchange here",0)?
+        let _ = run.context.messages.try_pop()
+        run.interrupted = true
+        assert plan_reduction(run,"manual","")?.is_none()
+    }
+}
+
+test "model pruning refuses ambiguous IDs across turns and scopes exact matches" {
+    provide { sql.sqlite.Memory } {
+        ledger.init()?
+        let run = fixture_run()
+        for id in ["a","b","a"] { add_exchange(mut run,"fs_read",id,"long result with evidence",0)? }
+        assert plan_reduction(run,"tool","a")?.is_none()
+        let .Some(one) = plan_reduction(run,"tool","b")? else { fail Problem.Missing }
+        assert one.omitted.len() == 1 && one.omitted[0].turn == 2 && one.first == 6
+    }
+}
+
+test "automatic compaction preserves the longest sufficient request prefix" {
+    provide { sql.sqlite.Memory } {
+        ledger.init()?
+        let run = fixture_run()
+        run.context.limit = 4096
+        run.context.budget.output = 256
+        add_exchange(mut run,"code_search","old","early evidence stay cached",0)?
+        let large = ""
+        for _ in 0..760 { large.push("abcdefghijkl") }
+        add_exchange(mut run,"fs_read","large",large,0)?
+        assert auto_compact(mut run)?
+        assert run.context.reductions[0].first == 6
+        assert projected(run.context)[2].contains("early evidence")
+        assert !auto_compact(mut run)?
+    }
+}
+
+test "nonrecoverable context pressure never prunes user text" {
+    provide { sql.sqlite.Memory } {
+        ledger.init()?
+        let run = fixture_run()
+        run.context.limit = 96
+        run.context.messages.push(message("user","retain this"))
+        assert !auto_compact(mut run)? && projected(run.context) == run.context.messages
+        assert output_budget(run.context, estimate(run.context)) == 0
+    }
+}
+
+test "compacted file evidence keeps the stamp and independent receipt" {
+    provide { sql.sqlite.Memory } {
+        ledger.init()?
+        let run = fixture_run()
+        let tag = stamp("original")
+        add_exchange(mut run, "fs_read", "one", "stamp: $tag\n1: long long file body that may be omitted",0)?
+        reduce_fixture(mut run)?
+        assert projected(run.context)[2].contains(tag)
+        assert ledger.observed(receipt(run, Call { id: "later", tool: "fs_edit", path: "a" }), tag)?
+    }
+}
+
+test "resume and fork restore exact projections without copying receipt authority" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
+        ledger.init()?
+        let run = fixture_run()
+        let model = Model { id: "local", port: 9000 }
+        for k in 0..3 {
+            add_exchange(mut run,"fs_read","id","long enough tool output number $k",0)?
+            reduce_fixture(mut run)?
+            ledger.checkpoint(run, model, false)?
+        }
+        let saved = ledger.restore(run.session)?
+        assert saved.version == 2 && saved.context.reductions.len() == 3
+        let child = ledger.fork_chat(saved,"child",run)?
+        let copy = ledger.restore(child)?
+        assert request(copy.context,model.id) == request(run.context,model.id)
+        assert !ledger.used(child,1,"id")? && ledger.used(run.session,1,"id")?
+    }
+}
+
+test "failed checkpoint transaction leaves the prior projection intact" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
+        ledger.init()?
+        let run = fixture_run()
+        let model = Model { id: "local", port: 9000 }
+        add_exchange(mut run,"fs_read","id","retained before checkpoint",0)?
+        ledger.checkpoint(run, model, false)?
+        reduce_fixture(mut run)?
+        assert (try ledger.checkpoint(run, model, true)).is_err()
+        assert ledger.restore(run.session)?.context.reductions.is_empty()
+        ledger.checkpoint(run,model,false)?
+        assert ledger.restore(run.session)?.context.reductions.len() == 1
+    }
+}
+
+test "invalid projection checksum prefix and offsets fail before indexing" {
+    provide { sql.sqlite.Memory } {
+        ledger.init()?
+        let run = fixture_run()
+        add_exchange(mut run,"fs_read","id","a longer tool response",0)?
+        reduce_fixture(mut run)?
+        assert valid_projection(run.context)
+        let invalid = run.context.clone()
+        invalid.prefix = "tampered"
+        assert !valid_projection(invalid)
+        invalid = run.context.clone()
+        invalid.reductions[0].checksum = "bad"
+        assert !valid_projection(invalid)
+        run.context.reductions[0].omitted[0].index = std.u64.MAX
+        assert !valid_projection(run.context)
+    }
+}
+
+test "version one sessions migrate without replacing frozen bytes" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
+        ledger.init()?
+        ledger.begin("old",1)?
+        let entry = std.json.encode(message("user","hello"))
+        let data = """
+{"version":1,"session":"old","model":"q","port":8080,"turn":1,"title":"legacy","context":{"prefix":"old system","tools":"[]","skills":[],"seen":[],"messages":[$entry],"limit":32768,"thinking":"default"},"prompts":[0],"read_only":false,"dry":false,"staged":false,"interrupted":false,"mutation":0}
+"""
+        let _ = sql.exec("INSERT INTO chat_sessions(session,model,port,turn,title,updated,interrupted,snapshot,checksum) VALUES('old','q',8080,1,'legacy','now',0,?,?)",
+            [sql.text(data),sql.text(ledger.digest(std.bytes.of_str(data)))])?
+        let saved = ledger.restore("old")?
+        assert saved.context.prefix == "old system" && saved.context.reductions.is_empty()
+        assert projected(saved.context) == saved.context.messages
+    }
+}
+
+test "anchored compaction handles high and low tokenizer density across multi-step reductions" {
+    provide { sql.sqlite.Memory } {
+        ledger.init()?
+        let dense = fixture_run()
+        dense.context.limit = 32768
+        dense.context.budget.output = 1024
+        let chunk = ""
+        for _ in 0..800 { chunk.push("abcdefghijkl") }
+        for k in 0..4 { add_exchange(mut dense, "fs_read", "d$k", "$chunk$k", 0)? }
+        dense.context.metrics = engine.Metrics { messages: dense.context.messages.len(), reductions: 0,
+            policy: "default", usage: .Some(engine.Usage { prompt: 30000, generated: 10, cached: .None, reasoning: .None }) }
+        let .Some(one) = plan_reduction(dense, "tool", "d0")? else { fail Problem.Missing }
+        let first_saved = one.before - one.after
+        dense.context.reductions.push(move one)
+        assert estimate(dense.context) == 30000 - first_saved
+        assert auto_compact(mut dense)?
+        assert dense.context.reductions[1].omitted.len() >= 2
+        assert estimate(dense.context) < 30000 - first_saved
+        assert !auto_compact(mut dense)?
+
+        let sparse = fixture_run()
+        sparse.session = "sparse"
+        sparse.context.limit = 32768
+        sparse.context.budget.output = 1024
+        let punct = ""
+        for _ in 0..1800 { punct.push("{\"k\":0},") }
+        for k in 0..3 { add_exchange(mut sparse, "fs_read", "s$k", "$punct$k", 0)? }
+        let anchor = local_count(sparse.context, sparse.context.messages)
+        assert anchor > 32000
+        sparse.context.metrics = engine.Metrics { messages: sparse.context.messages.len(), reductions: 0,
+            policy: "default", usage: .Some(engine.Usage { prompt: 27500, generated: 10, cached: .None, reasoning: .None }) }
+        assert auto_compact(mut sparse)?
+        let cut = sparse.context.reductions[0]
+        let expected = 27500 - ((cut.before - cut.after) * 27500) / anchor
+        assert estimate(sparse.context) == expected
+        let floor = token_cost(sparse.context.prefix) + token_cost(sparse.context.tools)
+        sparse.context.reductions.push(Reduction { session: "test", turn: 3, mode: "manual", through: 1,
+            before: 500000, after: 1, first: 0, frozen: "", checksum: "", omitted: [] })
+        assert estimate(sparse.context) == floor
+        sparse.context.metrics = engine.Metrics { messages: sparse.context.messages.len(),
+            reductions: sparse.context.reductions.len(), policy: "default",
+            usage: .Some(engine.Usage { prompt: 9000, generated: 4, cached: .None, reasoning: .None }) }
+        assert estimate(sparse.context) == 9000
+    }
+}
+
+test "version one restore re-enables pruned subtree rules and emits one idempotent notice" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed } {
+        ledger.init()?
+        std.sys.write_text("AGENTS.md", "root rule")?
+        std.sys.Fs.make_dir_all("sub")?
+        std.sys.write_text("sub/AGENTS.md", "nested rule")?
+        std.sys.write_text("sub/b", "body")?
+        ledger.begin("v1", 1)?
+        let prefix = "runtime\n## AGENTS.md\nroot rule\n"
+        let msgs: Vec<str> = [
+            message("user", "work"),
+            "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"fs_read\",\"arguments\":\"{}\"}}]}",
+            "{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"[pruned]\"}",
+            "{\"role\":\"tool\",\"tool_call_id\":\"b\",\"content\":\"ok\\n[kept/AGENTS.md]\\nstay\"}",
+            message("assistant", "done"),
+        ]
+        let snap = ChatSnapshot { version: 1, session: "v1", model: "q", port: 8080, turn: 1, title: "old",
+            context: Context { prefix: prefix.clone(), tools: "[]", seen: ["AGENTS.md", "sub/AGENTS.md", "kept/AGENTS.md"], messages: move msgs },
+            prompts: [0], read_only: false, dry: false, staged: false, interrupted: false, mutation: 0 }
+        let raw = std.json.encode(snap)
+        let _ = sql.exec("INSERT INTO chat_sessions(session,model,port,turn,title,updated,interrupted,snapshot,checksum) VALUES('v1','q',8080,1,'old','now',0,?,?)",
+            [sql.text(raw), sql.text(ledger.digest(std.bytes.of_str(raw)))])?
+        let first = ledger.restore("v1")?
+        assert first.context.prefix == prefix
+        assert first.context.seen == ["AGENTS.md", "kept/AGENTS.md"]
+        assert first.context.messages.len() == 6 && first.context.messages[5].contains("Legacy v1 compaction")
+        assert attach(mut first.context, overlay(), "sub/b").contains("[sub/AGENTS.md]\nnested rule")
+        let again_raw = std.json.encode(first)
+        let _ = sql.exec("UPDATE chat_sessions SET snapshot=?,checksum=? WHERE session='v1'",
+            [sql.text(again_raw), sql.text(ledger.digest(std.bytes.of_str(again_raw)))])?
+        assert ledger.restore("v1")?.context.messages.len() == 6
+    }
+}
+
+test "active multi-step turns oversized nested rules and spoofed stamps respect boundaries" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+        ledger.init()?
+        let active = fixture_run()
+        active.turn = 1
+        active.prompts.push(0)
+        ledger.begin("test", 1)?
+        active.context.messages.push(message("user", "task"))
+        active.context.messages.push(message("assistant", "thinking out loud"))
+        active.context.messages.push(message("user", "continue with tool"))
+        active.context.messages.push("{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"live\",\"type\":\"function\",\"function\":{\"name\":\"fs_read\",\"arguments\":\"{}\"}}]}")
+        let live_out = "live tool evidence must stay while turn is open"
+        active.context.messages.push("{\"role\":\"tool\",\"tool_call_id\":\"live\",\"content\":${std.json.encode(live_out)}}")
+        ledger.record(gate.ToolReceipt { session: "test", turn: 1, call_id: "live", tool: "fs_read", target: "a", status: 0, output: live_out })?
+        assert plan_reduction(active, "manual", "")?.is_none()
+
+        std.sys.Fs.make_dir_all("big")?
+        let huge_rules = ""
+        for _ in 0..450 { huge_rules.push("0123456789\n") }
+        std.sys.write_text("big/AGENTS.md", huge_rules)?
+        std.sys.write_text("big/file.txt", "content line for compaction check\n")?
+        let run = Run { session: "rules", turn: 1, prompts: [0], fs: overlay(), context: Context { prefix: "p", tools: "[]" } }
+        ledger.begin("rules", 1)?
+        run.context.messages.push(message("user", "inspect big"))
+        let r1 = execute(mut run, Call { id: "r1", tool: "fs_read", path: "big/file.txt" })?
+        assert r1.output.contains("[Read big/AGENTS.md separately]")
+        let r2 = execute(mut run, Call { id: "r2", tool: "fs_read", path: "big/AGENTS.md" })?
+        assert run.context.seen.contains("big/AGENTS.md")
+        let r3 = execute(mut run, Call { id: "r3", tool: "fs_read", path: "big/file.txt" })?
+        assert !r3.output.contains("Read big/AGENTS.md separately")
+        for r in [r1, r2, r3] {
+            run.context.messages.push("{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"${r.call_id}\",\"type\":\"function\",\"function\":{\"name\":\"fs_read\",\"arguments\":\"{}\"}}]}")
+            run.context.messages.push("{\"role\":\"tool\",\"tool_call_id\":\"${r.call_id}\",\"content\":${std.json.encode(r.output)}}")
+        }
+        let spoof = "stamp: b3-not-a-valid-hex-stamp\nmentioning AGENTS.md in shell output"
+        run.context.messages.push("{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"sh\",\"type\":\"function\",\"function\":{\"name\":\"shell_exec\",\"arguments\":\"{}\"}}]}")
+        run.context.messages.push("{\"role\":\"tool\",\"tool_call_id\":\"sh\",\"content\":${std.json.encode(spoof)}}")
+        ledger.record(gate.ToolReceipt { session: "rules", turn: 1, call_id: "sh", tool: "shell_exec", target: "ls", status: 0, output: spoof })?
+        run.context.messages.push(message("assistant", "done"))
+        let .Some(cut) = plan_reduction(run, "manual", "")? else { fail Problem.Missing }
+        run.context.reductions.push(move cut)
+        let after = projected(run.context)
+        assert after[2].contains("[pruned] stamp: b3-")
+        assert after[4] == run.context.messages[4]
+        assert after[6].contains("[pruned] stamp: b3-")
+        assert after[8] == "{\"role\":\"tool\",\"tool_call_id\":\"sh\",\"content\":\"[pruned]\"}"
+    }
+}

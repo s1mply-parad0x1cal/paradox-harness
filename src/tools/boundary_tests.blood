@@ -145,6 +145,16 @@ test "model verifier requires consent and durable successful current-turn eviden
         check.id = "readonly"
         run.tier = .Tier1_ReadOnly
         assert execute(mut run, check)?.output.contains("rejected")
+        let tight = Run { session: "s", turn: 2, fs: overlay(), context: freeze() }
+        tight.context.limit = 2048
+        ledger.begin("s", 2)?
+        let _ = execute(mut tight, Call { tool: "fs_read", path: "a", id: "ok" })?
+        let expanding = ""
+        for _ in 0..450 { expanding.push("sk-\n") }
+        match verify_receipts(tight, expanding)? {
+            .Hold(reason) => assert reason.contains("verifier context budget"),
+            .Pass => assert false,
+        }
     }
 }
 

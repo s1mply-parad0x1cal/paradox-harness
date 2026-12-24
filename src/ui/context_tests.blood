@@ -1,0 +1,120 @@
+namespace pdxh
+
+test "PTY context preview is read only and manual compaction changes only the next projection" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.write_text("${tmp.path()}/a", "original tool evidence stays in the ledger")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let opts = pty.SpawnOptions { cwd: tmp.path(), env: .Clear([("PDXH_ENGINE_PORT", "$port"), ("PDXH_MAX_TOKENS","600")]) }
+        let p = pty.Pty.spawn(std.sys.Fs.resolve("pdxh")?, ["chat", "q", "inspect"], opts)?
+        defer dispose_pty(move p)
+        serve_catalog(listener, "{\"data\":[{\"id\":\"q\",\"context_length\":65536}]}")?
+        let body = ""
+        let args = std.json.encode("{\"path\":\"a\"}")
+        let event = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"foo\",\"function\":{\"name\":\"fs_read\",\"arguments\":$args}}]}}]}\n\ndata: [DONE]\n\n"
+        let fd = fixture_request(listener, mut body, event)?
+        defer std.sys.Net.close_quiet(move fd)
+        assert body.contains("\"max_tokens\":600")
+        let usage = "data: {\"choices\":[{\"delta\":{\"content\":\"finished\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":900,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":712}}}\n\ndata: [DONE]\n\n"
+        let second = fixture_request(listener, mut body, usage)?
+        defer std.sys.Net.close_quiet(move second)
+        assert body.contains("original tool evidence")
+        let _ = until(mut p, "finished")?
+        p.write_all("/budget\r")?
+        let _ = until(mut p,"worker 65536")?
+        p.write_all("/stats\r")?
+        let _ = until(mut p,"cached 712")?
+        p.write_all("/context\r")?
+        let _ = until(mut p,"Local estimates")?
+        p.write_all("/compact preview\r")?
+        let _ = until(mut p,"fs_read foo")?
+        p.write_all("/context history\r")?
+        let _ = until(mut p,"No compaction checkpoints")?
+        p.write_all("/compact\r")?
+        let _ = until(mut p,"Compacted")?
+        p.write_all("/clear\r/context history\r")?
+        let _ = until(mut p,"T1 manual")?
+        p.write_all("continue\r")?
+        let third = fixture_request(listener, mut body, fixture_answer())?
+        defer std.sys.Net.close_quiet(move third)
+        assert body.contains("[pruned]") && !body.contains("original tool evidence")
+        let _ = until(mut p,"finished")?
+        leave_session(mut p)?
+    }
+}
+
+test "PTY exhausted prompt never sends a completion and leaves the next turn usable" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.Fs.make_dir_all("${tmp.path()}/skills/big")?
+        let big_skill = "---\nname: big\ndescription: large\n---\n"
+        for _ in 0..700 { big_skill.push("0123456789") }
+        std.sys.write_text("${tmp.path()}/skills/big/SKILL.md", big_skill)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let opts = pty.SpawnOptions { cwd: tmp.path(), env: .Clear([("PDXH_ENGINE_PORT", "$port"), ("PDXH_CONTEXT_LIMIT","4096")]) }
+        let huge = ""
+        for _ in 0..700 { huge.push("1234567890") }
+        let p = pty.Pty.spawn(std.sys.Fs.resolve("pdxh")?, ["chat", "q", move huge], opts)?
+        defer dispose_pty(move p)
+        serve_catalog(listener, "{\"data\":[{\"id\":\"q\",\"context_length\":32768}]}")?
+        let _ = until(mut p,"Prompt exceeds context budget")?
+        p.write_all("/skill big\r")?
+        let _ = until(mut p,"Skill exceeds context budget")?
+        p.write_all("small\r")?
+        let body = ""
+        let fd = fixture_request(listener, mut body, fixture_answer())?
+        defer std.sys.Net.close_quiet(move fd)
+        assert body.contains("small") && !body.contains("1234567890")
+        let _ = until(mut p,"finished")?
+        leave_session(mut p)?
+    }
+}
+
+test "PTY plain chat retries transient model probe failure and supports turn-targeted undo" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let target = "${tmp.path()}/fixture.txt"
+        std.sys.write_text(target, "red")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let opts = pty.SpawnOptions { cwd: tmp.path(), env: .Clear([("PDXH_ENGINE_PORT", "$port")]) }
+        let p = pty.Pty.spawn(std.sys.Fs.resolve("pdxh")?, ["--plain", "chat", "q", "edit"], opts)?
+        defer dispose_pty(move p)
+        if !test_ready(listener) { fail std.sys.io(.TimedOut, "first probe") }
+        {
+            let fail_probe = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move fail_probe)
+            let probe_req = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv(fail_probe, mut probe_req)?
+            std.sys.Net.send(fail_probe, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+        }
+        let body = ""
+        let first = fixture_request(listener, mut body, write_event("w1", "green"))?
+        defer std.sys.Net.close_quiet(move first)
+        let _ = until(mut p, "[once/scope/reject]")?
+        p.write_all("once\r")?
+        let done1 = fixture_request(listener, mut body, fixture_answer())?
+        defer std.sys.Net.close_quiet(move done1)
+        let _ = until(mut p, "pdxh>")?
+        assert std.sys.Fs.read_text(target)? == "green"
+        p.write_all("second\r")?
+        serve_catalog(listener, "{\"data\":[{\"id\":\"q\",\"context_length\":16384}]}")?
+        let done2 = fixture_request(listener, mut body, fixture_answer())?
+        defer std.sys.Net.close_quiet(move done2)
+        let _ = until(mut p, "pdxh>")?
+        p.write_all("/undo 0\r")?
+        let _ = until(mut p, "Invalid turn")?
+        p.write_all("/undo 1\r")?
+        let _ = until(mut p, "undo: restored")?
+        assert std.sys.Fs.read_text(target)? == "red"
+        leave_session(mut p)?
+    }
+}

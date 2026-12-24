@@ -163,7 +163,12 @@ still works. An unanswered prompt rejects after 30 seconds.
 | `/think on\|off\|verifier` | Request reasoning for all calls, no calls or just the verifier |
 | `/skill NAME` | Append a discovered skill body without rebuilding the prefix |
 | `/verify [TASK]` | Send one isolated tool-free request with scrubbed evidence and display Pass or Hold |
-| `/compact` | Replace completed tool outputs with markers, preserving call IDs and the frozen prefix |
+| `/context` | Inspect the prompt estimate by category, the reserve and total savings |
+| `/context history` | List compaction checkpoints and the first changed message |
+| `/compact preview` | List eligible tool results and estimated savings without applying changes |
+| `/compact` | Replace eligible outputs with markers in future requests while keeping the transcript |
+| `/budget` | Show the effective worker capacity, generation allowance and pressure thresholds |
+| `/stats` | Inspect the last chat request’s usage, cache hits, time to first delta and decode rate |
 | `/clear` | Clear the display history and retain the conversation |
 | `/help`, `/quit` | List commands or leave the session |
 
@@ -179,6 +184,64 @@ those edits staged. Pending edits block tier changes. Quitting discards
 unflushed changes. Switching to `read` restricts tools within the current
 chat session, which retains its disk ledger. Use the standalone `read`
 mode for an in-memory ledger.
+
+## Context management
+
+On the first submitted prompt, live modes query `/v1/models` on the chosen
+loopback port. For the exact model ID, the smaller of `context_length` and
+`max_model_len` wins, up to 262,144 tokens. New sessions default to 32,768
+when the worker gives no limit. A resumed session retains its last known
+settings until the next probe. The picker, resume and inspection commands
+do not send inference requests.
+
+| Environment setting | Behavior |
+| --- | --- |
+| `PDXH_CONTEXT_LIMIT` | Set a session cap of 2,048–262,144 tokens. A smaller advertised capacity always wins. |
+| `PDXH_MAX_TOKENS` | Request 64–16,384 output tokens including reasoning. Defaults to 1,024 or 2,048 with `/think on`. |
+| `PDXH_CONTEXT_PRESSURE` | Three increasing integer percentages from 10 through 100, default `70,85,95` for warning, automatic compaction and request ceiling. |
+
+The status bar shows the estimated input size and input occupancy percentage.
+Pressure also counts a follow-up reserve (one sixteenth of capacity, at most
+512 tokens) and planned generation (up to a quarter of capacity for this
+calculation). Generation shrinks to fit the ceiling. If fewer than 64 tokens
+remain for output, the harness stops before sending the request. In chat,
+shorten the prompt, use `/compact`, or start a new session. A stopped tool
+round keeps its receipts. Review `/diff` before continuing.
+
+The worker reports counts after generation via streaming usage frames.
+An unchanged request prefix uses the measured prompt count plus estimates
+for new messages. Across compactions before the next usage frame, accounting
+retains that anchor minus conservative reduction credit bounded to the frozen
+prefix floor. After a thinking-policy change or without worker usage, it
+falls back to a weighted UTF-8 byte estimate that includes schemas and
+message framing. This estimate can differ from the model tokenizer.
+Category totals and compaction savings are always local estimates. Cache
+hits come from the worker; single-checkpoint workers reset `cached_tokens`
+to `0` on the first request after prompt shrinkage or an isolated `/verify`
+request. First-delta and decode timings are measured at the client. Missing
+counts and server prefill speed show as unknown.
+
+### What compaction keeps
+
+Compaction requires a completed turn and a successful, matching receipt.
+It keeps user and steering messages, assistant calls, tool IDs, file stamps,
+skills, nested rules, unsuccessful results and pending work. Compacted file
+markers retain their historical stamp text, while `/undo` invalidates
+rolled-back receipts in the ledger. Automatic compaction looks for the
+shortest suffix that can bring pressure back toward the warning threshold. Within that suffix it favors duplicate
+reads, searches, shell results and superseded diffs. Manual compaction
+considers all eligible history. A model request to prune an ambiguous
+call ID is declined. The frozen system text and tool schemas never change.
+Cache reuse beyond the earliest changed message depends on the worker.
+
+The version 2 SQLite chat snapshot atomically stores the full conversation
+and a list of projection checkpoints with policy version, receipt keys,
+omitted message offsets, original message count, estimated before/after
+counts and BLAKE3 checksums. All other offsets are retained. Resume and
+fork validate and reproduce the projection. A fork inherits no authority
+over parent receipts. Exports still use the scrubbed durable transcript.
+Version 1 sessions upgrade on save. Content already pruned by an older
+release cannot be recovered. Compaction saves request space, not disk space.
 
 ## Session history and resume
 

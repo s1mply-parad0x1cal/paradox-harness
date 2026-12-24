@@ -1,0 +1,58 @@
+namespace pdxh
+
+@derive(Copy, Eq, Hash)
+priv struct WindowState {
+    complete: bool, protected: bool, status: i64, used: u64,
+    reduced: bool = false, checked: bool = false, output: u64 = 0,
+}
+
+@derive(Copy)
+priv struct WindowModel {}
+
+impl verify.Model<WindowState, u8> for WindowModel {
+    fn init(m: Self, mut out: Vec<WindowState>) {
+        let _ = m
+        for complete in [false,true] {
+            for protected in [false,true] {
+                for status in [0i64,1,100,101,102,202] {
+                    for used in [0u64,2500,3570,3571,3891,4096,4500] {
+                        out.push(WindowState { complete, protected, status, used })
+                    }
+                }
+            }
+        }
+    }
+    fn actions(m: Self, s: WindowState, mut out: Vec<u8>) {
+        let _ = m
+        if !s.checked {
+            if !s.reduced { out.push(0) }
+            out.push(1)
+        }
+    }
+    fn step(m: Self, s: WindowState, a: u8) -> Option<WindowState> {
+        let _ = m
+        if a == 0 && !s.reduced && s.used >= 500 && eligible(s.complete, s.status, s.protected) {
+            return .Some(WindowState { reduced: true, used: s.used-500, ..s })
+        }
+        if a == 1 {
+            let c = Context { prefix: "", tools: "[]", limit: 4096 }
+            return .Some(WindowState { checked: true, output: output_budget(c, s.used), ..s })
+        }
+        .None
+    }
+    fn check(m: Self, s: WindowState, mut broken: Vec<verify.FailureId>) {
+        let _ = m
+        if s.reduced && (!s.complete || s.protected || s.status != 0) {
+            broken.push(verify.FailureId.invariant("retention", .Custom("protected evidence lost")))
+        }
+        if s.checked && s.output != 0 && (s.output < 64 || s.output > 1024 || s.used+s.output+256 > 3891) {
+            broken.push(verify.FailureId.invariant("capacity", .Custom("reserve lost")))
+        }
+    }
+}
+
+test "bounded compaction and generation transitions preserve evidence and follow-up reserve" {
+    let spec = verify.spec<WindowModel, WindowState, u8>(WindowModel {})
+    let space = spec.explore(.{ name: "pdxh.context" })
+    assert space.is_exhausted() && space.states_len() > 336
+}

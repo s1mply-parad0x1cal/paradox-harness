@@ -14,21 +14,28 @@ test "checkpoints keep frozen context, skills and compacted tools without runtim
         std.sys.write_text("skills/dev/SKILL.md", "---\nname: dev\ndescription: Debug\n---\nTest")?
         let target = Model { id: "local", port: 8123 }
         let run = saved_run("one")
+        run.prompts.push(0)
         run.context.seen.push("src/AGENTS.md")
         run.context.thinking = "verifier"
         run.tier = .Tier3_HostPrivileged
         run.scopes.push("NEVER_RESTORE")
         ledger.checkpoint(run, target, true)?
         run.context.messages.push("{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"k\",\"type\":\"function\",\"function\":{\"name\":\"fs_read\",\"arguments\":\"{}\"}}]}")
-        run.context.messages.push("{\"role\":\"tool\",\"tool_call_id\":\"k\",\"content\":\"evidence\"}")
-        assert prune_outputs(mut run.context) == 1
+        let output = "durable file evidence"
+        run.context.messages.push("{\"role\":\"tool\",\"tool_call_id\":\"k\",\"content\":\"$output\"}")
+        run.context.messages.push(message("assistant", "finished"))
+        ledger.record(gate.ToolReceipt { session: "one", turn: 1, call_id: "k", tool: "fs_read",
+            target: "src/a", status: 0, output })?
+        let .Some(cut) = plan_reduction(run, "manual", "")? else { fail Problem.Missing }
+        run.context.reductions.push(move cut)
         ledger.checkpoint(run, target, false)?
         std.sys.write_text("AGENTS.md", "after")?
         let saved = ledger.restore("one")?
         assert saved.context.prefix != freeze().prefix
         assert request(saved.context, target.id) == request(run.context, target.id)
         assert saved.context.seen == run.context.seen && saved.context.skills.len() == 1
-        assert saved.context.thinking == "verifier" && saved.context.messages[2].contains("[pruned]")
+        assert saved.context.thinking == "verifier" && projected(saved.context)[2].contains("[pruned]")
+        assert saved.context.messages[2].contains("durable file evidence")
         let json = sql.scalar<str>("SELECT snapshot FROM chat_sessions", [])?
         assert !json.contains("NEVER_RESTORE") && !json.contains("HostPrivileged")
     }

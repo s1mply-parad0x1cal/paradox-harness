@@ -27,7 +27,14 @@ priv fn verify_receipts(run: Run, task: str) -> Verdict needs { sql.Db, Verifier
     }
     let text = std.text.join(evidence, "\n")
     if text.len() > 32768 || task.len() > 2048 { return .Hold("evidence or task too large") }
-    Verifier.verify_subagent(scrub(task).trim(), text)
+    let clean = scrub(task).trim()
+    // The isolated verifier has no conversation or tools. Keep room for
+    // its fixed system instruction, JSON framing and completion allowance.
+    let allowance = if run.context.thinking == "on" || run.context.thinking == "verifier" { 1792u64 } else { 768u64 }
+    if token_cost(std.json.encode(text))+token_cost(std.json.encode(clean))+allowance > run.context.limit {
+        return .Hold("evidence exceeds verifier context budget")
+    }
+    Verifier.verify_subagent(clean, text)
 }
 
 // One fresh request, no conversation, tool schemas, executor, or write capabilities.

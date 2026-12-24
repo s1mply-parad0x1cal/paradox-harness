@@ -42,6 +42,7 @@ pub layer Loopback(port: u16): EngineTransport needs {
 } {
     fn chat(body: str) -> Response fails { Error, std.json.Bad } {
         if Monitor.cancelled() { fail .Cancelled }
+        let start = std.sys.Clock.now()
         let req = http.ClientRequest.post("http://127.0.0.1:$port/v1/chat/completions").with_json_body(body)
         req.timeout = http.ClientTimeout { headers_ms: 120000, total_ms: 300000, idle_ms: 60000 }
         let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(8388608) }
@@ -56,6 +57,7 @@ pub layer Loopback(port: u16): EngineTransport needs {
             let .Some(msg) = next else { fail .Incomplete }
             if msg.event != "message" { fail .Invalid }
             let trace = event(mut response, msg.data)?
+            mark_time(mut response, start, std.sys.Clock.now(), trace)
             if !trace.is_empty() { Monitor.trace(trace) }
         }
         move response

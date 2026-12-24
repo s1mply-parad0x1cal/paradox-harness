@@ -127,3 +127,34 @@ test "automatic and fork titles respect the UTF-8 byte limit" {
         assert automatic_title("a${run.title}").len() == 127
     }
 }
+
+test "wire serialization coalesces consecutive user turns and fork drops ephemeral recovery notices" {
+    let empty = Context { prefix: "sys", tools: "[]" }
+    assert (try std.json.Cursor.new(request(empty, "q")).raw()).is_ok()
+    let joined = Context { prefix: "sys", tools: "[]", messages: [message("user", "alpha"), message("user", "beta"), message("assistant", "ok"), message("user", "gamma")] }
+    let wire = request(joined, "q")
+    let msgs = std.json.Cursor.new(wire).field("messages")?
+    assert msgs.index(1)?.str_or("content", "")? == "alpha\n\nbeta"
+    assert msgs.index(2)?.str_or("role", "")? == "assistant"
+    assert msgs.index(3)?.str_or("content", "")? == "gamma"
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        ledger.init()?
+        let run = saved_run("dryparent")
+        run.dry = true
+        run.fs.changed.push(receipt(run, Call { tool: "fs_write", id: "staged" }))
+        ledger.checkpoint(run, Model { id: "local", port: 8123 }, true)?
+        let verified_parent = ledger.verified("dryparent")?
+        let child = ledger.fork_chat(verified_parent, "clean", run)?
+        let copy = ledger.restore(child)?
+        assert copy.version == 2 && !copy.staged && copy.context.messages.len() == 1
+
+        let bad = verified_parent.clone()
+        bad.context.metrics.usage = .Some(engine.Usage { prompt: 300000, generated: 1, cached: .None, reasoning: .None })
+        let payload = std.json.encode(bad)
+        let _ = sql.exec("UPDATE chat_sessions SET snapshot=?,checksum=? WHERE session='dryparent'",
+            [sql.text(payload), sql.text(ledger.digest(std.bytes.of_str(payload)))])?
+        let denied: Option<ChatSnapshot> = try ledger.verified("dryparent")
+        assert denied.is_none()
+    }
+}

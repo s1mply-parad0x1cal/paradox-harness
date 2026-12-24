@@ -1,0 +1,58 @@
+namespace pdxh.engine
+
+@derive(std.Json, Copy)
+pub struct Usage {
+    pub prompt: u64, pub generated: u64, pub cached: Option<u64>, pub reasoning: Option<u64>,
+}
+
+// Counts are authoritative for this request only. Never turn missing details
+// into zero hits or infer server-side timings from the client clock.
+@derive(std.Json)
+pub struct Metrics {
+    pub usage: Option<Usage> = .None, pub first_ns: u64 = 0, pub elapsed_ns: u64 = 0,
+    pub messages: u64 = 0, pub reductions: u64 = 0, pub policy: str = "",
+}
+
+priv fn detail(value: std.json.Cursor, key: str, field: str, bound: u64) -> Option<u64> {
+    let .Ok(obj) = try value.field(key) else { return .None }
+    let n = obj.u64_or(field, std.u64.MAX) ?? std.u64.MAX
+    if n > bound { return .None }
+    .Some(n)
+}
+
+priv fn usage_frame(root: std.json.Cursor) -> Option<Usage> {
+    let .Ok(data) = try root.field("usage") else { return .None }
+    let p = data.u64_or("prompt_tokens", 0) ?? 0
+    let n = data.u64_or("completion_tokens", std.u64.MAX) ?? std.u64.MAX
+    if p == 0 || p > 262144 || n > 262144 { return .None }
+    .Some(Usage { prompt: p, generated: n,
+        cached: detail(data, "prompt_tokens_details", "cached_tokens", p),
+        reasoning: detail(data, "completion_tokens_details", "reasoning_tokens", n) })
+}
+
+pub fn mark_time(mut r: Response, start: u64, now: u64, trace: str) {
+    if now <= start { return }
+    if r.metrics.first_ns == 0 && (!trace.is_empty() || !r.answer.is_empty() || !r.calls.is_empty()) {
+        r.metrics.first_ns = now-start
+    }
+    if r.done { r.metrics.elapsed_ns = now-start }
+}
+
+priv fn count_text(value: Option<u64>) -> str {
+    if value is .Some(n) { return "$n" }
+    "unknown"
+}
+
+pub fn stats(m: Metrics) -> str {
+    let first = if m.first_ns > 0 { "${m.first_ns/1000000} ms" } else { "unknown" }
+    let elapsed = if m.elapsed_ns > 0 { "${m.elapsed_ns/1000000} ms" } else { "unknown" }
+    let out = "Last chat request · first delta $first · total $elapsed\n"
+    if m.usage is .Some(u) {
+        out.push("prompt ${u.prompt} · generated ${u.generated} · cached ${count_text(u.cached)} · reasoning ${count_text(u.reasoning)}")
+        if m.first_ns > 0 && m.elapsed_ns > m.first_ns && u.generated > 1 {
+            out.push("\nObserved decode ~${(u.generated-1)*1000000000/(m.elapsed_ns-m.first_ns)} tok/s")
+        } else { out.push("\nDecode rate unknown") }
+    } else { out.push("Token usage and cache hits unknown · decode rate unknown") }
+    out.push(" · server prefill rate unknown")
+    move out
+}

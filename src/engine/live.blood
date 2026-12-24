@@ -36,21 +36,28 @@ pub layer SmokeApproval: gate.ApprovalGate {
 }
 
 pub fn live(model: str, prompt: str, mode: str)
-    needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env }
+    needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
+        http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
     fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
     let smoke = mode == "smoke"
     let tier = if mode == "read" { gate.Tier.Tier1_ReadOnly }
         else if mode == "host" { gate.Tier.Tier3_HostPrivileged } else { gate.Tier.Tier2_WorkspaceWrite }
     let session = std.sys.Env.var("PDXH_WORKTREE_SESSION") ?? "s${std.sys.Clock.now()}"
     let run = Run { session: session.clone(), turn: 0, tier, dry: mode == "dry", smoke, fs: overlay(), context: freeze() }
+    configure_budget(mut run.context)?
+    let port = engine_port(std.sys.Env.var("PDXH_ENGINE_PORT"))?
     std.sys.Stdio.eprintln("session ${terminal.sanitize_visible(session)}")
     let input = prompt.clone()
     loop {
         if !input.is_empty() || mode != "chat" {
+            probe_budget(mut run, Model { id: model.clone(), port })
+            run.prompts.push(run.context.messages.len())
             run.turn += 1
+            run.interrupted = true
             ledger.begin(session, run.turn)?
             run.context.messages.push(message("user", input))
             run_turn(mut run, model, mode)?
+            run.interrupted = false
             if mode != "chat" { return }
         }
         loop {
@@ -65,14 +72,23 @@ pub fn live(model: str, prompt: str, mode: str)
             if buf.len() > 8192 { fail Problem.TooLarge }
             input = buf.to_str()?.trim()
             if input.is_empty() || input == "/quit" { return }
-            if input != "/undo" { break }
-            try { undo_turn(session, run.turn)? } catch {
+            if input != "/undo" && !input.starts_with("/undo ") { break }
+            let arg = input[5..input.len()].trim()
+            let target_turn = if arg.is_empty() { run.turn } else {
+                let parsed = std.num.parse_i64(arg) ?? 0
+                if parsed < 1 || parsed > run.turn {
+                    std.sys.Stdio.eprintln("Invalid turn")
+                    continue
+                }
+                parsed
+            }
+            try { undo_turn(session, target_turn)? } catch {
                 Problem.Missing => { std.sys.Stdio.eprintln("No matching edit"); continue },
                 Problem.Stale | Problem.Conflict => { std.sys.Stdio.eprintln("Workspace conflict"); continue },
                 _ => ?
             }
             std.sys.Stdio.write_out("undo: restored\n")?
-            run.context.messages.push(message("user", "The previous turn was rolled back."))
+            run.context.messages.push(message("user", "Turn $target_turn was rolled back. Read fresh stamps before editing."))
         }
     }
 }
@@ -83,7 +99,11 @@ priv fn run_turn(mut run: Run, model: str, mode: str)
     let smoke = run.smoke
     let session = run.session.clone()
     for i in 0..12 {
-        if estimate(run.context) >= run.context.limit { fail engine.Error.Limit }
+        let _ = auto_compact(mut run)?
+        if output_budget(run.context, estimate(run.context)) == 0 {
+            std.sys.Stdio.eprintln("Context exhausted. Reduce input or start a new session.")
+            fail engine.Error.Limit
+        }
         let response = try { exchange(mut run, model)? } catch {
             engine.Error.Cancelled => {
                 if mode != "chat" || control_file(".pdxh/cancel") { fail engine.Error.Cancelled }
