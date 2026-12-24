@@ -59,6 +59,8 @@ pub layer MuxApprovalGate: ApprovalGate needs {
     }
 }
 
+priv const APPROVAL_TIMEOUT_NS: u64 = 30000000000
+
 pub service ApprovalInput {
     fn poll(fd: i32, writing: bool) -> (bool, Option<Reply>)
 }
@@ -79,8 +81,39 @@ pub layer PeerOnly: ApprovalInput needs { std.sys.Clock } {
     }
 }
 
+// A disconnected peer or interrupted accept has no vote. Keep the listener,
+// nonce and absolute deadline, and return to polling so the keyboard stays live.
+priv fn retry_accept(kind: std.sys.IoKind) -> bool {
+    if kind == .WouldBlock || kind == .TimedOut { return true }
+    if kind is .Other { code } {
+        return code == std.os.EINTR || code == std.os.ECONNABORTED ||
+            code == std.os.ECONNRESET || code == std.os.EPROTO
+    }
+    false
+}
+
+priv fn await_approval(listener: std.os.Fd, uid: u32, request: Request, start: u64) -> Reply
+    needs { ApprovalInput, std.sys.Net, std.sys.Unix, std.sys.Clock } fails { std.sys.IoError } {
+    while std.sys.Clock.now()-start < APPROVAL_TIMEOUT_NS {
+        let (ready, key) = ApprovalInput.poll(listener.borrow().raw_fd(), false)
+        if std.sys.Clock.now()-start >= APPROVAL_TIMEOUT_NS { return .Reject }
+        if key is .Some(answer) { return answer }
+        if !ready { continue }
+        let accepted = try std.sys.Unix.accept(listener)
+        match move accepted {
+            .Ok(fd) => {
+                defer std.sys.Net.close_quiet(move fd)
+                let reply = respond(fd, uid, request, start) ?? Option.None
+                if reply is .Some(answer) { return answer }
+            },
+            .Err(e) => { if !retry_accept(e.kind) { fail e } },
+        }
+    }
+    .Reject
+}
+
 priv fn wait_key(start: u64) -> Reply needs { pdxh.Console, std.sys.Clock } {
-    while std.sys.Clock.now()-start < 30000000000 {
+    while std.sys.Clock.now()-start < APPROVAL_TIMEOUT_NS {
         let _ = pdxh.Console.pump(-1, false, 80)
         if pdxh.Console.decision() is .Some(answer) { return answer }
     }
@@ -112,7 +145,7 @@ priv fn respond(fd: std.os.Fd, uid: u32, request: Request, start: u64) -> Option
     let connected = std.sys.Clock.now()
     while std.sys.Clock.now()-connected < 5000000000 {
         let (ready, key) = ApprovalInput.poll(fd.borrow().raw_fd(), offset < out.len())
-        if std.sys.Clock.now()-start >= 30000000000 { return .Some(.Reject) }
+        if std.sys.Clock.now()-start >= APPROVAL_TIMEOUT_NS { return .Some(.Reject) }
         if key.is_some() { return key }
         if !ready { continue }
         try {

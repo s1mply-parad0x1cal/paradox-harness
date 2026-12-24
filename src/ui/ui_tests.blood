@@ -416,3 +416,60 @@ test "PTY interrupts an approved foreground shell and consumes no stale redirect
         }
     }
 }
+
+test "PTY dry diff separates committed and staged changes and approves only the overlay" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        for target in ["fixture.txt", "second.txt"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close(move tmp)?
+            let path = "${tmp.path()}/fixture.txt"
+            std.sys.write_text(path, "red")?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let opts = pty.SpawnOptions { cwd: tmp.path(), env: .Clear([("PDXH_ENGINE_PORT", "$port")]),
+                size: pty.WinSize { rows: 52, cols: 110, xpixel: 0, ypixel: 0 } }
+            let p = pty.Pty.spawn(std.sys.Fs.resolve("pdxh")?, ["chat", "offline"], opts)?
+            defer dispose_pty(move p)
+            let _ = until(mut p, "Z0#")?
+            p.write_all("/tier dry\r")?
+            let _ = until(mut p, "Tier dry")?
+            let body = ""
+            for value in ["green", "blue"] {
+                let file = if value == "green" { "fixture.txt" } else { target }
+                let event = std.text.replace(write_event(value, value), "fixture.txt", file)
+                p.write_all("/clear\rwrite $value\r")?
+                let fd = fixture_request(listener, mut body, event)?
+                defer std.sys.Net.close_quiet(move fd)
+                let reply = fixture_request(listener, mut body, fixture_answer())?
+                defer std.sys.Net.close_quiet(move reply)
+                let _ = until(mut p, "finished")?
+                p.write_all("/clear\r/diff\r")?
+                let screen = until(mut p, "Approve?")?
+                assert screen.contains("Staged changes") && screen.contains("\"flush $file\"")
+                if value == "green" {
+                    assert !screen.contains("Committed changes") && std.sys.Fs.read_text(path)? == "red"
+                    p.write_all("y")?
+                    let _ = until(mut p, "Staged edits committed")?
+                } else {
+                    let sections = screen.split("Staged changes")
+                    assert sections[0].contains("Committed changes") && sections[0].contains("-1 red")
+                    assert sections[0].contains("+1 green") && sections[1].contains("+1 blue")
+                    if target == "fixture.txt" { assert sections[1].contains("-1 green") }
+                    else { assert !screen.contains("\"flush fixture.txt\"") }
+                    p.write_all("n")?
+                    let _ = until(mut p, "Rejected")?
+                }
+                assert std.sys.Fs.read_text(path)? == "green"
+            }
+            p.write_all("/discard\r")?
+            let _ = until(mut p, "Discarded staged edits")?
+            p.write_all("/clear\r/diff\r/tier chat\r")?
+            let final = until(mut p, "Tier chat")?
+            assert final.contains("Committed changes") && final.contains("+1 green")
+            assert !final.contains("Staged changes") && !final.contains("Approve?")
+            assert !std.sys.Fs.exists("${tmp.path()}/second.txt")?
+            leave_session(mut p)?
+        }
+    }
+}

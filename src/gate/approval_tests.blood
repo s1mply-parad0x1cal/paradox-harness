@@ -1,0 +1,77 @@
+namespace pdxh.gate
+
+// PeerOnly advances the simulated clock once per poll. Leave the real peer
+// queued through two failed accepts, then let the live Unix provider handle it.
+priv layer AcceptFault(code: i32): std.sys.Unix needs { std.sys.Unix, std.sim.ClockCtrl } {
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        if std.sim.ClockCtrl.sleeps() <= 2 { fail std.sys.io_of(code, "accept") }
+        std.sys.Unix.accept(listener)?
+    }
+    ..
+}
+
+test "Unix approval retries transient accepts and serves the same nonce" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = "${tmp.path()}/approve.sock"
+        let listener = std.sys.Unix.listen(path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let uid = std.os.current_euid() ?? 0
+        for code in [std.os.EINTR, std.os.ECONNABORTED, std.os.ECONNRESET, std.os.EPROTO, std.os.EAGAIN, std.os.ETIMEDOUT] {
+            let client = std.sys.Unix.connect(path)?
+            defer std.sys.Net.close_quiet(move client)
+            let request = Request { session: "s", turn: 1, call_id: "a", scope: "test", nonce: "nonce-$code" }
+            std.sys.Net.send(client, "{\"decision\":\"allow_once\",\"nonce\":\"nonce-$code\"}\n")?
+            provide { std.sim.SimClockStore(), std.sim.SimClock, PeerOnly, AcceptFault(code) } {
+                assert await_approval(listener, uid, request, std.sys.Clock.now())? == .AllowOnce
+                assert std.sim.ClockCtrl.sleeps() >= 5
+            }
+            let response = std.bytes.Bytes.new()
+            assert pdxh.test_ready(client) && std.sys.Net.recv(client, mut response)? > 0
+            assert response.to_str()? == "${std.json.encode(request)}\n"
+        }
+    }
+}
+
+priv layer KeyAfterRetry: ApprovalInput needs { std.sys.Clock, std.sim.ClockCtrl } {
+    fn poll(fd: i32, writing: bool) -> (bool, Option<Reply>) {
+        assert fd >= 0 && !writing
+        std.sys.Clock.sleep(std.time.millis(10))
+        if std.sim.ClockCtrl.sleeps() == 2 { return (true, .Some(.AllowOnce)) }
+        (true, .None)
+    }
+}
+
+test "Unix approval polls the keyboard again after an aborted accept" {
+    provide { std.sys.Host } {
+        let (listener, peer) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move listener)
+        defer std.sys.Net.close_quiet(move peer)
+        let request = Request { session: "s", turn: 1, call_id: "a", scope: "test", nonce: "n" }
+        provide { std.sim.SimClockStore(), std.sim.SimClock, KeyAfterRetry, AcceptFault(std.os.ECONNABORTED) } {
+            assert await_approval(listener, 0, request, std.sys.Clock.now())? == .AllowOnce
+            assert std.sim.ClockCtrl.sleeps() == 2
+        }
+    }
+}
+
+test "Unix approval retains the deadline on transient errors and stops on fatal errors" {
+    provide { std.sys.Host } {
+        let (listener, peer) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move listener)
+        defer std.sys.Net.close_quiet(move peer)
+        let request = Request { session: "s", turn: 1, call_id: "a", scope: "test", nonce: "n" }
+        provide { std.sim.SimClockStore(), std.sim.SimClock, PeerOnly, AcceptFault(std.os.ECONNABORTED) } {
+            let start = std.sys.Clock.now()
+            std.sim.ClockCtrl.advance(29980000000)
+            assert await_approval(listener, 0, request, start)? == .Reject
+            assert std.sim.ClockCtrl.sleeps() == 2
+        }
+        provide { std.sim.SimClockStore(), std.sim.SimClock, PeerOnly, AcceptFault(std.os.EBADF) } {
+            let result = try await_approval(listener, 0, request, std.sys.Clock.now())
+            assert result.is_err() && std.sim.ClockCtrl.sleeps() == 1
+        }
+    }
+}

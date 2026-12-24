@@ -7,15 +7,9 @@ priv fn update_bar(run: Run) needs { Console, sql.Db } fails { sql.Error } {
     Console.status(tier, run.turn, estimate(run.context), count)
 }
 
-priv fn session_diff(run: Run) needs { sql.Db, Console } fails { sql.Error } {
-    let rows: Vec<ledger.Image> = []
-    if run.dry {
-        // Old staged receipts are audit evidence, never a live overlay.
-        for receipt in run.fs.changed { rows.push(ledger.staged(receipt)?) }
-    } else {
-        rows = sql.query_as<ledger.Image>("SELECT u.call_id,u.path,u.existed,u.original,u.expected FROM undo_blobs u JOIN tool_receipts r ON r.session=u.session AND r.turn=u.turn AND r.call_id=u.call_id AND r.target=u.path WHERE u.session=? AND r.status=0 ORDER BY u.seq",
-            [sql.text(run.session)])?
-    }
+priv fn committed_changes(session: str) -> Vec<ledger.Image> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<ledger.Image>("SELECT u.call_id,u.path,u.existed,u.original,u.expected FROM undo_blobs u JOIN tool_receipts r ON r.session=u.session AND r.turn=u.turn AND r.call_id=u.call_id AND r.target=u.path WHERE u.session=? AND r.status=0 ORDER BY u.seq",
+        [sql.text(session)])?
     let net: Vec<ledger.Image> = []
     for row in rows {
         let found = for i in 0..net.len() {
@@ -26,9 +20,14 @@ priv fn session_diff(run: Run) needs { sql.Db, Console } fails { sql.Error } {
         } else { false }
         if !found { net.push(row.clone()) }
     }
+    move net
+}
+
+priv fn show_changes(images: Vec<ledger.Image>, heading: str) -> bool needs { Console } {
     let any = false
-    for img in net {
+    for img in images {
         if img.existed && img.expected == img.original { continue }
+        if !any && !heading.is_empty() { Console.say(heading) }
         let before = std.text.from_utf8_slice(img.original) ?? ""
         let after = std.text.from_utf8_slice(img.expected) ?? ""
         let name = if img.existed { img.path.clone() } else { "/dev/null" }
@@ -36,7 +35,19 @@ priv fn session_diff(run: Run) needs { sql.Db, Console } fails { sql.Error } {
         Console.say(numbered(delta, before))
         any = true
     }
-    if !any { Console.say("No changes") }
+    any
+}
+
+priv fn session_diff(run: Run) needs { sql.Db, Console } fails { sql.Error } {
+    let committed = show_changes(committed_changes(run.session)?, if run.dry { "Committed changes" } else { "" })
+    let staged: Vec<ledger.Image> = []
+    if run.dry {
+        // Keep the disk-to-overlay diff separate even for a previously committed
+        // path. Historical staged receipts do not belong to the live overlay.
+        for receipt in run.fs.changed { staged.push(ledger.staged(receipt)?) }
+    }
+    let pending = show_changes(staged, "Staged changes")
+    if !committed && !pending { Console.say("No changes") }
 }
 
 priv fn prune_outputs(mut context: Context) -> u64 {

@@ -104,7 +104,8 @@ in a newline-terminated reply, for example
 `{"decision":"allow_once","nonce":"<received nonce>"}`. Other decisions
 are `allow_scope` and `reject`. The same-UID listener allows five seconds
 per peer and 30 seconds overall. Malformed and mismatched replies are
-ignored. A stale socket is reclaimed under the workspace lock.
+ignored. Transient accept errors keep the same prompt and nonce without
+extending the deadline. A stale socket is reclaimed under the workspace lock.
 
 Set `PDXH_VERBOSE=1` for live reasoning on stderr in line mode. Previous reasoning is
 excluded from subsequent requests. The Qwen 9B profile disables thinking.
@@ -156,7 +157,7 @@ still works. An unanswered prompt rejects after 30 seconds.
 | `/new` | Start an empty chat with the same model and a newly assembled prefix |
 | `/model` | Reopen the picker and change the workspace default. Esc returns to the current session |
 | `/undo [turn]` | Reverse the specified turn or the current turn after checking the committed bytes |
-| `/diff` | Show net committed changes. In dry mode review staged files and approve or reject flushing them |
+| `/diff` | Show net committed changes and, in dry mode, a separate staged diff. Approve or reject only the staged edits |
 | `/discard` | Drop remaining dry-mode edits without changing already published files |
 | `/tier read\|dry\|chat\|host` | Change permissions and clear remembered approvals. Host auto-approves writes and sandboxed commands |
 | `/think on\|off\|verifier` | Request reasoning for all calls, no calls or just the verifier |
@@ -171,10 +172,13 @@ queued prompts, approval scopes and host privileges stay behind. Read-only
 and dry restrictions carry over. Review pending edits before switching.
 
 Dry mode disables shell execution and keeps staged bytes in memory until
-`/diff` succeeds. Rejecting the flush leaves them staged. Pending edits
-block tier changes. Quitting discards unflushed changes. Switching to
-`read` restricts tools within the current chat session, which retains its
-disk ledger. Use the standalone `read` mode for an in-memory ledger.
+`/diff` succeeds. If you stage another edit to a committed file, the
+committed section shows the session's changes on disk and the staged
+section shows what the flush would change. Rejecting the flush leaves
+those edits staged. Pending edits block tier changes. Quitting discards
+unflushed changes. Switching to `read` restricts tools within the current
+chat session, which retains its disk ledger. Use the standalone `read`
+mode for an in-memory ledger.
 
 ## Session history and resume
 

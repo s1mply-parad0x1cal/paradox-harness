@@ -111,22 +111,7 @@ priv fn socket_prompt(input: Request, start: u64) -> Reply
     }
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
-    while std.sys.Clock.now()-start < 30000000000 {
-        let (ready, key) = ApprovalInput.poll(listener.borrow().raw_fd(), false)
-        if std.sys.Clock.now()-start >= 30000000000 { return .Reject }
-        if key is .Some(answer) { return answer }
-        if !ready { continue }
-        let accepted = try std.sys.Unix.accept(listener)
-        match move accepted {
-            .Ok(fd) => {
-                defer std.sys.Net.close_quiet(move fd)
-                let reply = respond(fd, uid, request, start) ?? Option.None
-                if reply is .Some(answer) { return answer }
-            },
-            .Err(e) => { if e.kind != .WouldBlock { fail e } },
-        }
-    }
-    .Reject
+    await_approval(listener, uid, request, start)?
 }
 
 pub layer SocketApprovalGate: ApprovalGate needs { std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Random } {
