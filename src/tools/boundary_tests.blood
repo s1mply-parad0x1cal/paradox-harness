@@ -1,0 +1,191 @@
+namespace pdxh
+
+test "PEM redaction precedes ranges, regex search, spill and cross-session access" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+        ledger.init()?
+        ledger.begin("first", 1)?
+        let run = Run { session: "first", turn: 1, fs: overlay(), context: freeze() }
+        let text = "-----BEGIN OPENSSH PRIVATE KEY-----\nopaque-material\n-----END OPENSSH PRIVATE KEY-----\n"
+        for _ in 0..1000 { text.push("line 123456789\n") }
+        std.sys.write_text("notes", text)?
+        let all = execute(mut run, Call { id: "full", tool: "fs_read", path: "notes" })?
+        let path = scratch_path(all)
+        assert all.output.contains(path) && !std.sys.Fs.read_text(path)?.contains("opaque-material")
+        assert !code_search(run.fs, "opaque-material")?.contains("opaque-material")
+        let part = execute(mut run, Call { id: "part", tool: "fs_read", path: "notes", first: 2, last: 2 })?
+        assert part.output.contains("2: [redacted]")
+        let slice = execute(mut run, Call { id: "slice", tool: "fs_read", path: path.clone(), first: 3, last: 3 })?
+        assert slice.status == 0 && slice.output.contains("[redacted]") && !slice.output.contains("opaque-material")
+        run.turn = 2
+        ledger.begin("first", 2)?
+        let again = execute(mut run, Call { id: "full", tool: "fs_read", path: "notes" })?
+        assert scratch_path(again) != path
+        run.session = "second"
+        ledger.begin("second", 2)?
+        assert execute(mut run, Call { id: "cross", tool: "fs_read", path })?.status == 1
+    }
+}
+
+test "headless denies Tier 2 edits and creates regardless of interface" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+        ledger.init()?
+        std.sys.write_text("a", "before")?
+        for id in ["plain", "tui"] {
+            ledger.begin(id, 1)?
+            let run = Run { session: id.clone(), turn: 1, interactive: id == "tui", fs: overlay(), context: freeze() }
+            let _ = execute(mut run, Call { tool: "fs_read", path: "a", id: "read" })?
+            let edit = Call { tool: "fs_edit", id: "edit", path: "a", tag: stamp("before"), old: "before", content: "after" }
+            assert execute(mut run, edit)?.status == 1
+            assert execute(mut run, Call { tool: "fs_write", id: "new", path: "Makefile", content: "x" })?.status == 1
+            assert execute(mut run, Call { tool: "fs_write", id: "replace", path: "a", content: "y" })?.status == 1
+            assert run.fs.changed.is_empty() && ledger.committed(id, 1)?.is_empty()
+        }
+        assert std.sys.Fs.read_text("a")? == "before" && !std.sys.Fs.exists("Makefile")?
+    }
+}
+
+priv layer RaceApproval: gate.ApprovalGate needs { std.sys.Fs } {
+    fn ask(request: gate.Request) -> gate.Reply {
+        assert request.scope == "fs_write a"
+        let _ = (try std.sys.write_text("a", "other")).is_ok()
+        .AllowOnce
+    }
+}
+
+priv layer FailSecond: Changes needs { std.sys.Fs } {
+    fn apply(image: ledger.Image, undo: bool) -> Publication fails { Problem, std.sys.IoError } {
+        assert !undo
+        if image.path == "b" {
+            std.sys.write_text("b", "external")?
+            fail .Stale
+        }
+        std.sys.Fs.write(image.path, image.expected)?
+        .Durable
+    }
+}
+
+test "race during approval cannot wedge live overlay or expose phantom content" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, RaceApproval } {
+        ledger.init()?
+        ledger.begin("s", 1)?
+        std.sys.write_text("a", "before")?
+        let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
+        let blocked: Option<gate.ToolReceipt> = try execute(mut run, Call { tool: "fs_write", id: "write", path: "a", content: "after" })
+        assert blocked.is_none() && run.fs.changed.is_empty()
+        assert read(run.fs, "a")? == "other" && ledger.unresolved()?.is_none()
+    }
+}
+
+test "partial dry flush reconciles a failed write and leaves later items retryable" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, FailSecond, NoShell, DisabledVerifier, Accept } {
+        ledger.init()?
+        ledger.begin("s", 1)?
+        let run = Run { session: "s", turn: 1, dry: true, fs: overlay(), context: freeze() }
+        for path in ["a", "b", "c"] {
+            let r = execute(mut run, Call { tool: "fs_write", id: path.clone(), path: path.clone(), content: "new" })?
+            assert r.status == 100
+        }
+        let failed: Option<()> = try flush(mut run)
+        assert failed.is_none() && ledger.unresolved()?.is_none()
+        assert run.fs.changed.len() == 1 && run.fs.changed[0].target == "c"
+        assert !run.fs.files.exists("a")? && !run.fs.files.exists("b")?
+        assert std.sys.Fs.read_text("a")? == "new" && std.sys.Fs.read_text("b")? == "external"
+        assert sql.scalar<i64>("SELECT count(*) FROM mutation_intents WHERE state='ABORTED'", [])? == 1
+        flush(mut run)?
+        assert std.sys.Fs.read_text("c")? == "new" && run.fs.changed.is_empty()
+    }
+}
+
+test "duplicate tool IDs fail before any batch effect and cannot replay a receipt" {
+    let tape = """
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"dup","function":{"name":"fs_write","arguments":"{\\"path\\":\\"a\\",\\"content\\":\\"1\\"}"}},{"index":1,"id":"dup","function":{"name":"fs_read","arguments":"{\\"path\\":\\"a\\"}"}}]}}]}
+
+data: [DONE]
+"""
+    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept,
+        engine.Silent, engine.Tape("$tape\n\n") } {
+        ledger.init()?
+        ledger.begin("s", 1)?
+        let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
+        let blocked: Option<Option<str>> = try exchange(mut run, "fixture")
+        assert blocked.is_none() && !std.sys.Fs.exists("a")? && !ledger.used("s", 1, "dup")?
+        let _ = execute(mut run, Call { tool: "fs_write", id: "dup", path: "a", content: "first" })?
+        let rejected: Option<gate.ToolReceipt> = try execute(mut run, Call { tool: "harness_ctl", id: "dup", action: "undo_turn" })
+        assert rejected.is_none() && std.sys.Fs.read_text("a")? == "first"
+        assert !valid_id("bad\nid") && !valid_id("bad id") && valid_id("call_0")
+    }
+}
+
+priv layer EvidenceVerifier: Verifier {
+    fn verify_subagent(task: str, evidence: str) -> Verdict {
+        assert task == "[redacted]" && evidence.contains("proof")
+        assert !evidence.contains("not-for-verifier") && !evidence.contains("pruned")
+        .Pass
+    }
+}
+
+test "model verifier requires consent and durable successful current-turn evidence" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, EvidenceVerifier, Accept } {
+        ledger.init()?
+        ledger.begin("s", 1)?
+        let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
+        run.context.messages.push(message("user", "not-for-verifier"))
+        run.context.messages.push(message("tool", "[pruned]"))
+        std.sys.write_text("a", "proof\npassword=not-for-verifier")?
+        let _ = execute(mut run, Call { tool: "fs_read", path: "a", id: "read" })?
+        let check = Call { tool: "harness_ctl", id: "verify", action: "verify_subagent", path: "spoof", name: "password=hidden" }
+        let verified = execute(mut run, check)?
+        assert verified.status == 0 && !verified.target.contains("hidden") && !verified.target.contains("spoof")
+        let _ = execute(mut run, Call { tool: "fs_read", id: "missing", path: "no-file" })?
+        assert verify_receipts(run, "ignored")? is .Hold(_)
+        check.id = "rejected"
+        provide { gate.HeadlessFailClosedGate } {
+            assert execute(mut run, check)?.output.contains("rejected")
+        }
+        check.id = "readonly"
+        run.tier = .Tier1_ReadOnly
+        assert execute(mut run, check)?.output.contains("rejected")
+    }
+}
+
+test "nested rules survive compacting large reads and pinned skills reject changed bytes" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
+        ledger.init()?
+        ledger.begin("s", 1)?
+        std.sys.Fs.make_dir_all("skills/dev")?
+        std.sys.write_text("skills/dev/SKILL.md", "---\nname: dev\ndescription: example\n---\nfrozen")?
+        std.sys.write_text("AGENTS.md", "api_key=private-value\nroot")?
+        let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
+        assert !run.context.prefix.contains("private-value")
+        std.sys.write_text("skills/dev/SKILL.md", "changed")?
+        let blocked: Option<str> = try load_skill(run.context, run.fs, "dev")
+        assert blocked.is_none()
+        std.sys.Fs.create_dir("sub")?
+        std.sys.write_text("sub/AGENTS.md", "NESTED RULE")?
+        let body = ""
+        for _ in 0..1000 { body.push("0123456789\n") }
+        std.sys.write_text("sub/a", body)?
+        let r = execute(mut run, Call { tool: "fs_read", path: "sub/a", id: "read" })?
+        assert r.output.contains("NESTED RULE") && r.output.contains("omitted")
+        assert run.context.seen.len() == 1
+        for name in [".NETRC", "Sub/.Docker/config", ".env.test", "key.PEM", "cert.PFX", ".gitmodules", "id_ed25519"] {
+            assert !relative(name)
+        }
+        assert relative("src/id_map.blood") && relative("keys/id_ed25519.pub")
+    }
+}
+
+test "large scratch reread never spills a second log" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate, SimChanges } {
+        ledger.init()?
+        ledger.begin("s", 1)?
+        let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
+        let data = ""
+        for _ in 0..1024 { data.push("0123456789\n") }
+        std.sys.write_text("notes", data)?
+        let initial = execute(mut run, Call { id: "first", tool: "fs_read", path: "notes" })?
+        let next = execute(mut run, Call { id: "again", tool: "fs_read", path: scratch_path(initial) })?
+        assert next.status == 0 && next.output.contains("omitted")
+        assert std.sys.Fs.list(".pdxh/scratch")?.len() == 1
+    }
+}

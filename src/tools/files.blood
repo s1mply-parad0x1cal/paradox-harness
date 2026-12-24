@@ -3,13 +3,24 @@ namespace pdxh
 @derive(Copy)
 pub enum Problem { Outside, TooLarge, Stale, Ambiguous, Invalid, Denied, Missing, Conflict }
 
+priv fn ssh_key(part: str) -> bool {
+    part == "id_rsa" || part == "id_ed25519" || part == "id_ecdsa" ||
+        part == "id_dsa" || part == "id_xmss" ||
+        part == "id_ed25519_sk" || part == "id_ecdsa_sk"
+}
+
 pub fn relative(path: str) -> bool {
     if path.len() > 1024 || path.contains("\0") || path.contains("\\") { return false }
-    for part in path.split("/") {
+    if terminal.has_term_hazard(path) { return false }
+    for part in std.text.ascii_lower_str(path).split("/") {
         if part == "" || part == "." || part == ".." || part == ".git" || part == ".blood" ||
             part.starts_with(".pdxh") || part == ".toolchain" ||
             part == ".aws" || part == ".codex" || part == ".agents" || part == ".ssh" ||
-            part.starts_with(".env") { return false }
+            part.starts_with(".env") || part == ".gnupg" || part == ".kube" ||
+            part == ".docker" || part == ".npmrc" || part == ".pypirc" || part == ".netrc" ||
+            part == ".git-credentials" || part == ".gitattributes" || part == ".gitmodules" ||
+            part.ends_with(".pem") || part.ends_with(".key") || part.ends_with(".p12") ||
+            part.ends_with(".pfx") || ssh_key(part) { return false }
     }
     !path.is_empty()
 }
@@ -66,7 +77,7 @@ pub fn lines(text: str, first: u64, last: u64) -> str fails { Problem } {
     if first == 0 || (last != 0 && last < first) { fail .Invalid }
     let result = "stamp: ${stamp(text)}\n"
     let n = 0u64
-    for line in text.lines() {
+    for line in scrub(text).lines() {
         n += 1
         if last > 0 && n > last { break }
         if n >= first { result.push("$n: $line\n") }

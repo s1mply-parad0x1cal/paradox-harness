@@ -1,25 +1,39 @@
 namespace pdxh
 
+// Raised failures are definitive refusals before publication. Once a mutation
+// may have happened the provider must return its phase with the original error.
+pub enum Publication { Durable, Published(std.sys.IoError), Uncertain(std.sys.IoError) }
+
+priv fn require_durable(move outcome: Publication) fails { std.sys.IoError } {
+    match move outcome {
+        .Durable => (),
+        .Published(e) => fail e,
+        .Uncertain(e) => fail e,
+    }
+}
+
 // An undo and a forward commit have the same compare-before-mutate contract.
 pub service Changes {
-    fn apply(image: ledger.Image, undo: bool) fails { std.sys.IoError, Problem }
+    fn apply(image: ledger.Image, undo: bool) -> Publication fails { std.sys.IoError, Problem }
 }
 
 pub layer SimChanges: Changes needs { std.sys.Fs } {
-    fn apply(image: ledger.Image, undo: bool) fails { std.sys.IoError, Problem } {
+    fn apply(image: ledger.Image, undo: bool) -> Publication fails { std.sys.IoError, Problem } {
         let exists = inspect(image.path)?
         if exists != (undo || image.existed) { fail .Stale }
         if exists && std.sys.Fs.read(image.path)? != (if undo { image.expected } else { image.original }) {
             fail .Stale
         }
-        if undo && !image.existed { std.sys.Fs.remove(image.path)? }
-        else if undo { std.sys.Fs.write(image.path, image.original)? }
-        else { std.sys.Fs.write(image.path, image.expected)? }
+        let result = if undo && !image.existed { try std.sys.Fs.remove(image.path) }
+            else if undo { try std.sys.Fs.write(image.path, image.original) }
+            else { try std.sys.Fs.write(image.path, image.expected) }
+        if result is .Err(e) { return .Uncertain(move e) }
+        .Durable
     }
 }
 
 pub layer NoChanges: Changes {
-    fn apply(image: ledger.Image, undo: bool) fails { Problem } {
+    fn apply(image: ledger.Image, undo: bool) -> Publication fails { Problem } {
         let _ = image
         let _ = undo
         fail .Denied

@@ -8,7 +8,7 @@ test "split every byte boundary and suppress past reasoning" {
         let two = split(mut state, data[i..data.len()])
         assert "${one.answer}${two.answer}" == "abend"
         assert "${one.trace}${two.trace}" == "privatec"
-        assert !state.thinking
+        assert state.depth == 0
         assert state.pending.is_empty()
     }
 }
@@ -39,5 +39,23 @@ data: [DONE]
     provide { Cancel } {
         let result: Option<Response> = try replay(tape)
         assert result.is_none()
+    }
+}
+
+test "nested trace, repeated call identifiers and filtered SSE finish" {
+    let r = Response {}
+    let frame = """
+{"choices":[{"delta":{"content":"<think><think>a</think>b</think>ok","tool_calls":[{"index":0,"id":"call","function":{"name":"fs_read","arguments":""}}]}}]}
+"""
+    assert event(mut r, frame)? == "ab"
+    assert event(mut r, frame)? == "ab"
+    assert r.answer == "okok" && r.calls[0].id == "call" && r.calls[0].name == "fs_read"
+    let collided: Option<str> = try event(mut r, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"other\"}]}}]}")
+    assert collided.is_none()
+    let filtered: Option<str> = try event(mut r, "{\"choices\":[{\"finish_reason\":\"content_filter\"}]}")
+    assert filtered.is_none()
+    provide { Silent } {
+        let error: Option<Response> = try replay("event: error\ndata: [DONE]\n\n")
+        assert error.is_none()
     }
 }

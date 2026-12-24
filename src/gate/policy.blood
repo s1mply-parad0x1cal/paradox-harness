@@ -17,7 +17,7 @@ pub fn classify(tier: Tier, action: Action) -> Decision {
     match tier {
         .Tier0_PureSim => .Deny,
         .Tier1_ReadOnly => .Deny,
-        .Tier2_WorkspaceWrite => if action == .Write { .Allow } else { .Ask },
+        .Tier2_WorkspaceWrite => .Ask,
         .Tier3_HostPrivileged => .Allow,
     }
 }

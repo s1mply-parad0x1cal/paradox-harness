@@ -38,6 +38,7 @@ test "composer multiline queue history steer and rejection note" {
     keys(mut p, "\x13")
     assert p.stop && p.redirect == p.queue[0]
     p.approval = "pending"
+    p.armed = true
     keys(mut p, "Ntry again\r")
     assert p.decision == .Some(.Reject) && p.redirect == "try again"
 }
@@ -109,6 +110,8 @@ test "plain TTY and redirected stdin use the line interface without ANSI" {
         defer dispose_pty(move p)
         assert !until(mut p, "pdxh>")?.contains("\x1b")
         assert p.line_mode() == .CanonicalEcho
+        p.write_all("/undo\r")?
+        let _ = until(mut p, "No matching edit")?
         p.write_all("/quit\r")?
         for _ in 0..100 {
             if p.try_wait().is_some() { break }
@@ -193,9 +196,11 @@ test "PTY MuxApprovalGate reviews real overwrite by chord then Unix peer" {
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
         let opts = pty.SpawnOptions { cwd: tmp.path(), env: .Clear([("PDXH_ENGINE_PORT", "$port")]) }
-        let uid = std.os.current_euid() ?? 0
-        let socket = "/run/user/$uid/pdxh-approve.sock"
-        assert !std.sys.Fs.exists(socket)?
+        let socket = "${tmp.path()}/.pdxh/approve.sock"
+        std.sys.Fs.create_dir_mode("${tmp.path()}/.pdxh", 448)?
+        let stale = std.sys.Unix.listen(socket, 1)?
+        std.sys.Net.close_quiet(move stale)
+        assert std.sys.Fs.exists(socket)?
         let p = pty.Pty.spawn(std.sys.Fs.resolve("pdxh")?, ["chat", "offline", "initial"], opts)?
         defer dispose_pty(move p)
         let body = ""
@@ -204,14 +209,25 @@ test "PTY MuxApprovalGate reviews real overwrite by chord then Unix peer" {
             defer std.sys.Net.close_quiet(move fd)
             let screen = until(mut p, "Approve?")?
             assert screen.contains("BLAKE3") && screen.contains("+1 $value")
-            if value == "green" { p.write_all("y")? }
+            if value == "green" {
+                let probe = std.sys.Unix.connect(socket)?
+                defer std.sys.Net.close_quiet(move probe)
+                let data = std.bytes.Bytes.new()
+                assert test_ready(probe) && std.sys.Net.recv(probe, mut data)? > 0
+                std.sys.Net.send(probe, "{\"decision\":\"allow_scope\",\"nonce\":\"wrong\"}\n")?
+                std.sys.Clock.sleep(std.time.millis(50))
+                assert std.sys.Fs.read_text(path)? == "red"
+                p.write_all("y")?
+            }
             else {
                 let peer = std.sys.Unix.connect(socket)?
                 defer std.sys.Net.close_quiet(move peer)
                 let buf = std.bytes.Bytes.new()
                 assert test_ready(peer) && std.sys.Net.recv(peer, mut buf)? > 0
-                assert buf.to_str()? == "{\"scope\":\"fs_write fixture.txt\"}\n"
-                std.sys.Net.send(peer, "{\"decision\":\"allow_once\"}\n")?
+                let req = std.json.decode<gate.Request>(buf.to_str()?)?
+                assert req.scope == "fs_write fixture.txt" && req.turn == 2 && req.call_id == "blue"
+                assert req.preview.contains("+1 blue") && req.workspace == tmp.path() && !req.nonce.is_empty()
+                std.sys.Net.send(peer, "{\"decision\":\"allow_once\",\"nonce\":\"${req.nonce}\"}\n")?
             }
             let reply = fixture_request(listener, mut body, fixture_answer())?
             defer std.sys.Net.close_quiet(move reply)
@@ -257,8 +273,7 @@ test "interactive review rejects edits without consent and dry commit retains or
         ledger.begin("t", 2)?
         let rejected: Option<()> = try flush(mut run)
         assert rejected.is_none() && std.sys.Fs.read_text("a")? == "base"
-        run.scopes.push("flush a")
-        flush(mut run)?
+        provide { Accept } { flush(mut run)? }
         assert std.sys.Fs.read_text("a")? == "next"
         assert ledger.committed("t", 2)?.is_empty()
         undo_turn("t", 1)?
@@ -289,5 +304,115 @@ test "PTY shell confirmation queues input during sandbox capture" {
         assert body.contains("exit: 0\\nqueue-ok")
         let _ = until(mut p, "Tier read")?
         p.write_all("/quit\r")?
+    }
+}
+
+test "approval requires a fresh unmodified chord and isolates rejection notes" {
+    let p = sample_panel()
+    p.busy = true
+    p.approval = "approve"
+    keys(mut p, "ys")
+    assert p.decision.is_none()
+    p.armed = true
+    keys(mut p, "\x19\x1by")
+    assert p.decision.is_none()
+    keys(mut p, "\x13")
+    assert p.stop && p.decision == .Some(.Reject)
+    p.decision = .None
+    p.editor.set_text("@draft")
+    p.at = .Some(0)
+    p.choices = ["draft.txt"]
+    keys(mut p, "Nno thanks\r")
+    assert p.redirect == "no thanks" && p.editor.text() == "@draft"
+    assert p.decision == .Some(.Reject)
+}
+
+test "full title editor allows cursor movement and deletion" {
+    let menu = ModelMenu { active: true, question: "New title" }
+    for _ in 0..128 { model_key(mut menu, 'a', 0) }
+    model_key(mut menu, terminal.KEY_LEFT, 0)
+    assert menu.filter.caret() == 127
+    model_key(mut menu, terminal.KEY_DELETE, 0)
+    assert menu.filter.text().len() == 127
+}
+
+test "sessions is empty without initialization and does not need an active writer lock" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, LinuxFs } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let cmd = std.sys.command(bin)
+        cmd.args = ["sessions"]
+        cmd.cwd = tmp.path()
+        cmd.timeout_ns = 3000000000
+        assert std.sys.run_bytes(cmd, 4096)?.status == .Code(0)
+        assert std.sys.Fs.list(tmp.path())?.is_empty()
+        seed_chats(tmp.path())?
+        let p = pty.Pty.spawn(bin, ["chat", "offline"], pty.SpawnOptions { cwd: tmp.path() })?
+        defer dispose_pty(move p)
+        let _ = until(mut p, "Z0#")?
+        let listing = std.sys.run_bytes(cmd, 4096)?
+        assert listing.status == .Code(0) && std.text.from_utf8_slice(listing.stdout)?.contains("alpha")
+        leave_session(mut p)?
+    }
+}
+
+test "line mode sanitizes engine content and verbose reasoning on both descriptors" {
+    let tape = "data: {\"choices\":[{\"delta\":{\"content\":\"<think>\\u001b[31mtrace</think>\\u001b[2Janswer\"}}]}\n\ndata: [DONE]\n\n"
+    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Stdio.Capture, LiveMonitor(true, false),
+        engine.Tape(tape), SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+        ledger.init()?
+        ledger.begin("s", 1)?
+        let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
+        run_turn(mut run, "fixture", "run")?
+        let answer = std.sys.Stdio.Capture.stdout_text()?
+        let trace = std.sys.Stdio.Capture.stderr_text()?
+        assert answer.contains("answer") && !answer.contains("\x1b")
+        assert trace.contains("trace") && !trace.contains("\x1b")
+    }
+}
+
+test "oversized bracketed paste drains without quitting or sending trailing approval keys" {
+    let p = sample_panel()
+    p.approval = "pending"
+    p.armed = true
+    keys(mut p, "\x1b[200~")
+    let block = ""
+    for _ in 0..1024 { block.push("ys") }
+    for _ in 0..40 { keys(mut p, block) }
+    keys(mut p, "\x1b[201~")
+    assert !p.quit && p.decision.is_none() && p.editor.is_empty()
+}
+
+test "PTY interrupts an approved foreground shell and consumes no stale redirect" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let opts = pty.SpawnOptions { cwd: tmp.path(), env: .Clear([("PDXH_ENGINE_PORT", "$port")]) }
+        let p = pty.Pty.spawn(std.sys.Fs.resolve("pdxh")?, ["chat", "offline", "initial"], opts)?
+        defer dispose_pty(move p)
+        let body = ""
+        let args = std.json.encode("{\"command\":\"sleep 20\",\"timeout_ms\":30000}")
+        let event = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"long\",\"function\":{\"name\":\"shell_exec\",\"arguments\":$args}}]}}]}\n\ndata: [DONE]\n\n"
+        let fd = fixture_request(listener, mut body, event)?
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = until(mut p, "Approve?")?
+        p.write_all("y")?
+        std.sys.Clock.sleep(std.time.millis(200))
+        let steer = "${tmp.path()}/.pdxh/steer"
+        std.sys.write_text(steer, "old redirect")?
+        let file = std.sys.Fs.open(steer, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.os.fchmod(file.borrow().raw_fd(), 384)?
+        p.write_all("\x03")?
+        let _ = until(mut p, "Cancelled")?
+        assert !std.sys.Fs.exists(steer)?
+        leave_session(mut p)?
+        provide { sql.sqlite.Open("${tmp.path()}/.pdxh/ledger.db", .{}) } {
+            assert sql.scalar<i64>("SELECT status FROM tool_receipts WHERE call_id='long'", [])? == 130
+        }
     }
 }

@@ -36,7 +36,20 @@ priv fn tick(mut p: Panel, mut host: terminal.Host, fd: i32, writing: bool, dela
         p.dirty = true
     }
     if p.dirty && (delay > 100 || now-p.painted >= 25000000 || !p.approval.is_empty()) {
+        // Drain bytes buffered before the first visible approval. Never
+        // reinterpret a partial escape or paste as a confirmation chord.
+        if !p.approval.is_empty() && !p.armed {
+            for _ in 0..16 {
+                if poll_console(-1, false, 0) <= 0 { break }
+                if (std.sys.Stdio.read_in(mut p.pending) ?? 0) == 0 { p.quit = true; return false }
+                decode_input(mut p, now)
+            }
+            if !p.pending.is_empty() || poll_console(-1, false, 0) != 0 {
+                p.decision = .Some(.Reject)
+            }
+        }
         if !host.write(frame(p)) { p.quit = true; return false }
+        p.armed = !p.approval.is_empty()
         p.dirty = false
         p.painted = now
     }
@@ -44,7 +57,7 @@ priv fn tick(mut p: Panel, mut host: terminal.Host, fd: i32, writing: bool, dela
     let ready = poll_console(fd, writing, wait)
     if ready < 0 { p.quit = true; return false }
     if (ready & 1) != 0 {
-        if (std.sys.Stdio.read_in(mut p.pending) ?? 0) == 0 || p.pending.len() > 65536 {
+        if (std.sys.Stdio.read_in(mut p.pending) ?? 0) == 0 {
             p.quit = true
             return false
         }
@@ -141,7 +154,12 @@ priv fn screen_stream(screen: std.sync.Mutex<Screen>, trace: str, answer: str) {
             let start = pane.panel.thinking.floor_char_boundary(end-4096)
             pane.panel.thinking = pane.panel.thinking[start..end].clone()
         }
-        pane.panel.answer = answer.clone()
+        pane.panel.answer.push(answer)
+        if pane.panel.answer.len() > 16384 {
+            let end = pane.panel.answer.len()
+            let start = pane.panel.answer.floor_char_boundary(end-8192)
+            pane.panel.answer = pane.panel.answer[start..end].clone()
+        }
         pane.panel.dirty = true
     }
 }
@@ -156,6 +174,8 @@ priv fn screen_redirect(screen: std.sync.Mutex<Screen>) -> str {
 
 priv fn screen_confirm(screen: std.sync.Mutex<Screen>, text: str) {
     screen.with { mut pane =>
+        pane.panel.armed = false
+        pane.panel.rejection.clear()
         pane.panel.approval = text.clone()
         pane.panel.note = false
         pane.panel.page = 0

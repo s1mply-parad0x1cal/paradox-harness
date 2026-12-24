@@ -66,7 +66,7 @@ test "WAL distinguishes an empty file from an interrupted undo of its creation" 
                 commit_image(r.session, 1, img, false)?
                 assert std.sys.Fs.read("empty")?.is_empty()
                 ledger.journal(r.session, 1, img, true)?
-                Changes.apply(img, true)?
+                require_durable(Changes.apply(img, true)?)?
             }
             provide { sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
                 open_ledger()?

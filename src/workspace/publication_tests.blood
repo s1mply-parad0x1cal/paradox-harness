@@ -1,0 +1,161 @@
+namespace pdxh
+
+priv layer UnreadableBytes: std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EIO, path)
+    }
+    ..
+}
+
+priv layer LateSyncFailure: Changes needs { std.sys.Fs } {
+    fn apply(image: ledger.Image, undo: bool) -> Publication fails { Problem, std.sys.IoError } {
+        assert !undo
+        std.sys.Fs.write(image.path, image.expected)?
+        .Published(std.sys.io_of(std.os.EIO, image.path))
+    }
+}
+
+test "unreadable publication stays pending until recovery restores undo rights" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, NoShell, DisabledVerifier, Accept } {
+        ledger.init()?
+        ledger.begin("s", 1)?
+        let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
+        provide { UnreadableBytes, LateSyncFailure } {
+            let result: Option<gate.ToolReceipt> = try execute(mut run, Call { id: "late", tool: "fs_write", path: "a", content: "published" })
+            assert result.is_none()
+        }
+        assert std.sys.Fs.read_text("a")? == "published"
+        assert ledger.unresolved()?.is_some() && ledger.committed("s", 1)?.is_empty()
+        assert sql.scalar<i64>("SELECT status FROM tool_receipts", [])? == 100
+        reconcile()?
+        assert ledger.unresolved()?.is_none() && ledger.committed("s", 1)?.len() == 1
+        assert sql.scalar<str>("SELECT state FROM mutation_intents", [])? == "COMMITTED"
+        assert sql.scalar<i64>("SELECT status FROM tool_receipts", [])? == 0
+        provide { SimChanges } { undo_turn("s", 1)? }
+        assert !std.sys.Fs.exists("a")?
+    }
+}
+
+test "stale rejection never grants undo for an identical competing create" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, NoShell, DisabledVerifier, Accept, FailSecond } {
+        ledger.init()?
+        ledger.begin("s", 1)?
+        let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
+        let result: Option<gate.ToolReceipt> = try execute(mut run, Call { id: "race", tool: "fs_write", path: "b", content: "external" })
+        assert result.is_none()
+        assert sql.scalar<str>("SELECT state FROM mutation_intents", [])? == "ABORTED"
+        assert sql.scalar<i64>("SELECT status FROM tool_receipts", [])? == 1
+        assert ledger.committed("s", 1)?.is_empty()
+        provide { SimChanges } {
+            let refused: Option<()> = try undo_turn("s", 1)
+            assert refused.is_none()
+        }
+        assert std.sys.Fs.read_text("b")? == "external"
+    }
+}
+
+priv layer DirectoryDuringApproval: gate.ApprovalGate needs { std.sys.Fs } {
+    fn ask(request: gate.Request) -> gate.Reply {
+        assert request.scope == "fs_write a"
+        assert (try std.sys.Fs.create_dir("a")).is_ok()
+        .AllowOnce
+    }
+}
+
+test "file kind change during approval abandons the unjournaled live receipt" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, DirectoryDuringApproval } {
+        ledger.init()?
+        ledger.begin("s", 1)?
+        let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
+        let r: Option<gate.ToolReceipt> = try execute(mut run, Call { tool: "fs_write", id: "changed", path: "a", content: "new" })
+        assert r.is_none() && run.fs.changed.is_empty()
+        assert sql.scalar<i64>("SELECT count(*) FROM mutation_intents", [])? == 0
+        assert sql.scalar<i64>("SELECT status FROM tool_receipts", [])? == 102
+        assert !run.fs.files.exists("a")? && ledger.committed("s", 1)?.is_empty()
+        assert std.sys.Fs.lstat("a")?.kind == .Dir
+    }
+}
+
+test "post-publication failure with readable new bytes recovers as committed" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, NoShell, DisabledVerifier, Accept, LateSyncFailure } {
+        ledger.init()?
+        ledger.begin("s", 1)?
+        let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
+        let result: Option<gate.ToolReceipt> = try execute(mut run, Call { id: "late", tool: "fs_write", path: "a", content: "published" })
+        assert result.is_none()
+        assert std.sys.Fs.read_text("a")? == "published"
+        assert sql.scalar<str>("SELECT state FROM mutation_intents", [])? == "COMMITTED"
+        assert ledger.committed("s", 1)?.len() == 1
+    }
+}
+
+test "preflight read failure abandons the live receipt and preserves the original file" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
+        ledger.init()?
+        ledger.begin("s", 1)?
+        std.sys.write_text("a", "original")?
+        let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
+        provide { UnreadableBytes } {
+            let r: Option<gate.ToolReceipt> = try execute(mut run, Call { tool: "fs_write", id: "io", path: "a", content: "new" })
+            assert r.is_none()
+        }
+        assert run.fs.changed.is_empty() && !run.fs.files.exists("a")?
+        assert sql.scalar<i64>("SELECT count(*) FROM mutation_intents", [])? == 0
+        assert sql.scalar<i64>("SELECT status FROM tool_receipts", [])? == 102
+        assert std.sys.Fs.read_text("a")? == "original"
+    }
+}
+
+test "native create collision aborts the WAL intent even for identical file contents" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        provide { WorkspaceFs(tmp.path()), WorkspaceChanges(tmp.path()) } {
+            let lock = lock_workspace()?
+            defer std.sys.Fs.close_quiet(move lock)
+            provide { sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
+                open_ledger()?
+                ledger.begin("s", 1)?
+                let r = gate.ToolReceipt { session: "s", turn: 1, call_id: "create", tool: "fs_write", target: "file", status: 100, output: "" }
+                let img = ledger.Image { call_id: "create", path: "file", existed: false, original: [], expected: [65] }
+                ledger.record(r)?
+                ledger.save(r, img)?
+                std.sys.Fs.write("file", img.expected)?
+                let attempt: Option<()> = try commit_image("s", 1, img, false)
+                assert attempt.is_none()
+                reconcile()?
+                assert sql.scalar<str>("SELECT state FROM mutation_intents", [])? == "ABORTED"
+                assert sql.scalar<i64>("SELECT status FROM tool_receipts", [])? == 1
+                let undo: Option<()> = try undo_turn("s", 1)
+                assert undo.is_none() && std.sys.Fs.read("file")? == img.expected
+            }
+        }
+    }
+}
+
+priv layer UnknownWrite: Changes needs { std.sys.Fs } {
+    fn apply(image: ledger.Image, undo: bool) -> Publication fails { std.sys.IoError } {
+        assert !undo
+        std.sys.Fs.write(image.path, image.expected)?
+        .Uncertain(std.sys.io_of(std.os.EIO, image.path))
+    }
+}
+
+test "uncertain publication keeps its receipt pending and blocks a second journal" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, NoShell, DisabledVerifier, Accept, UnknownWrite } {
+        ledger.init()?
+        ledger.begin("s", 1)?
+        let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
+        for path in ["a", "b"] {
+            let call = Call { id: path.clone(), tool: "fs_write", path: path.clone(), content: "new" }
+            let result: Option<gate.ToolReceipt> = try execute(mut run, call)
+            assert result.is_none()
+        }
+        assert std.sys.Fs.read_text("a")? == "new" && !std.sys.Fs.exists("b")?
+        assert ledger.unresolved()?.is_some() && ledger.committed("s", 1)?.is_empty()
+        assert sql.scalar<i64>("SELECT status FROM tool_receipts WHERE call_id='a'", [])? == 100
+        assert sql.scalar<i64>("SELECT status FROM tool_receipts WHERE call_id='b'", [])? == 102
+        reconcile()?
+        assert ledger.committed("s", 1)?.len() == 1
+    }
+}

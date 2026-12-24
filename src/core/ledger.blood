@@ -56,6 +56,13 @@ pub fn save(r: pdxh.gate.ToolReceipt, image: Image) needs { sql.Db } fails { sql
          sql.bool(image.existed), sql.bytes(image.original), sql.bytes(image.expected)])?
 }
 
+// A pending WAL mutation owns its receipt until resolution, including when
+// non-dry execution unwinds after publication or a failed directory sync.
+pub fn abandon(r: pdxh.gate.ToolReceipt) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE tool_receipts SET status=102 WHERE session=? AND turn=? AND call_id=? AND status=100 AND NOT EXISTS(SELECT 1 FROM mutation_intents m WHERE m.state='PENDING' AND m.session=tool_receipts.session AND m.turn=tool_receipts.turn AND m.call_id=tool_receipts.call_id)",
+        [sql.text(r.session), sql.int(r.turn), sql.text(r.call_id)])?
+}
+
 pub fn pending(r: pdxh.gate.ToolReceipt) -> bool needs { sql.Db } fails { sql.Error } {
     let row = sql.query_opt<pdxh.gate.ToolReceipt>(
         "SELECT * FROM tool_receipts WHERE session=? AND turn=? AND call_id=? AND status=100",
@@ -74,9 +81,14 @@ pub fn successful_checks(session: str, turn: i64) -> Vec<pdxh.gate.ToolReceipt> 
         [sql.text(session), sql.int(turn)])?
 }
 
+pub fn used(session: str, turn: i64, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT count(*) FROM tool_receipts WHERE session=? AND turn=? AND call_id=?",
+        [sql.text(session), sql.int(turn), sql.text(id)])? != 0
+}
+
 pub fn observed(r: pdxh.gate.ToolReceipt, tag: str) -> bool needs { sql.Db } fails { sql.Error } {
     let prior = sql.query_opt<pdxh.gate.ToolReceipt>(
-        "SELECT * FROM tool_receipts WHERE session=? AND tool='fs_read' AND target=? AND status=0 ORDER BY rowid DESC LIMIT 1",
+        "SELECT * FROM tool_receipts WHERE session=? AND tool IN ('fs_read','fs_edit','fs_write') AND target=? AND status=0 ORDER BY rowid DESC LIMIT 1",
         [sql.text(r.session), sql.text(r.target)])?
     if prior is .Some(row) { return row.output.starts_with("stamp: $tag\n") }
     false

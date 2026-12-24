@@ -52,7 +52,7 @@ priv fn launch(binary: str, command: str, timeout_ms: u64, background: bool, mod
                 fail error
             },
         }
-        return ShellResult { status: 0, output: "job: $pid" }
+        return ShellResult { status: 202, output: "job: $pid" }
     }
     cmd.timeout_ns = (timeout_ms + 2000) * 1000000
     let out = try { std.sys.run_bytes(cmd, 1048576)? } catch {
@@ -84,6 +84,10 @@ pub layer InteractiveShell: Shell needs { std.sys.Process, std.sys.Env, std.sys.
         let bytes = std.bytes.Bytes.new()
         loop {
             let _ = Console.pump(-1, false, 0)
+            if Console.interrupted() {
+                std.sys.IoChild.abort(move child)
+                return ShellResult { status: 130, output: "cancelled" }
+            }
             if std.sys.Clock.now()-start > (timeout_ms + 2000)*1000000 {
                 std.sys.IoChild.abort(move child)
                 return ShellResult { status: 124, output: "timeout" }

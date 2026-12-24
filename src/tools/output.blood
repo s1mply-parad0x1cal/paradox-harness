@@ -9,7 +9,10 @@ pub fn scrub(text: str) -> str {
         if s.contains("-----begin") && s.contains("private key") { pem = true }
         if pem || s.contains("authorization:") || s.contains("bearer ") || s.contains("password") ||
             s.contains("api_key") || s.contains("api-key") || s.contains("apikey") ||
-            s.contains("token") || s.contains("secret") || s.contains("sk-") ||
+            s.contains("token") ||
+            s.contains("secret") || s.contains("sk-") || s.contains("asia") || s.contains("gho_") ||
+            s.contains("ghs_") || s.contains("ghr_") || s.contains("eyj") || s.contains("aiza") ||
+            s.contains("xox") || s.contains("hf_") || (s.contains("://") && s.contains("@")) ||
             s.contains("ghp_") || s.contains("github_pat_") || s.contains("akia") {
             result.push("[redacted]\n")
         } else { result.push(line); result.push("\n") }
@@ -18,26 +21,50 @@ pub fn scrub(text: str) -> str {
     result
 }
 
-pub fn compact(text: str) -> str {
-    if text.len() <= 8192 { return text.clone() }
-    let left = text.floor_char_boundary(4050)
-    let right = text.floor_char_boundary(text.len() - 4050)
+pub fn compact(text: str) -> str { compact_to(text, 8192) }
+
+priv fn compact_to(text: str, budget: u64) -> str {
+    if text.len() <= budget { return text.clone() }
+    let half = (budget - 64)/2
+    let left = text.floor_char_boundary(half)
+    let right = text.floor_char_boundary(text.len() - half)
     "${text[0..left]}\n... [middle omitted] ...\n${text[right..text.len()]}"
 }
 
-pub fn post_execute(mut r: gate.ToolReceipt, raw: str, estimate: u64, limit: u64, spill: bool)
+pub fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if (b < 48 || b > 57) && (b < 65 || b > 90) && (b < 97 || b > 122) &&
+            b != 45 && b != 95 && b != 46 && b != 58 { return false }
+    }
+    id != "." && id != ".."
+}
+
+priv fn scratch_prefix(session: str) -> str {
+    ".pdxh/scratch/${ledger.digest(std.bytes.of_str(session))}-"
+}
+
+priv fn scratch_path(r: gate.ToolReceipt) -> str {
+    "${scratch_prefix(r.session)}${r.turn}-${r.call_id}.log"
+}
+
+pub fn post_execute(mut r: gate.ToolReceipt, raw: str, estimate: u64, limit: u64, spill: bool, rules: str)
     needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError, Problem } {
     let clean = scrub(raw)
-    r.output = compact(clean)
-    if spill && (raw.len() > 8192 || clean.len() > 8192) {
-        if !relative(r.call_id) || r.call_id.contains("/") { fail .Invalid }
+    let budget = 8192 - rules.len()
+    r.output = compact_to(clean, budget)
+    r.output.push(rules)
+    if spill && (raw.len() > budget || clean.len() > budget) {
+        if !valid_id(r.call_id) { fail .Invalid }
         for dir in [".pdxh", ".pdxh/scratch"] {
             if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 448)? }
             if std.sys.Fs.lstat(dir)?.kind != .Dir { fail .Outside }
         }
-        let path = ".pdxh/scratch/${r.call_id}.log"
-        std.sys.Fs.write(path, std.bytes.of_str(raw))?
-        r.output.push("\n[raw: $path]")
+        let path = scratch_path(r)
+        if std.sys.Fs.exists(path)? { fail .Conflict }
+        std.sys.Fs.write(path, std.bytes.of_str(clean))?
+        r.output.push("\n[log: $path]")
     }
     r.output.push("\n[ctx: $estimate/$limit | turn: ${r.turn}]")
     ledger.record(r)?

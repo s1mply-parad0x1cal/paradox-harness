@@ -34,6 +34,9 @@ priv fn filter() needs { SandboxSys, std.os.Libc } fails { std.os.Errno } {
     let program: Vec<u64> = [
         0x0000000400000020, 0xc000003e00010015, 0x8000000000000006,
         0x0000000000000020,
+        // prctl: do not allow PID 1 to change PR_SET_PDEATHSIG.
+        0x0000009d04000015, 0x0000001000000020, 0x0000000101000015,
+        0x0005000100000006, 0x7fff000000000006,
         // clone3 -> ENOSYS for libc fallback. Restrict clone namespace flags.
         0x000001b301000015, 0x0005002600000006,
         0x0000003804000015, 0x0000001000000020, 0x7e02000001000045,
@@ -43,7 +46,7 @@ priv fn filter() needs { SandboxSys, std.os.Libc } fails { std.os.Errno } {
         0, 1, 19, 20, 17, 18, 295, 296, 8, 3, 436, // read write readv writev pread64 pwrite64 preadv pwritev lseek close close_range
         2, 257, 437, 85, 21, 269, 439, 4, 6, 5, 262, 332, // open openat openat2 creat access faccessat faccessat2 stat lstat fstat newfstatat statx
         137, 138, 78, 217, 89, 267, 79, 80, 81, // statfs fstatfs getdents getdents64 readlink readlinkat getcwd chdir fchdir
-        32, 33, 292, 72, 73, 16, 22, 293, 7, 271, 23, 270, 213, // dup dup2 dup3 fcntl flock ioctl pipe pipe2 poll ppoll select pselect6 epoll_create
+        32, 33, 292, 72, 73, 22, 293, 7, 271, 23, 270, 213, // dup dup2 dup3 fcntl flock pipe pipe2 poll ppoll select pselect6 epoll_create
         291, 233, 232, 281, 290, 40, 275, 326, // epoll_create1 epoll_ctl epoll_wait epoll_pwait eventfd2 sendfile splice copy_file_range
         9, 11, 10, 28, 12, 25, 26, 27, 158, // mmap munmap mprotect madvise brk mremap msync mincore arch_prctl
         59, 60, 231, 57, 58, 61, 247, 218, 273, // execve exit exit_group fork vfork wait4 waitid set_tid_address set_robust_list
@@ -51,7 +54,7 @@ priv fn filter() needs { SandboxSys, std.os.Libc } fails { std.os.Errno } {
         13, 14, 15, 130, 128, 127, // rt_sigaction rt_sigprocmask rt_sigreturn rt_sigsuspend rt_sigtimedwait rt_sigpending
         131, 62, 200, 234, 39, 186, 110, 121, 111, 124, 109, 112, // sigaltstack kill tkill tgkill getpid gettid getppid getpgid getpgrp getsid setpgid setsid
         102, 104, 107, 108, 118, 120, 115, 97, 160, 302, // getuid getgid geteuid getegid getresuid getresgid getgroups getrlimit setrlimit prlimit64
-        98, 95, 63, 99, 318, 157, 125, // getrusage umask uname sysinfo getrandom prctl capget
+        98, 95, 63, 99, 318, 125, // getrusage umask uname sysinfo getrandom capget
         201, 100, 96, 228, 229, 230, 35, 37, // time times gettimeofday clock_gettime clock_getres clock_nanosleep nanosleep alarm
         36, 38, 222, 226, 223, 224, // getitimer setitimer timer_create timer_delete timer_settime timer_gettime
         83, 258, 84, 87, 263, 82, 264, 316, 86, 265, 88, 266, // mkdir mkdirat rmdir unlink unlinkat rename renameat renameat2 link linkat symlink symlinkat
@@ -77,59 +80,59 @@ priv fn filter() needs { SandboxSys, std.os.Libc } fails { std.os.Errno } {
 
 namespace pdxh.gate
 
-priv fn socket_reply(scope: str) -> Reply
-    needs { std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Clock }
-    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let .Some(uid) = std.os.current_euid() else { return .Reject }
-    let path = "/run/user/$uid/pdxh-approve.sock"
-    let listener = std.sys.Unix.listen(path, 1)?
-    defer std.os.unlink_quiet(path)
+// The exclusive workspace lock owns this private address for the whole
+// approval. Only a same-owner socket left behind by a dead holder is stale.
+priv fn socket_prompt(input: Request, start: u64) -> Reply
+    needs { ApprovalInput, std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError } {
+    let .Some(uid) = std.os.current_euid() else { fail std.sys.io(.Denied, "uid") }
+    let dir = try { std.os.DirFd.open_dir_nofollow(".pdxh")? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ".pdxh"),
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let .Ok(meta) = try dir.borrow().fstat() else { fail std.sys.io(.Denied, ".pdxh") }
+    if std.sys.stat_uid(meta) != uid || (std.sys.stat_mode(meta) & 63) != 0 { fail std.sys.io(.Denied, ".pdxh") }
+    let path = "/proc/self/fd/${dir.raw_fd()}/approve.sock"
+    if (try std.os.lstat(path)) is .Ok(st) {
+        if (std.sys.stat_mode(st) & 0xf000) != 0xc000 || std.sys.stat_uid(st) != uid { fail std.sys.io(.Denied, path) }
+        std.os.unlink_quiet(path)
+    }
+    let request = input.clone()
+    request.workspace = provide { std.sys.FsSys } { std.sys.cwd()? }
+    let entropy = std.sys.Random.bytes(32) ?? []
+    if entropy.len() != 32 { fail std.sys.io(.Denied, "nonce") }
+    request.nonce = pdxh.ledger.digest(entropy)
+    let listener = std.sys.Unix.listen(path, 4)?
+    let .Ok(bound) = try std.os.lstat(path) else { std.sys.Net.close_quiet(move listener); fail std.sys.io(.Denied, path) }
+    defer {
+        if (try std.os.lstat(path)) is .Ok(current) {
+            if std.sys.stat_ino(current) == std.sys.stat_ino(bound) { std.os.unlink_quiet(path) }
+        }
+    }
     defer std.sys.Net.close_quiet(move listener)
-    receive(listener, uid, scope)?
-}
-
-priv fn receive(listener: std.os.Fd, uid: u32, scope: str) -> Reply
-    needs { std.sys.Net, std.sys.Unix, std.sys.Clock }
-    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     std.sys.Net.set_nonblocking(listener, true)?
-    let start = std.sys.Clock.now()
-    while std.sys.Clock.now() - start < 30000000000 {
+    while std.sys.Clock.now()-start < 30000000000 {
+        let (ready, key) = ApprovalInput.poll(listener.borrow().raw_fd(), false)
+        if std.sys.Clock.now()-start >= 30000000000 { return .Reject }
+        if key is .Some(answer) { return answer }
+        if !ready { continue }
         let accepted = try std.sys.Unix.accept(listener)
         match move accepted {
             .Ok(fd) => {
                 defer std.sys.Net.close_quiet(move fd)
-                return respond(fd, uid, scope, start)?
+                let reply = respond(fd, uid, request, start) ?? Option.None
+                if reply is .Some(answer) { return answer }
             },
-            .Err(e) => { if e.kind != .WouldBlock { return .Reject } },
+            .Err(e) => { if e.kind != .WouldBlock { fail e } },
         }
-        std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
     }
     .Reject
 }
 
-priv fn respond(fd: std.os.Fd, uid: u32, scope: str, start: u64) -> Reply
-    needs { std.sys.Net, std.sys.Unix, std.sys.Clock }
-    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    if std.sys.Unix.peer(fd)?.uid() != uid { return .Reject }
-    std.sys.Net.set_nonblocking(fd, true)?
-    std.sys.Net.send(fd, "{\"scope\":${std.json.encode(scope)}}\n")?
-    let buf = std.bytes.Bytes.new()
-    while std.sys.Clock.now() - start < 30000000000 && buf.len() <= 1024 {
-        let read = try std.sys.Net.recv(fd, mut buf)
-        if read is .Ok(n) {
-            if n == 0 || buf.len() > 1024 { return .Reject }
-            let text = buf.to_str()?
-            if text.ends_with("\n") {
-                return parse_decision(text)?
-            }
-        } else if read is .Err(e) { if e.kind != .WouldBlock { return .Reject } }
-        std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
+pub layer SocketApprovalGate: ApprovalGate needs { std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Random } {
+    fn ask(request: Request) -> Reply {
+        provide { PeerOnly } { socket_prompt(request, std.sys.Clock.now()) ?? Reply.Reject }
     }
-    return .Reject
-}
-
-pub layer SocketApprovalGate: ApprovalGate needs { std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Clock } {
-    fn ask(scope: str) -> Reply { socket_reply(scope) ?? Reply.Reject }
 }
 
 namespace pdxh
@@ -255,12 +258,16 @@ priv fn pinned_open(root: std.os.DirFd, path: str, how: std.sys.OpenHow, mode: u
     let parts = components(path)?
     let dir = descend(root, parts, parts.len() - 1)?
     defer std.os.DirFd.close_quiet(move dir)
-    let fd = open_regular(root, path, how, mode)?
+    confirm_parent(root, dir, parts)?
+    let fd = open_regular(dir, parts[parts.len()-1], how, mode)?
     errdefer std.os.close_quiet(move fd)
     confirm_parent(root, dir, parts)?
-    let actual = try { std.sys.stat_meta(fd.fstat()?) } catch {
+    let st = try { fd.fstat()? } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, path),
     }
+    if parts[0] == ".pdxh" && ((std.sys.stat_mode(st) & 63) != 0 ||
+        std.os.current_euid() != .Some(std.sys.stat_uid(st))) { fail std.sys.io(.Denied, path) }
+    let actual = std.sys.stat_meta(st)
     if actual.file_id().is_none() || actual.file_id() != leaf_stat(dir, parts[parts.len()-1])?.file_id() {
         fail std.sys.io(.Denied, path)
     }
@@ -281,7 +288,7 @@ priv fn pinned_read(root: std.os.DirFd, path: str) -> Vec<u8>
     needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { std.sys.IoError } {
     let fd = pinned_open(root, path, .Read, 0)?
     defer std.os.close_quiet(move fd)
-    read_fd(fd, path, if path.starts_with(".pdxh/scratch/") { 16777216 } else { 1048576 })?
+    read_fd(fd, path, if path == ".pdxh/steer" { 8192 } else if path.starts_with(".pdxh/scratch/") { 16777216 } else { 1048576 })?
 }
 
 priv fn pinned_list(root: std.os.DirFd, path: str) -> Vec<std.sys.DirEntry>
@@ -351,7 +358,7 @@ priv fn acquire_lease(fd: i32) -> bool needs { LinuxFs } fails { std.sys.IoError
         true
     } catch {
         std.os.Errno { code } => {
-            if code == 95 || code == 22 || code == 38 || code == 1 { return false }
+            if code == 95 || code == 22 || code == 38 { return false }
             fail std.sys.io_of(code, "read lease")
         },
     }
@@ -367,6 +374,7 @@ priv fn metadata_at(fd: i32, name: str) -> Vec<u64> needs { LinuxFs } fails { st
         } catch { std.os.Errno { code } => fail std.sys.io_of(code, name) }
     }
     // The kernel may return atime even if it wasn't requested.
+    data[0] = data[0] & 0xffffffffffffffdf
     data[8] = 0
     data[9] = 0
     move data
@@ -399,15 +407,21 @@ priv fn replace_verified(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>,
     } else { rename_checked(dir, leaf, stage, temp, false)? }
 }
 
-priv fn retire(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>, old: std.sys.Stat, before: Option<Vec<u8>>)
+priv fn retire(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>, old: std.sys.Stat, before: Option<Vec<u8>>) -> Publication
     needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { std.sys.IoError } {
     let stage = directory(root, ".pdxh/stage")?
     defer std.os.DirFd.close_quiet(move stage)
     let (pid, nonce) = std.sys.Fs.temp_seed(parts[parts.len() - 1])
     let temp = "publish-$pid-$nonce.tmp"
     replace_verified(root, dir, parts, stage, temp, old, before, .None)?
-    unlink_known(stage, temp, old)?
-    sync_pair(stage, dir)?
+    if (try confirm_parent(root, dir, parts)) is .Err(e) { return .Uncertain(move e) }
+    if (try unlink_known(stage, temp, old)) is .Err(e) { return .Published(move e) }
+    finish_publication(stage, dir)
+}
+
+priv fn finish_publication(stage: std.os.DirFd, dir: std.os.DirFd) -> Publication needs { std.os.Libc } {
+    if (try sync_pair(stage, dir)) is .Err(e) { return .Published(move e) }
+    .Durable
 }
 
 priv fn sync_pair(root: std.os.DirFd, dir: std.os.DirFd)
@@ -426,7 +440,7 @@ priv fn pinned_remove(root: std.os.DirFd, path: str)
     let old = leaf_stat(dir, leaf)?
     if old.kind != .File { fail std.sys.io(.Denied, path) }
     if path.starts_with(".pdxh/") { unlink_known(dir, leaf, old)? }
-    else { retire(root, dir, parts, old, .None)? }
+    else { require_durable(retire(root, dir, parts, old, .None)?)? }
 }
 
 // Resolve the parent in one kernel lookup, rooted at the original workspace.
@@ -443,24 +457,41 @@ priv fn confirm_parent(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>)
     if id.is_none() || id != leaf_stat(fresh, ".")?.file_id() { fail std.sys.io(.Denied, "parent changed") }
 }
 
-// Prefer O_TMPFILE. On filesystems that cannot link the anonymous
-// inode, use exclusive creation in the same private stage directory.
-priv fn create_stage(stage: std.os.DirFd, temp: str) -> std.os.Fd
-    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+priv fn fill_stage(fd: std.os.Fd, data: Vec<u8>, previous: Option<std.sys.Stat>)
+    needs { std.os.Libc } fails { std.sys.IoError } {
+    try {
+        std.os.write_all(fd, data)?
+        if previous is .Some(old) { std.os.fchmod(fd.borrow().raw_fd(), (old.mode & 511).to_u32())? }
+        std.os.sync(fd)?
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, "stage") }
+}
+
+// Link only the completed inode. /proc/self/fd works without the
+// AT_EMPTY_PATH privilege on Linux. Keep exclusive creation as fallback.
+priv fn create_stage(stage: std.os.DirFd, temp: str, data: Vec<u8>, previous: Option<std.sys.Stat>) -> std.os.Fd
+    needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { std.sys.IoError } {
     let flags = 0x410000 | std.os.O_WRONLY
     if (try beneath(stage, ".", flags, 384)) is .Ok(raw) {
         let fd = std.os.from_raw(raw)
+        errdefer std.os.close_quiet(move fd)
+        fill_stage(fd, data, previous)?
         provide { std.mem.Arena } {
-            if (try std.ffi.CStr.from_str(temp)) is .Ok(name) {
-                if (try LinuxFs.link(raw, c"", stage.raw_fd(), name, 0x1000)).is_ok() { return move fd }
-            }
+            let .Ok(name) = try std.ffi.CStr.from_str(temp) else { fail std.sys.io(.Invalid, temp) }
+            let .Ok(source) = try std.ffi.CStr.from_str("/proc/self/fd/$raw") else { fail std.sys.io(.Invalid, temp) }
+            if (try LinuxFs.link(-100, source, stage.raw_fd(), name, 0x400)).is_ok() { return move fd }
         }
         std.os.close_quiet(move fd)
     }
-    open_regular(stage, temp, .CreateNew, 384)?
+    let fd = open_regular(stage, temp, .CreateNew, 384)?
+    errdefer {
+        if (try std.sys.Fs.stat_fd(fd)) is .Ok(ours) { let _ = (try unlink_known(stage, temp, ours)).is_ok() }
+        std.os.close_quiet(move fd)
+    }
+    fill_stage(fd, data, previous)?
+    move fd
 }
 
-priv fn publish(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>, data: Vec<u8>, previous: Option<std.sys.Stat>, before: Option<Vec<u8>>)
+priv fn publish(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>, data: Vec<u8>, previous: Option<std.sys.Stat>, before: Option<Vec<u8>>) -> Publication
     needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { std.sys.IoError } {
     let leaf = parts[parts.len() - 1]
     confirm_parent(root, dir, parts)?
@@ -468,7 +499,7 @@ priv fn publish(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>, data: Ve
     defer std.os.DirFd.close_quiet(move stage)
     let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
     let temp = "publish-$pid-$nonce.tmp"
-    let fd = create_stage(stage, temp)?
+    let fd = create_stage(stage, temp, data, previous)?
     defer std.os.close_quiet(move fd)
     errdefer {
         if (try std.sys.Fs.stat_fd(fd)) is .Ok(ours) {
@@ -476,9 +507,6 @@ priv fn publish(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>, data: Ve
         }
     }
     try {
-        std.os.write_all(fd, data)?
-        if previous is .Some(old) { std.os.fchmod(fd.borrow().raw_fd(), (old.mode & 511).to_u32())? }
-        std.os.sync(fd)?
         let staged = std.sys.stat_meta(fd.fstat()?)
         confirm_parent(root, dir, parts)?
         if staged != leaf_stat(stage, temp)? { fail std.sys.io(.Denied, temp) }
@@ -487,16 +515,18 @@ priv fn publish(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>, data: Ve
         } else {
             rename_checked(stage, temp, dir, leaf, false)?
         }
-        if !matches_entry(dir, leaf, staged) { fail std.sys.io(.Denied, leaf) }
-        confirm_parent(root, dir, parts)?
-        sync_pair(stage, dir)?
+        // The rename succeeded. Lost identity or parent pinning makes the
+        // workspace result uncertain even if a fresh lookup has the same bytes.
+        if !matches_entry(dir, leaf, staged) { return .Uncertain(std.sys.io(.Denied, leaf)) }
+        if (try confirm_parent(root, dir, parts)) is .Err(e) { return .Uncertain(move e) }
+        finish_publication(stage, dir)
     } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, leaf),
         _ => ?
     }
 }
 
-priv fn pinned_apply(root: std.os.DirFd, img: ledger.Image, undo: bool)
+priv fn pinned_apply(root: std.os.DirFd, img: ledger.Image, undo: bool) -> Publication
     needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { Problem, std.sys.IoError } {
     if !relative(img.path) { fail .Outside }
     let parts = components(img.path)?
@@ -504,8 +534,7 @@ priv fn pinned_apply(root: std.os.DirFd, img: ledger.Image, undo: bool)
     defer std.os.DirFd.close_quiet(move dir)
     let leaf = parts[parts.len() - 1]
     if !undo && !img.existed {
-        publish(root, dir, parts, img.expected, .None, .None)?
-        return
+        return publish(root, dir, parts, img.expected, .None, .None)?
     }
     let fd = pinned_open(root, img.path, .Read, 0)?
     defer std.os.close_quiet(move fd)
@@ -527,8 +556,8 @@ priv fn pinned_write(root: std.os.DirFd, path: str, data: Vec<u8>)
     defer std.os.DirFd.close_quiet(move dir)
     let leaf = parts[parts.len() - 1]
     // Exports are create-only, even if a competing writer wins the name.
-    if path.starts_with(".pdxh/exports/") {
-        publish(root, dir, parts, data, .None, .None)?
+    if path.starts_with(".pdxh/exports/") || path.starts_with(".pdxh/scratch/") {
+        require_durable(publish(root, dir, parts, data, .None, .None)?)?
         return
     }
     let prior: Option<std.sys.Stat> = try { .Some(leaf_stat(dir, leaf)?) } catch {
@@ -536,7 +565,7 @@ priv fn pinned_write(root: std.os.DirFd, path: str, data: Vec<u8>)
         _ => ?
     }
     if prior is .Some(old) { if old.kind != .File { fail std.sys.io(.Denied, path) } }
-    publish(root, dir, parts, data, prior, .None)?
+    require_durable(publish(root, dir, parts, data, prior, .None)?)?
 }
 
 priv fn os_text(path: std.path.OsPath) -> str fails { std.sys.IoError } {
@@ -547,7 +576,7 @@ pub layer WorkspaceChanges(base: str): Changes needs { std.sys.Fs, std.os.Libc, 
     let root: std.os.DirFd = root_dir(base)?
     defer std.os.DirFd.close_quiet(move root)
 
-    fn apply(image: ledger.Image, undo: bool) fails { std.sys.IoError, Problem } {
+    fn apply(image: ledger.Image, undo: bool) -> Publication fails { std.sys.IoError, Problem } {
         pinned_apply(root, image, undo)?
     }
 }
@@ -681,8 +710,19 @@ priv fn populate(root: std.os.DirFd, dir: str, depth: u64, overlay_mode: bool)
     for e in pinned_list(root, dir)? {
         let path = "$prefix${e.name}"
         let dest = "/tmp/root/work/$path"
-        if !relative(path) {
-            if overlay_mode {
+        let masked = !relative(path)
+        if e.kind == .File {
+            let fd = std.os.from_raw(beneath(root, path, 0x200000, 0)?)
+            defer std.os.close_quiet(move fd)
+            if std.sys.stat_nlink(fd.fstat()?) != 1 { masked = true }
+        }
+        if masked {
+            if overlay_mode && e.kind == .Symlink {
+                // Only the merged disposable upper layer is writable here.
+                let parent = directory(root, dir)?
+                defer std.os.DirFd.close_quiet(move parent)
+                parent.unlink_at(e.name, 0)?
+            } else if overlay_mode {
                 // Pin the mountpoint without following links. Never mount through
                 // a path supplied by a workspace symlink.
                 let raw = beneath(root, path, 0x200000, 0)?
@@ -764,9 +804,13 @@ priv fn set_limit(resource: i32, value: u64) needs { SandboxSys } fails { std.os
     let _ = SandboxSys.limit(resource, [value, value])?
 }
 
-priv fn sandbox_child(command: str, mode: str) needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs }
+priv fn sandbox_child(command: str, mode: str, supervisor: i32) needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs }
     fails { std.os.Errno, std.sys.IoError } {
     let _ = SandboxSys.control(1, 9, 0, 0, 0)? // PR_SET_PDEATHSIG
+    // getppid() cannot identify a supervisor outside this PID namespace.
+    // The inherited pidfd detects a death before the signal was armed.
+    let events: Vec<i32> = [supervisor, 1]
+    if SandboxSys.poll(mut events, 1, 0)? != 0 { fail std.sys.io(.Denied, "supervisor") }
     let overlay_mode = rootfs(mode)?
     let _ = SandboxSys.close_range(3, std.u32.MAX, 0)?
     set_limit(4, 0)?
@@ -776,6 +820,9 @@ priv fn sandbox_child(command: str, mode: str) needs { SandboxSys, LinuxFs, std.
     let _ = SandboxSys.control(38, 1, 0, 0, 0)? // PR_SET_NO_NEW_PRIVS
     filter()?
     // Probe the actual policy in the final namespace before every exec.
+    let denied = try SandboxSys.control(1, 0, 0, 0, 0)
+    let .Err(reason) = denied else { fail std.sys.io(.Denied, "death signal filter") }
+    if reason.code != 1 { fail reason }
     for domain in [1i32, 2i32, 10i32] {
         let result = try SandboxSys.socket(domain, 1, 0)
         if result is .Err(err) { if err.code == 1 { continue } }
@@ -784,7 +831,7 @@ priv fn sandbox_child(command: str, mode: str) needs { SandboxSys, LinuxFs, std.
     provide { std.mem.Arena } {
         let text = kernel_string(command)?
         let backend = if overlay_mode { c"PDXH_SANDBOX_FS=overlay" } else { c"PDXH_SANDBOX_FS=memfd" }
-        let argv: Vec<u64> = [c"sh".as_ptr(), c"-c".as_ptr(), text.as_ptr(), 0]
+        let argv: Vec<u64> = [c"sh".as_ptr(), c"-c".as_ptr(), c"--".as_ptr(), text.as_ptr(), 0]
         let env: Vec<u64> = [c"PATH=/usr/bin:/bin".as_ptr(), c"LC_ALL=C".as_ptr(),
             c"HOME=/tmp".as_ptr(), c"TMPDIR=/tmp".as_ptr(), backend.as_ptr(), 0]
         set_limit(9, 2147483648)?
@@ -837,12 +884,18 @@ pub fn sandbox_init(args: Vec<str>)
         if ms == 0 || ms > 600000 || (args[2] != "overlay" && args[2] != "memfd") ||
             args[3].is_empty() || args[3].len() > 16384 { fail std.os.Errno { code: 22 } }
         let deadline = std.sys.Clock.now() + ms * 1000000
+        for fd in 0i32..3i32 {
+            if std.sys.Stdio.is_tty(fd) { fail std.os.Errno { code: 1 } }
+        }
+        let supervisor = SandboxSys.pidfd(std.os.current_pid().to_i32(), 0)?
+        let guard = std.os.from_raw(supervisor)
+        defer std.os.close_quiet(move guard)
         isolate()?
         let pid = SandboxSys.fork()?
         if pid == 0 {
-            try { sandbox_child(args[3], args[2])? } catch {
+            try { sandbox_child(args[3], args[2], supervisor)? } catch {
                 std.os.Errno { code: err } => std.sys.Stdio.eprintln("sandbox setup errno $err"),
-                std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("sandbox setup refused $path"),
+                std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("sandbox setup refused ${terminal.sanitize_visible(path)}"),
             }
             SandboxSys.quit(125)
         }
@@ -876,24 +929,4 @@ pub fn poll_console(fd: i32, writing: bool, delay: i32) -> i32 needs { SandboxSy
     let tty = pair[1] >> 16
     if (tty & 56) != 0 { return -1 }
     (tty & 1) | (if (pair[3] >> 16) != 0 { 2 } else { 0 })
-}
-
-namespace pdxh.gate
-
-priv fn mux_listen(scope: str, start: u64) -> Reply
-    needs { pdxh.Console, std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Clock }
-    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let .Some(uid) = std.os.current_euid() else { return .Reject }
-    let path = "/run/user/$uid/pdxh-approve.sock"
-    let .Ok(listener) = try std.sys.Unix.listen(path, 1) else {
-        // Never unlink a socket owned by another session.
-        return chord(-1, start) ?? Reply.Reject
-    }
-    defer std.os.unlink_quiet(path)
-    defer std.sys.Net.close_quiet(move listener)
-    std.sys.Net.set_nonblocking(listener, true)?
-    if chord(listener.borrow().raw_fd(), start) is .Some(answer) { return answer }
-    let peer = std.sys.Unix.accept(listener)?
-    defer std.sys.Net.close_quiet(move peer)
-    mux_peer(peer, uid, scope, start)?
 }

@@ -28,7 +28,7 @@ test "pinned workspace rejects redirected parents, linked leaves and hard links"
                 assert (try std.sys.Fs.remove(path)).is_err()
             }
             assert (try std.sys.Fs.list("sub")).is_err()
-            let outcome: Option<()> = try Changes.apply(img, true)
+            let outcome: Option<Publication> = try Changes.apply(img, true)
             assert outcome.is_none()
         }
         assert std.sys.Fs.read_text("$outside/file")? == "private"
@@ -54,19 +54,19 @@ test "pinned workspace holds root across rename and refuses stale commits" {
             defer std.sys.Fs.close_quiet(move lock)
             // Change the path after the providers have acquired their descriptors.
             assert std.sys.Fs.read_text("x")? == "old"
-            let stale: Option<()> = try Changes.apply(img, true)
+            let stale: Option<Publication> = try Changes.apply(img, true)
             assert stale.is_none()
             let create = ledger.Image { path: "x", existed: false, original: [], expected: [65] }
-            let clobber: Option<()> = try Changes.apply(create, false)
+            let clobber: Option<Publication> = try Changes.apply(create, false)
             assert clobber.is_none()
             assert std.sys.Fs.read_text("x")? == "old"
             provide { std.sys.SystemFs } {
                 std.sys.Fs.rename(root, moved)?
                 std.sys.Fs.symlink(other, root)?
             }
-            Changes.apply(img, false)?
+            require_durable(Changes.apply(img, false)?)?
             assert std.sys.Fs.read_text("x")? == "new"
-            Changes.apply(img, true)?
+            require_durable(Changes.apply(img, true)?)?
             assert std.sys.Fs.read_text("x")? == "old"
         }
         assert std.sys.Fs.read_text("$other/x")? == "protected"
@@ -78,7 +78,7 @@ test "pinned workspace disk ledger records, commits and rolls back native writes
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.path()
-        provide { WorkspaceFs(root), WorkspaceChanges(root), NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+        provide { WorkspaceFs(root), WorkspaceChanges(root), NoShell, DisabledVerifier, Accept } {
             let lock = lock_workspace()?
             defer std.sys.Fs.close_quiet(move lock)
             provide { sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
@@ -120,7 +120,7 @@ test "pinned workspace nested discovery honors ignores and refuses symlink repla
                 std.sys.Fs.rename("$root/sub", "$root/moved")?
                 std.sys.Fs.symlink(outside, "$root/sub")?
             }
-            let edited: Option<()> = try Changes.apply(image, false)
+            let edited: Option<Publication> = try Changes.apply(image, false)
             assert edited.is_none()
             assert (try std.sys.Fs.read(path)).is_err()
             assert (try std.sys.Fs.write("sub/created", [65])).is_err()
@@ -233,5 +233,43 @@ test "a competing nonblocking writer breaks the read lease before commit" {
             std.sys.write_text(path, "other")?
             assert metadata_at(root.raw_fd(), "value")? != prior
         }
+    }
+}
+
+test "private metadata refuses readable ledger files and opens through the validated parent" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.path()
+        std.sys.Fs.create_dir_mode("$path/.pdxh", 448)?
+        let file = std.sys.Fs.open("$path/.pdxh/ledger.db", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.os.fchmod(file.borrow().raw_fd(), 420)?
+        let root = root_dir(path)?
+        defer std.os.DirFd.close_quiet(move root)
+        assert (try pinned_read(root, ".pdxh/ledger.db")).is_err()
+        let parts = components(".pdxh/create")?
+        let dir = descend(root, parts, 1)?
+        defer std.os.DirFd.close_quiet(move dir)
+        std.sys.Fs.rename("$path/.pdxh", "$path/old")?
+        std.sys.Fs.create_dir_mode("$path/.pdxh", 448)?
+        assert (try confirm_parent(root, dir, parts)).is_err()
+        let child = open_regular(dir, parts[1], .CreateNew, 384)?
+        std.sys.Fs.close_quiet(move child)
+        assert !std.sys.Fs.exists("$path/.pdxh/create")? && std.sys.Fs.exists("$path/old/create")?
+    }
+}
+
+test "worktree refuses arbitrary repository filter drivers before checkout" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let _ = git(root, ["init", "-q"])?
+        check_filters(root)?
+        let _ = git(root, ["config", "filter.fixture.clean", "false"])?
+        std.sys.write_text("$root/.gitattributes", "*.txt filter=fixture\n")?
+        let denied: Option<()> = try check_filters(root)
+        assert denied.is_none()
     }
 }

@@ -46,7 +46,10 @@ priv fn interactive_stream(port: u16, body: str, verify: bool) -> engine.Respons
         if std.sys.Clock.now()-start > 10000000000 { fail .Transport }
         if !ready { continue }
         if offset == 0 { std.sys.Net.connect_finish(fd)? }
-        let sent = std.sys.Net.send_from(fd, tx, offset)?
+        let sent = try { std.sys.Net.send_from(fd, tx, offset)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue,
+            _ => ?
+        }
         if sent == 0 { fail .Transport }
         offset += sent
     }
@@ -66,7 +69,11 @@ priv fn interactive_stream(port: u16, body: str, verify: bool) -> engine.Respons
         let timeout = if headers { 120000000000u64 } else { 60000000000u64 }
         if now-start >= 300000000000 || now-idle >= timeout { fail .Transport }
         if !ready { continue }
-        if std.sys.Net.recv_upto(fd, mut wire, 16384)? == 0 { fail .Incomplete }
+        let received = try { std.sys.Net.recv_upto(fd, mut wire, 16384)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue,
+            _ => ?
+        }
+        if received == 0 { fail .Incomplete }
         idle = now
         let first = 0u64
         if headers {
@@ -100,8 +107,10 @@ priv fn interactive_stream(port: u16, body: str, verify: bool) -> engine.Respons
             let .Some(msg) = item else { break }
             let _ = Console.pump(-1, false, 0)
             check_interrupt()?
+            if msg.event != "message" { fail .Invalid }
+            let offset = response.answer.len()
             let trace = engine.event(mut response, msg.data)?
-            Console.stream(trace, if verify { "" } else { response.answer.clone() })
+            Console.stream(trace, if verify { "" } else { response.answer[offset..response.answer.len()].clone() })
             if response.done { break }
         }
         if !response.done && (used == limit || (chunked && chunk.is_done())) { fail .Incomplete }

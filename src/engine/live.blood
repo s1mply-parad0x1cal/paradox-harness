@@ -1,17 +1,35 @@
 namespace pdxh
 
+priv fn control_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(info) = try std.sys.Fs.lstat(path) else { return false }
+    info.kind == .File && (path != ".pdxh/steer" || (info.len > 0 && info.len <= 8192 && (info.mode & 63) == 0))
+}
+
+priv fn consume_steer() -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError, std.Malformed } {
+    let path = ".pdxh/steer"
+    if !control_file(path) { fail .Missing }
+    let prior = std.sys.Fs.lstat(path)?
+    let update = std.sys.Fs.read_text(path)?
+    if prior != std.sys.Fs.lstat(path)? { fail .Stale }
+    std.sys.Fs.remove(path)?
+    if update.len() > 8192 || update.trim().is_empty() { fail .Invalid }
+    move update
+}
+
 pub layer LiveMonitor(verbose: bool, steer: bool): engine.Monitor needs { std.sys.Stdio, std.sys.Fs } {
     fn trace(chunk: str) {
-        if verbose { std.sys.Stdio.eprintln("[reasoning] $chunk") }
+        if verbose { std.sys.Stdio.eprintln("[reasoning] ${terminal.sanitize_visible(chunk)}") }
     }
     fn cancelled() -> bool {
-        (std.sys.Fs.exists(".pdxh/cancel") ?? true) ||
-            (steer && (std.sys.Fs.exists(".pdxh/steer") ?? true))
+        control_file(".pdxh/cancel") ||
+            (steer && control_file(".pdxh/steer"))
     }
 }
 
 pub layer SmokeApproval: gate.ApprovalGate {
-    fn ask(scope: str) -> gate.Reply {
+    fn ask(request: gate.Request) -> gate.Reply {
+        let scope = request.scope
+        if scope == "fs_edit value.txt" { return .AllowOnce }
         if scope.starts_with("shell_exec grep -qx green value.txt timeout_ms=") { return .AllowOnce }
         .Reject
     }
@@ -25,7 +43,7 @@ pub fn live(model: str, prompt: str, mode: str)
         else if mode == "host" { gate.Tier.Tier3_HostPrivileged } else { gate.Tier.Tier2_WorkspaceWrite }
     let session = std.sys.Env.var("PDXH_WORKTREE_SESSION") ?? "s${std.sys.Clock.now()}"
     let run = Run { session: session.clone(), turn: 0, tier, dry: mode == "dry", smoke, fs: overlay(), context: freeze() }
-    std.sys.Stdio.eprintln("session $session")
+    std.sys.Stdio.eprintln("session ${terminal.sanitize_visible(session)}")
     let input = prompt.clone()
     loop {
         if !input.is_empty() || mode != "chat" {
@@ -38,14 +56,21 @@ pub fn live(model: str, prompt: str, mode: str)
         loop {
             std.sys.Stdio.eprintln("pdxh> ")
             let buf = std.bytes.Bytes.new()
+            // Canonical TTY reads stop at a line. Pipes may also contain
+            // an approval for the next tool, so do not read past the prompt.
+            let tty = std.sys.Stdio.is_tty(0)
             while buf.len() <= 8192 {
-                if std.sys.Stdio.read_in_max(mut buf, 1)? == 0 || buf.view_of()[buf.len()-1] == 10 { break }
+                if std.sys.Stdio.read_in_max(mut buf, if tty { 8193-buf.len() } else { 1 })? == 0 || buf.view_of()[buf.len()-1] == 10 { break }
             }
             if buf.len() > 8192 { fail Problem.TooLarge }
             input = buf.to_str()?.trim()
             if input.is_empty() || input == "/quit" { return }
             if input != "/undo" { break }
-            undo_turn(session, run.turn)?
+            try { undo_turn(session, run.turn)? } catch {
+                Problem.Missing => { std.sys.Stdio.eprintln("No matching edit"); continue },
+                Problem.Stale | Problem.Conflict => { std.sys.Stdio.eprintln("Workspace conflict"); continue },
+                _ => ?
+            }
             std.sys.Stdio.write_out("undo: restored\n")?
             run.context.messages.push(message("user", "The previous turn was rolled back."))
         }
@@ -61,11 +86,8 @@ priv fn run_turn(mut run: Run, model: str, mode: str)
         if estimate(run.context) >= run.context.limit { fail engine.Error.Limit }
         let response = try { exchange(mut run, model)? } catch {
             engine.Error.Cancelled => {
-                if mode != "chat" || std.sys.Fs.exists(".pdxh/cancel")? { fail engine.Error.Cancelled }
-                let info = std.sys.Fs.lstat(".pdxh/steer")?
-                if info.kind != .File || info.len > 8192 { fail Problem.Invalid }
-                let update = std.sys.Fs.read_text(".pdxh/steer")?
-                std.sys.Fs.remove(".pdxh/steer")?
+                if mode != "chat" || control_file(".pdxh/cancel") { fail engine.Error.Cancelled }
+                let update = consume_steer()?
                 run.context.messages.push(message("user", update))
                 continue
             },
@@ -79,7 +101,7 @@ priv fn run_turn(mut run: Run, model: str, mode: str)
                 run.context.messages.push(message("user", hint))
                 continue
             }
-            std.sys.Stdio.write_out("$text\n")?
+            std.sys.Stdio.write_out("${terminal.sanitize(text)}\n")?
             if smoke {
                 if run.phase != 3 || std.sys.Fs.read_text("value.txt")? != "green\n" { fail .Conflict }
                 let state = std.sys.Fs.read_text("value.txt")?
@@ -89,7 +111,7 @@ priv fn run_turn(mut run: Run, model: str, mode: str)
                     "value.txt: $state\ngrep -qx green value.txt result: ${evidence[0].output}")
                 match verdict {
                     .Pass => std.sys.Stdio.write_out("verifier: Pass\n")?,
-                    .Hold(reason) => { std.sys.Stdio.eprintln("Hold: $reason"); fail .Conflict },
+                    .Hold(reason) => { std.sys.Stdio.eprintln("Hold: ${terminal.sanitize_visible(reason)}"); fail .Conflict },
                 }
                 undo_turn(session, 1)?
                 if std.sys.Fs.read_text("value.txt")? != "red\n" { fail .Conflict }

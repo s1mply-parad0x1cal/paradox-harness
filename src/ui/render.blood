@@ -68,8 +68,8 @@ priv fn frame(p: Panel) -> str {
             else { "@ files · ^J newline · /help · PgUp/PgDn" }
         bottom.push("\x1b[2m${ui.tokens.fit(hint, p.width, .Right)}")
     }
-    let draft = p.editor.text()
-    let i = p.editor.caret()
+    let draft = if p.note { p.rejection.text() } else { p.editor.text() }
+    let i = if p.note { p.rejection.caret() } else { p.editor.caret() }
     let editor: Vec<str> = []
     wrap(mut editor, "› ${draft[0..i]}▏${draft[i..draft.len()]}", p.width, "96")
     for k in tail_start(editor.len(), 6)..editor.len() { bottom.push(editor[k].clone()) }

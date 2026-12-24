@@ -22,6 +22,7 @@ pub fn replay(tape: str) -> Response needs { Monitor } fails { Error, std.json.B
         if Monitor.cancelled() { fail .Cancelled }
         let .Ok(next) = try parser.step(tape, mut pos) else { fail .Invalid }
         let .Some(msg) = next else { break }
+        if msg.event != "message" { fail .Invalid }
         let trace = event(mut response, msg.data)?
         if !trace.is_empty() { Monitor.trace(trace) }
         if response.done { return move response }
@@ -53,6 +54,7 @@ pub layer Loopback(port: u16): EngineTransport needs {
             if Monitor.cancelled() { fail .Cancelled }
             let .Ok(next) = try stream.next_sse(mut parser) else { fail .Transport }
             let .Some(msg) = next else { fail .Incomplete }
+            if msg.event != "message" { fail .Invalid }
             let trace = event(mut response, msg.data)?
             if !trace.is_empty() { Monitor.trace(trace) }
         }

@@ -1,7 +1,7 @@
 namespace pdxh
 
 test "workspace read edit search stale stamp and staging" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
         ledger.init()?
         ledger.begin("s", 1)?
         let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
@@ -27,15 +27,18 @@ test "workspace read edit search stale stamp and staging" {
         edit.tag = stamp("abc\ntest\n")
         edit.old = "test"
         edit.content = "preview"
-        assert execute(mut run, edit)?.status != 0
+        assert execute(mut run, edit)?.status == 100
         let _ = execute(mut run, Call { tool: "fs_read", id: "6", path: "a" })?
         edit.id = "7"
+        edit.tag = stamp("abc\npreview\n")
+        edit.old = "preview"
+        edit.content = "preview again"
         let staged = execute(mut run, edit)?
         assert staged.status == 100
         assert read(run.fs, "a")?.contains("preview")
         assert !std.sys.Fs.read_text("a")?.contains("preview")
         assert ledger.check_claim(staged)? == .Hold
-        let blocked: Option<()> = try flush(mut run)
+        let blocked: Option<()> = provide { gate.HeadlessFailClosedGate } { try flush(mut run) }
         assert blocked.is_none()
     }
 }
@@ -53,22 +56,22 @@ test "shrinking stale edits ambiguous hunks traversal and unicode truncation" {
     }
 }
 
-test "scrub secrets and save the original long log" {
+test "scrub secrets before saving a long log" {
     provide { std.sys.MemFs, sql.sqlite.Memory } {
         ledger.init()?
         ledger.begin("s", 1)?
         let raw = "Authorization: Bearer sensitive\n"
         for i in 0..1000 { raw.push("abcdefghij\n") }
         let r = gate.ToolReceipt { session: "s", turn: 1, call_id: "log", tool: "fs_read", target: "a", status: 0, output: "" }
-        post_execute(mut r, raw, 10, 100, true)?
+        post_execute(mut r, raw, 10, 100, true, "")?
         assert !r.output.contains("sensitive")
         assert r.output.contains("[ctx: 10/100 | turn: 1]")
-        assert std.sys.Fs.read_text(".pdxh/scratch/log.log")? == raw
+        assert std.sys.Fs.read_text(scratch_path(r))? == scrub(raw)
     }
 }
 
 pub layer Accept: gate.ApprovalGate {
-    fn ask(scope: str) -> gate.Reply { let _ = scope; .AllowOnce }
+    fn ask(request: gate.Request) -> gate.Reply { let _ = request; .AllowOnce }
 }
 
 test "symlink traversal and concurrent edits cannot flush" {

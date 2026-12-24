@@ -9,11 +9,23 @@ priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process }
     cmd.timeout_ns = 120000000000
     cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1",
         "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"])
-    cmd.args = ["--no-pager", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+    cmd.args = ["--no-pager", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+        "-c", "core.attributesFile=/dev/null", "-c", "submodule.recurse=false", "-c", "protocol.allow=never"]
     cmd.args.append_cloned(args)
     let out = std.sys.run_bytes(cmd, 65536)?
     if out.truncated || out.status != .Code(0) { fail .Conflict }
-    std.text.from_utf8_slice(out.stdout) ?? ""
+    let .Ok(result) = try std.text.from_utf8_slice(out.stdout) else { fail .Invalid }
+    move result
+}
+
+// Check the effective repository config including conditional includes.
+// Refuse arbitrary filter names before any checkout or index conversion.
+priv fn check_filters(dir: str) needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let keys = git(dir, ["config", "--includes", "--name-only", "--list"])?
+    for key in keys.lines() {
+        let lower = std.text.ascii_lower_str(key)
+        if lower.starts_with("filter.") || lower == "core.worktree" { fail .Denied }
+    }
 }
 
 pub fn worktree(args: Vec<str>, plain: bool) needs {
@@ -21,7 +33,8 @@ pub fn worktree(args: Vec<str>, plain: bool) needs {
 } fails { std.sys.IoError, Problem } {
     let modes: Vec<str> = ["run", "chat", "dry", "socket", "host", "headless"]
     if (args.len() != 4 && !(args.len() == 3 && args[1] == "chat")) || !modes.contains(args[1]) { fail .Invalid }
-    let port = engine_port(std.sys.Env.var("PDXH_ENGINE_PORT"))?
+    let _ = engine_port(std.sys.Env.var("PDXH_ENGINE_PORT"))?
+    check_filters(".")?
     if !git(".", ["rev-parse", "--show-prefix"])?.trim().is_empty() ||
         !git(".", ["ls-tree", "HEAD", "--", ".pdxh"])?.is_empty() { fail .Outside }
     let lock = lock_workspace()?
@@ -33,7 +46,9 @@ pub fn worktree(args: Vec<str>, plain: bool) needs {
     let id = "s${std.sys.Clock.now()}"
     let path = ".pdxh/worktrees/$id"
     if std.sys.Fs.exists(path)? || std.sys.Fs.exists(".pdxh/results/$id")? { fail .Conflict }
-    let _ = git(".", ["worktree", "add", "--detach", path.clone(), "HEAD"])?
+    let _ = git(".", ["worktree", "add", "--detach", "--no-checkout", path.clone(), "HEAD"])?
+    check_filters(path)?
+    let _ = git(path, ["reset", "--hard", "HEAD"])?
     std.sys.Stdio.eprintln("isolated workspace $path")
     let cmd = std.sys.command("/proc/self/exe")
     cmd.cwd = path.clone()
@@ -43,14 +58,19 @@ pub fn worktree(args: Vec<str>, plain: bool) needs {
     if args.len() == 4 { cmd.args.push(args[3].clone()) }
     let mode = std.sys.Env.var("PDXH_SANDBOX_FS") ?? "overlay"
     let verbose = std.sys.Env.var("PDXH_VERBOSE") ?? "0"
-    cmd.env = .Some(["PATH=/usr/bin:/bin", "PDXH_WORKTREE_SESSION=$id", "PDXH_VERBOSE=$verbose",
-        "PDXH_ENGINE_PORT=$port", "PDXH_SANDBOX_FS=$mode"])
+    let env: Vec<str> = ["PATH=/usr/bin:/bin", "PDXH_WORKTREE_SESSION=$id", "PDXH_VERBOSE=$verbose",
+        "PDXH_SANDBOX_FS=$mode"]
+    for name in ["PDXH_ENGINE_PORT", "PDXH_ENGINE_PORTS", "TERM"] {
+        if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") }
+    }
+    cmd.env = .Some(move env)
     let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit,
         own_group: false, reset_sigpipe: true }
     let child = std.sys.spawn_io(cmd, opts)?
     let status = std.sys.IoChild.wait(move child)?
     // Preserve the isolated ledger and a binary patch before cleanup. Leave
     // the checkout for inspection if exporting the changes fails.
+    check_filters(path)?
     let _ = git(path, ["add", "--intent-to-add", "--all", "--", ".", ":(exclude).pdxh"])?
     let _ = git(path, ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--output=.pdxh/changes.patch", "HEAD", "--", ".", ":(exclude).pdxh"])?
     archive_worktree(id)?

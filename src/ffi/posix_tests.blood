@@ -15,32 +15,35 @@ test "terminal approval rejects empty input and remembers only exact scopes" {
     provide { std.sys.Stdio.Capture, gate.TuiApprovalGate } {
         let scopes: Vec<str> = []
         std.sys.Stdio.Capture.feed_text("scope\n")
-        assert gate.authorize(.Tier2_WorkspaceWrite, .Shell, "test", mut scopes) == .Commit
-        assert gate.authorize(.Tier2_WorkspaceWrite, .Shell, "test", mut scopes) == .Commit
-        assert gate.authorize(.Tier2_WorkspaceWrite, .Shell, "different", mut scopes) == .Rejected
+        assert gate.pre_execute(.Tier2_WorkspaceWrite, .Shell, gate.Request { session: "s", turn: 1, call_id: "id", scope: "test" }, mut scopes) == .Commit
+        assert gate.pre_execute(.Tier2_WorkspaceWrite, .Shell, gate.Request { session: "s", turn: 1, call_id: "id", scope: "test" }, mut scopes) == .Commit
+        assert gate.pre_execute(.Tier2_WorkspaceWrite, .Shell, gate.Request { session: "s", turn: 1, call_id: "id", scope: "different" }, mut scopes) == .Rejected
     }
 }
 
 namespace pdxh.gate
 
-test "Unix approval checks peer and routes one JSON frame" {
-    provide { std.sys.Host } {
+test "Unix approval requires peer credentials and a matching nonce" {
+    provide { std.sys.Host, PeerOnly } {
         let uid = std.os.current_euid() ?? 0
+        let request = Request { session: "s", turn: 1, call_id: "a", scope: "test", nonce: "current" }
         for value in ["allow_once", "reject", "unknown"] {
             let (peer, server) = std.sys.Unix.pair()?
             defer std.sys.Net.close_quiet(move peer)
             defer std.sys.Net.close_quiet(move server)
-            std.sys.Net.send(peer, "{\"decision\":\"$value\"}\n")?
-            let answer = respond(server, uid, "test", std.sys.Clock.now())?
-            assert (answer == .AllowOnce) == (value == "allow_once")
+            std.sys.Net.send(peer, "{\"decision\":\"$value\",\"nonce\":\"current\"}\n")?
+            let answer = respond(server, uid, request, std.sys.Clock.now())?
+            assert (answer == .Some(.AllowOnce)) == (value == "allow_once")
+            assert (answer == .Some(.Reject)) == (value == "reject")
             let response = std.bytes.Bytes.new()
             assert std.sys.Net.recv(peer, mut response)? > 0
-            assert response.to_str()? == "{\"scope\":\"test\"}\n"
+            assert response.to_str()? == "${std.json.encode(request)}\n"
         }
+        assert parse_decision("{\"decision\":\"allow_scope\",\"nonce\":\"old\"}", "current")?.is_none()
         let (client, wrong) = std.sys.Unix.pair()?
         defer std.sys.Net.close_quiet(move client)
         defer std.sys.Net.close_quiet(move wrong)
-        assert respond(wrong, uid ^ 1, "test", std.sys.Clock.now())? == .Reject
+        assert respond(wrong, uid ^ 1, request, std.sys.Clock.now())?.is_none()
     }
 }
 
@@ -62,7 +65,7 @@ test "shell sandbox has an ephemeral workspace, private tmp and isolated namespa
         assert check_shell("test ! -e /tmp/probe", 5000, false)?.status == 0
         assert check_shell("printf x > '$marker'", 5000, false)?.status != 0
         let bg = check_shell("printf x > '$marker'", 1000, true)?
-        assert bg.output.starts_with("job: ")
+        assert bg.status == 202 && bg.output.starts_with("job: ")
         std.sys.Clock.sleep(std.time.Duration { ns: 200000000 })
         assert std.sys.Fs.read_text(marker)? == "private"
     }
@@ -81,6 +84,8 @@ test "shell masks secret trees and refuses socket creation in both backends" {
         std.sys.write_text("$path/nested/.aws/credentials", "secret")?
         std.sys.write_text("$path/nested/.env.local", "secret")?
         std.sys.write_text("$path/nested/source", "original")?
+        std.sys.Fs.symlink("source", "$path/nested/.ENV.link")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$path/nested/.env.local"), std.path.OsPath.from_str("$path/alias"))?
         for i in 0..520 { std.sys.write_text("$path/file-$i", "text")? }
         let listener = std.sys.Unix.listen("$path/control.sock", 1)?
         defer std.sys.Net.close_quiet(move listener)
@@ -92,7 +97,7 @@ test "shell masks secret trees and refuses socket creation in both backends" {
         for mode in ["memfd", "overlay"] {
             let cmd = std.sys.command(std.sys.Fs.resolve("pdxh")?)
             cmd.cwd = path.clone()
-            cmd.args = ["__sandbox_init", "8000", mode.clone(), "set -eu; test ! -r nested/.aws/credentials; test ! -r nested/.env.local; grep -qx original nested/source; test -f file-519; echo changed >nested/source; test -s nested/source; printenv PDXH_SANDBOX_FS"]
+            cmd.args = ["__sandbox_init", "8000", mode.clone(), "set -eu; test ! -r nested/.aws/credentials; test ! -r nested/.env.local; test ! -r nested/.ENV.link; test ! -r alias; grep -qx original nested/source; test -f file-519; echo changed >nested/source; test -s nested/source; printenv PDXH_SANDBOX_FS"]
             cmd.timeout_ns = 10000000000
             let out = std.sys.run_bytes(cmd, 4096)?
             assert out.status == .Code(0)

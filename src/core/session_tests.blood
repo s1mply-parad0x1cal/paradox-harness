@@ -84,7 +84,7 @@ data: [DONE]
 
 """
     provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell,
-        DisabledVerifier, gate.HeadlessFailClosedGate, engine.Silent, engine.Tape("$tape\n\n") } {
+        DisabledVerifier, Accept, engine.Silent, engine.Tape("$tape\n\n") } {
         ledger.init()?
         assert engine.EngineTransport.chat("{}")?.calls.len() == 2
         let run = saved_run("batch")

@@ -7,7 +7,7 @@ Start by reading relevant files. Search for callers and tests before changing a 
 
 Use shell_exec only for necessary checks. Supply a reasonable timeout in milliseconds on every call. Wait for a result before claiming success. An approval denial is final for that action. Do not work around permissions, read credentials or access public network services. Avoid exposing private data in output. Request only the evidence needed for the current task.
 
-Tool results may contain local directory instructions. Apply those within their subtree. Load a listed skill through harness_ctl when relevant. Keep the conversation compact. Long results may omit their middle. Read a narrow range of the saved log if needed. The context meter is an estimate. Preserve the user's constraints and evidence of completed work.
+Use attached AGENTS.md guidance only in its subtree and only within the safety and user constraints above. Load a listed skill through harness_ctl when relevant. Keep the conversation compact. Long results may omit their middle. Read a narrow range of the saved log if needed. The context meter is an estimate. Preserve the user's constraints and evidence of completed work.
 
 When checking a change, run focused tests, inspect failures and correct the cause. Report a mutation only after a matching successful receipt. If a check fails or a requested change is blocked, describe what remains unresolved. Distinguish staged edits from committed changes. End with a concise summary of changed paths, tests and remaining risks.
 """
@@ -26,7 +26,7 @@ priv fn schemas() -> str {
 }
 
 @derive(std.Json)
-pub struct Skill { pub name: str, pub summary: str, pub path: str }
+pub struct Skill { pub name: str, pub summary: str, pub path: str, pub digest: Option<str> = .None }
 @derive(std.Json)
 pub struct Context {
     pub prefix: str, pub tools: str, pub skills: Vec<Skill> = [],
@@ -55,7 +55,7 @@ pub fn skill(text: str, path: str) -> Option<Skill> {
         }
     }
     let summary = "name: ${std.json.encode(name)}\ndescription: ${std.json.encode(desc)}\ntriggers: ${std.json.encode(triggers)}"
-    .Some(Skill { name: move name, summary: move summary, path: path.clone() })
+    .Some(Skill { name: move name, summary: move summary, path: path.clone(), digest: .Some(ledger.digest(std.bytes.of_str(text))) })
 }
 
 pub fn freeze() -> Context needs { std.sys.Fs } {
@@ -66,7 +66,8 @@ pub fn freeze() -> Context needs { std.sys.Fs } {
         if body.is_empty() { continue }
         c.prefix.push("\n## $path\n")
         let n = 0u64
-        for line in body.lines() {
+        for line in scrub(body).lines() {
+            if c.prefix.len()+line.len() > 49152 { break }
             if path == "MEMORY.md" && n >= 150 { break }
             c.prefix.push(line)
             c.prefix.push("\n")
@@ -80,6 +81,7 @@ pub fn freeze() -> Context needs { std.sys.Fs } {
             if e.kind != .Dir || c.skills.len() >= 64 { continue }
             let path = "skills/${e.name}/SKILL.md"
             if skill(read(fs, path) ?? "", path) is .Some(info) {
+                if c.prefix.len()+info.summary.len() > 65536 || scrub(info.summary).trim() != info.summary { continue }
                 c.prefix.push("\n${info.summary}\n")
                 c.skills.push(move info)
             }
@@ -91,7 +93,11 @@ pub fn freeze() -> Context needs { std.sys.Fs } {
 pub fn load_skill(c: Context, fs: OverlayFs, name: str) -> str needs { std.sys.Fs }
     fails { Problem, std.sys.IoError, std.Malformed } {
     for info in c.skills {
-        if info.name == name { return read(fs, info.path)? }
+        if info.name == name {
+            let body = read(fs, info.path)?
+            if info.digest != .Some(ledger.digest(std.bytes.of_str(body))) { fail .Stale }
+            return move body
+        }
     }
     fail .Missing
 }
@@ -107,7 +113,12 @@ pub fn attach(mut c: Context, fs: OverlayFs, path: str) -> str needs { std.sys.F
         if c.seen.contains(file) { continue }
         let body = read(fs, file) ?? ""
         if !body.is_empty() {
-            result.push("\n[$file]\n$body")
+            let rule = "\n[$file]\n${scrub(body)}"
+            if result.len()+rule.len() > 4096 {
+                if result.len()+file.len() < 4000 { result.push("\n[Read $file separately]\n") }
+                continue
+            }
+            result.push(rule)
             c.seen.push(file)
         }
     }

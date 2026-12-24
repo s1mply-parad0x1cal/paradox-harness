@@ -65,6 +65,12 @@ priv fn slash(mut run: Run, input: str) needs { Console, sql.Db, Changes, std.sy
         undo_turn(run.session, turn)?
         Console.say("Restored turn $turn")
         run.context.messages.push(message("user", "Turn $turn was rolled back. Read fresh stamps before editing."))
+    } else if cmd == "/discard" {
+        if !run.dry { fail .Denied }
+        for row in run.fs.changed { ledger.abandon(row)? }
+        run.fs = overlay()
+        Console.say("Discarded staged edits")
+        run.context.messages.push(message("user", "Staged changes discarded. Read the workspace again."))
     } else if cmd == "/diff" {
         session_diff(run)?
         if run.dry && !run.fs.changed.is_empty() {
@@ -93,29 +99,25 @@ priv fn slash(mut run: Run, input: str) needs { Console, sql.Db, Changes, std.sy
         Console.say("Pruned $count tool outputs")
     } else if cmd == "/verify" {
         let task = if arg.is_empty() { "Verify the most recent task against the tool evidence." } else { arg.clone() }
-        let evidence = compact(scrub(std.text.join(run.context.messages, "\n")))
-        match Verifier.verify_subagent(task, evidence) {
+        match verify_receipts(run, task)? {
             .Pass => Console.say("Pass"),
             .Hold(reason) => Console.say("Hold · $reason"),
         }
     } else {
-        Console.say("/sessions   /resume [id]   /new   /model\n/rename [title]   /fork [title]   /export [md|json]   /delete\n/undo [turn]   /diff   /tier read|dry|chat|host   /think on|off|verifier\n/skill name   /verify [task]   /compact   /clear   /quit")
+        Console.say("/sessions   /resume [id]   /new   /model\n/rename [title]   /fork [title]   /export [md|json]   /delete\n/undo [turn]   /diff   /discard   /tier read|dry|chat|host   /think on|off|verifier\n/skill name   /verify [task]   /compact   /clear   /quit")
     }
 }
 
 priv fn redirect_turn(mut run: Run) needs { Console, std.sys.Fs }
     fails { Problem, std.sys.IoError, std.Malformed } {
     let update = Console.redirect()
-    if std.sys.Fs.exists(".pdxh/cancel")? {
-        std.sys.Fs.remove(".pdxh/cancel")?
-        Console.say("Cancelled")
-        return
-    }
-    if update.is_empty() && std.sys.Fs.exists(".pdxh/steer")? {
-        let info = std.sys.Fs.lstat(".pdxh/steer")?
-        if info.kind != .File || info.len > 8192 { fail .Invalid }
-        update = std.sys.Fs.read_text(".pdxh/steer")?
-        std.sys.Fs.remove(".pdxh/steer")?
+    let cancel = control_file(".pdxh/cancel")
+    if cancel { std.sys.Fs.remove(".pdxh/cancel")? }
+    if Console.interrupted() || cancel {
+        // Explicit keyboard intent wins. Do not carry a stale redirect into the next turn.
+        if control_file(".pdxh/steer") { std.sys.Fs.remove(".pdxh/steer")? }
+    } else if update.is_empty() && control_file(".pdxh/steer") {
+        update = consume_steer()?
     }
     if update.is_empty() { Console.say("Cancelled"); return }
     Console.say("↳ $update")
@@ -275,7 +277,7 @@ priv fn activate(run: Run, target: Model, base: Panel, prompt: str) needs { Cons
 
 pub fn chat_ui(model: str, port: u16, prompt: str, resume: Option<str>)
     needs { Changes, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs,
-        std.sys.Clock, sql.Db, std.os.Libc, SandboxSys, terminal.HostSys, std.os.ExitCleanup, engine.Monitor,
+        std.sys.Clock, std.sys.Random, sql.Db, std.os.Libc, SandboxSys, terminal.HostSys, std.os.ExitCleanup, engine.Monitor,
         http.HostLookup, http.Tls, std.sys.Poll }
     fails { sql.Error, Problem } {
     let tree = std.sys.Env.var("PDXH_WORKTREE_SESSION")

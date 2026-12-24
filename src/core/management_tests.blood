@@ -25,7 +25,7 @@ test "rename updates both title copies and checksum without consuming recovery n
 
 test "fork preserves prefix and prompts but isolates evidence and delete preserves rollback" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell,
-        DisabledVerifier, gate.HeadlessFailClosedGate } {
+        DisabledVerifier, Accept } {
         ledger.init()?
         let run = saved_run("parent")
         run.prompts.push(0)

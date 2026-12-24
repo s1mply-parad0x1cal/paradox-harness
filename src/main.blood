@@ -22,7 +22,7 @@ pub fn main()
             return
         }
         let plain = for i in 0..args.len() {
-            if args[i] == "--plain" && (i == 0 || (i <= 4 && (args[0] == "chat" || args[0] == "--worktree"))) {
+            if args[i] == "--plain" && (i == 0 || (i == 1 && (args[0] == "chat" || args[0] == "--worktree")) || (i == 2 && args[0] == "--worktree" && args[1] == "chat")) {
                 let _ = args.remove(i) ?? ""
                 break true
             }
@@ -35,7 +35,7 @@ pub fn main()
         if args[0] == "replay" && (args.len() == 2 || (args.len() == 3 && args[2] == "--fault")) {
             let tape = std.sys.Fs.read_text(args[1])?
             if tape.len() > 8388608 { fail .TooLarge }
-            std.sys.Stdio.write_out(simulate(tape, args.len() == 3)?)?
+            std.sys.Stdio.write_out(terminal.sanitize(simulate(tape, args.len() == 3)?))?
             return
         }
         provide { std.os.Libc, LinuxFs, SandboxSys, WorkspaceFs("."), WorkspaceChanges(".") } {
@@ -54,10 +54,9 @@ pub fn main()
             }
             let resume: Option<str> = .None
             if args[0] == "sessions" && args.len() == 1 {
-                let lock = lock_workspace()?
-                defer std.sys.Fs.close_quiet(move lock)
-                provide { sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
-                    open_ledger()?
+                if !std.sys.Fs.exists(".pdxh/ledger.db")? { return }
+                provide { sql.sqlite.Open(".pdxh/ledger.db", .{}), sql.ReadOnly } {
+                    if sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='chat_sessions'", [])? == 0 { return }
                     for row in ledger.history()? { std.sys.Stdio.write_out("${summary_line(row)}\n")? }
                 }
                 return

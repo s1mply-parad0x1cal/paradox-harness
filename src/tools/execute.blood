@@ -14,14 +14,33 @@ pub struct Run {
 }
 
 pub fn receipt(run: Run, call: Call) -> gate.ToolReceipt {
+    let target = if call.tool == "shell_exec" { scrub(call.command).trim() }
+        else if call.tool == "code_search" { scrub(call.pattern).trim() }
+        else if call.tool == "harness_ctl" { scrub("${call.action} ${call.name}").trim() }
+        else if call.tool == "fs_read" || call.tool == "fs_write" || call.tool == "fs_edit" { call.path.clone() }
+        else { "" }
     gate.ToolReceipt { session: run.session.clone(), turn: run.turn, call_id: call.id.clone(),
-        tool: call.tool.clone(), target: call.path.clone(), status: 1, output: "" }
+        tool: call.tool.clone(), target, status: 1, output: "" }
 }
 
 pub fn estimate(c: Context) -> u64 {
     let bytes = c.prefix.len() + c.tools.len()
     for msg in c.messages { bytes += msg.len() }
     (bytes + 3) / 4
+}
+
+priv fn proposal(r: gate.ToolReceipt, scope: str, preview: str) -> gate.Request {
+    gate.Request { session: r.session.clone(), turn: r.turn, call_id: r.call_id.clone(),
+        scope: scope.clone(), preview: preview.clone() }
+}
+
+priv fn review_file(mut run: Run, r: gate.ToolReceipt, tool: str, before: str, after: str, existed: bool)
+    needs { gate.ApprovalGate } fails { Problem } {
+    let source = if existed { r.target.clone() } else { "/dev/null" }
+    let .Ok(diff_text) = try diff.format_unified(before, after, source, r.target, 3).to_str() else { fail .Invalid }
+    let preview = "${numbered(diff_text, before)}\nAfter ${stamp(after)} · existed=$existed"
+    let request = proposal(r, "$tool ${r.target}", preview)
+    if gate.pre_execute(run.tier, .Write, request, mut run.scopes) != .Commit { fail .Denied }
 }
 
 priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
@@ -31,29 +50,25 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
     let write = call.tool == "fs_write"
     let file = edit || write || call.tool == "fs_read"
     let action = gate.Action.Read
-    let log = call.tool == "fs_read" && scratch(call.path)
+    let log = call.tool == "fs_read" && scratch(call.path) && call.path.starts_with(scratch_prefix(run.session))
     if file && !log && !relative(call.path) { action = .Outside }
     else if edit || write {
-        if run.tier == .Tier0_PureSim { action = .Simulate }
-        else if write && inspect(call.path)? { action = .Destructive }
-        else { action = .Write }
+        // Staging is memory-only. Publication always goes through review_file.
+        action = .Simulate
     }
     let ctl = call.tool == "harness_ctl"
     let shell = call.tool == "shell_exec"
     if shell { action = .Shell }
-    if ctl && call.action == "undo_turn" { action = .Destructive }
+    if ctl && (call.action == "undo_turn" || call.action == "verify_subagent") { action = .Destructive }
     if run.smoke && ((file && call.path != "value.txt") || write ||
         (shell && (call.command != "grep -qx green value.txt" || call.background)) ||
         (!file && !shell)) { action = .Outside }
     let scope = if shell { "shell_exec ${call.command} timeout_ms=${call.timeout_ms} background=${call.background}" }
-        else if run.interactive && file { "${call.tool} ${call.path}" }
-        else { "${call.tool} ${call.action} ${call.path}" }
-    // Defer interactive file approval until the exact preimage and diff are known.
-    let review = run.interactive && run.tier == .Tier2_WorkspaceWrite &&
-        (edit || (write && action == .Destructive)) && action != .Outside
-    let preflight = if review { gate.Action.Write } else { action }
+        else if ctl && call.action == "undo_turn" { "undo session ${run.session} turn ${run.turn}" }
+        else if ctl { "harness_ctl ${r.target}" }
+        else { "${call.tool} ${call.path}" }
     if shell && run.dry { fail .Denied }
-    let outcome = gate.authorize(run.tier, preflight, scope, mut run.scopes)
+    let outcome = gate.pre_execute(run.tier, action, proposal(r, scope, ""), mut run.scopes)
     if outcome == .Rejected { fail .Denied }
     if shell {
         if outcome != .Commit { fail .Denied }
@@ -67,9 +82,8 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
         return "turn restored"
     }
     if ctl && call.action == "verify_subagent" {
-        if run.tier == .Tier0_PureSim { fail .Denied }
-        let evidence = compact(std.text.join(run.context.messages, "\n"))
-        match Verifier.verify_subagent(call.name, evidence) {
+        if outcome != .Commit { fail .Denied }
+        match verify_receipts(run, call.name)? {
             .Pass => return "Pass",
             .Hold(reason) => { r.status = 1; return "Hold: $reason" },
         }
@@ -92,29 +106,42 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
     if !file { fail .Invalid }
     if log { return lines(scratch_text(call.path)?, call.first, call.last)? }
     let exists = run.fs.files.exists(call.path)? || inspect(call.path)?
-    if write && action == .Write && exists { fail .Stale }
     let before = if exists { read(run.fs, call.path)? } else { "" }
     if !write && !exists { fail .Missing }
     if !edit && !write {
         let body = lines(before, call.first, call.last)?
-        return "$body${attach(mut run.context, run.fs, call.path)}"
+        return move body
     }
-    if edit && !ledger.observed(r, call.tag)? { fail .Stale }
+    if edit && !run.fs.files.exists(call.path)? && !ledger.observed(r, call.tag)? { fail .Stale }
     let after = if edit { patch(before, call)? }
         else { call.content.clone() }
     if after.len() > 1048576 { fail .TooLarge }
-    let delta = diff.format_unified(before, after, call.path, call.path, 3).to_str()?
-    if review && !run.dry && !gate.review(scope, numbered(delta, before), mut run.scopes) { fail .Denied }
-    if outcome == .Commit {
-        if run.fs.files.exists(call.path)? { fail .Conflict }
-        ledger.save(r, ledger.Image { path: call.path.clone(), existed: exists,
-            original: std.bytes.of_str(before), expected: std.bytes.of_str(after) })?
+    let delta = diff.format_unified(scrub(before), scrub(after), call.path, call.path, 3).to_str()?
+    if run.tier != .Tier0_PureSim {
+        if !run.dry { review_file(mut run, r, call.tool, before, after, exists)? }
+        let img = ledger.Image { path: call.path.clone(), existed: exists,
+            original: std.bytes.of_str(before), expected: std.bytes.of_str(after) }
+        // A replacement of a staged version still compares against the disk pre-image.
+        for prior in run.fs.changed {
+            if prior.target == call.path {
+                let first = ledger.staged(prior)?
+                img.original = first.original.clone()
+                img.existed = first.existed
+                break
+            }
+        }
+        ledger.save(r, img)?
         r.status = 100
+    } else {
+        if (try std.path.parent(call.path)) is .Ok(parent) { run.fs.files.make_dir_all(parent)? }
+        run.fs.files.write(call.path, std.bytes.of_str(after))?
     }
-    if (try std.path.parent(call.path)) is .Ok(parent) { run.fs.files.make_dir_all(parent)? }
-    run.fs.files.write(call.path, std.bytes.of_str(after))?
-    let extra = if edit { attach(mut run.context, run.fs, call.path) } else { "" }
-    "stamp: ${stamp(after)}\n$delta$extra"
+    "stamp: ${stamp(after)}\n$delta"
+}
+
+priv fn preflight(img: ledger.Image) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let exists = inspect(img.path)?
+    if exists != img.existed || (exists && std.sys.Fs.read(img.path)? != img.original) { fail .Stale }
 }
 
 pub fn flush(mut run: Run) needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.Db }
@@ -125,21 +152,27 @@ pub fn flush(mut run: Run) needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.D
         if !ledger.pending(r)? { fail .Denied }
         let img = ledger.staged(r)?
         if img.expected != run.fs.files.read(r.target)? { fail .Conflict }
-        let exists = inspect(img.path)?
-        if exists != img.existed || (exists && std.sys.Fs.read(img.path)? != img.original) { fail .Stale }
-        if run.dry {
-            let scope = "flush ${r.target}"
-            if run.interactive {
-                let .Ok(before) = try std.text.from_utf8_slice(img.original) else { fail .Invalid }
-                let .Ok(after) = try std.text.from_utf8_slice(img.expected) else { fail .Invalid }
-                let .Ok(delta) = try diff.format_unified(before, after, img.path, img.path, 3).to_str() else { fail .Invalid }
-                if !gate.review(scope, numbered(delta, before), mut run.scopes) { fail .Denied }
-            } else if gate.pre_execute(run.tier, .Destructive, scope) != .Commit { fail .Denied }
-        }
+        preflight(img)?
+        let .Ok(before) = try std.text.from_utf8_slice(img.original) else { fail .Invalid }
+        let .Ok(after) = try std.text.from_utf8_slice(img.expected) else { fail .Invalid }
+        review_file(mut run, r, "flush", before, after, img.existed)?
         approved.push(move img)
     }
-    for i in 0..approved.len() {
-        commit_image(run.session, run.fs.changed[i].turn, approved[i], false)?
+    run.fs.changed.reverse()
+    defer { run.fs.changed.reverse() }
+    for img in approved {
+        let next = run.fs.changed.len()-1
+        let turn = run.fs.changed[next].turn
+        // Remove a completed or aborted attempt, leaving later items retryable.
+        let result = try { commit_image(run.session, turn, img, false)?; true } catch {
+            Problem.Stale | Problem.Conflict | Problem.Denied | std.sys.IoError { .. } => false,
+            _ => ?
+        }
+        if !ledger.pending(run.fs.changed[next])? {
+            let _ = run.fs.changed.try_pop()
+            run.fs.files.remove(img.path)?
+        }
+        if !result { fail .Conflict }
     }
     run.fs = overlay()
 }
@@ -147,6 +180,8 @@ pub fn flush(mut run: Run) needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.D
 pub fn execute(mut run: Run, call: Call) -> gate.ToolReceipt
     needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.Db, Shell, Verifier }
     fails { Problem, std.sys.IoError, sql.Error } {
+    if !valid_id(call.id) { fail .Invalid }
+    if ledger.used(run.session, run.turn, call.id)? { fail .Conflict }
     let r = receipt(run, call)
     let result = try {
         r.status = 0
@@ -164,11 +199,31 @@ pub fn execute(mut run: Run, call: Call) -> gate.ToolReceipt
         std.sys.IoError { .. } => { r.status = 1; "error: filesystem failure" },
         _ => ?
     }
-    post_execute(mut r, result, estimate(run.context), run.context.limit, run.tier != .Tier1_ReadOnly)?
+    let rules = if (r.status == 0 || r.status == 100) && relative(call.path) &&
+        (call.tool == "fs_read" || call.tool == "fs_write" || call.tool == "fs_edit") {
+        attach(mut run.context, run.fs, call.path)
+    } else { "" }
+    let spill = run.tier != .Tier1_ReadOnly && !(call.tool == "fs_read" && scratch(call.path))
+    post_execute(mut r, result, estimate(run.context), run.context.limit, spill, rules)?
     if r.status == 100 && (call.tool == "fs_write" || call.tool == "fs_edit") {
-        run.fs.changed.push(r.clone())
-        if !run.dry {
-            flush(mut run)?
+        // Preflight and journal creation can both fail before the WAL takes
+        // ownership. Never leave a live receipt looking like a staged dry edit.
+        errdefer { if !run.dry { let _ = (try ledger.abandon(r)).is_ok() } }
+        let img = ledger.staged(r)?
+        if run.dry {
+            if (try std.path.parent(call.path)) is .Ok(parent) { run.fs.files.make_dir_all(parent)? }
+            run.fs.files.write(call.path, img.expected)?
+            for i in 0..run.fs.changed.len() {
+                if run.fs.changed[i].target == r.target {
+                    ledger.abandon(run.fs.changed[i])?
+                    let _ = run.fs.changed.try_remove(i)
+                    break
+                }
+            }
+            run.fs.changed.push(r.clone())
+        } else {
+            preflight(img)?
+            commit_image(run.session, run.turn, img, false)?
             r.status = 0
         }
     }

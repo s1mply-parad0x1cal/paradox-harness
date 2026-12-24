@@ -1,8 +1,8 @@
 namespace pdxh
 
-priv fn seed_chats(root: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+priv fn seed_chats(root: str) needs { std.sys.Fs, std.sys.Clock, LinuxFs, std.os.Libc } fails { std.sys.IoError, sql.Error } {
     std.sys.Fs.create_dir_mode("$root/.pdxh", 448)?
-    provide { sql.sqlite.Open("$root/.pdxh/ledger.db", .{}) } {
+    provide { WorkspaceFs(root), sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
         ledger.init()?
         for id in ["alpha", "beta"] {
             let run = Run { session: id.clone(), turn: 1, title: id.clone(), fs: overlay(),
@@ -13,7 +13,7 @@ priv fn seed_chats(root: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sy
 }
 
 test "PTY manages filtered history without inference and confirms only the selected deletion" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, LinuxFs } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
         seed_chats(tmp.path())?
@@ -51,7 +51,7 @@ test "PTY manages filtered history without inference and confirms only the selec
 }
 
 test "PTY active rename persists through checkpoint and fork clears host and queued prompts" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, LinuxFs } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
         seed_chats(tmp.path())?
@@ -98,7 +98,7 @@ test "session editor follows the caret and keeps it visible on narrow screens" {
 }
 
 test "PTY blocked history fork creates no branch and cancellation preserves both chats" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, LinuxFs } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
         seed_chats(tmp.path())?

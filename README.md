@@ -28,8 +28,7 @@ blood lint src tests
 
 Only the initial package fetch needs GitHub. Offline tests exercise real
 PTYs, an ephemeral loopback SSE fixture, Unix sockets, shell commands and
-a Clang compile. Leave the approval socket free for the PTY tests and run
-them in a login session with a writable `/run/user/$UID`. Use a Linux x86-64
+a Clang compile. The PTY tests use private workspace sockets. Use a Linux x86-64
 host with a merged `/usr`, glibc with pidfd wrappers, user namespaces,
 tmpfs, procfs, seccomp, `openat2`, `renameat2` and `close_range`.
 The launcher needs no external sandbox, timeout utility, Python or
@@ -90,18 +89,28 @@ to the worker. Verify its placement before using these inference examples.
 | `headless` | Tier 2 with all approval prompts rejected |
 | `host` | Explicit Tier 3 with automatic shell and overwrite approval |
 
-Line-oriented approvals accept `once`, `scope` or `reject`. Scope applies to the same
-action in this session. In socket mode or interactive chat, connect to
-`/run/user/$UID/pdxh-approve.sock` while approval is pending. Read the JSON
-line containing `scope`, then send one newline-terminated frame such as
-`{"decision":"allow_once"}`. Other decisions are `allow_scope` and `reject`.
-The listener checks peer credentials and fails closed after 30 seconds.
+Tier 2 requires approval for every file creation, replacement and edit across
+all interfaces. Dry mode requests approval at publication. Line-oriented
+approvals accept `once`, `scope` or `reject`. A file scope covers only the
+same operation, path and proposal, including before and after stamps.
+Shell scopes include the command, timeout and background flag. Model
+requests for undo or verification require fresh approval each time.
+
+**Socket protocol change.** In socket mode or interactive chat, connect to
+the workspace's `.pdxh/approve.sock` while approval is pending. Read one
+complete JSON line containing `workspace`, `session`, `turn`, `call_id`,
+`scope`, `preview` and `nonce`. Review the request and echo the exact nonce
+in a newline-terminated reply, for example
+`{"decision":"allow_once","nonce":"<received nonce>"}`. Other decisions
+are `allow_scope` and `reject`. The same-UID listener allows five seconds
+per peer and 30 seconds overall. Malformed and mismatched replies are
+ignored. A stale socket is reclaimed under the workspace lock.
 
 Set `PDXH_VERBOSE=1` for live reasoning on stderr in line mode. Previous reasoning is
 excluded from subsequent requests. The Qwen 9B profile disables thinking.
 Create `.pdxh/cancel` to interrupt a stream and remove it before resuming.
 In chat mode, place a UTF-8 instruction of up to 8192 bytes in
-`.pdxh/steer` to interrupt and redirect the current turn. These controls
+a mode-0600 `.pdxh/steer` file to interrupt and redirect the current turn. These controls
 are checked between SSE events. Interactive chat also checks while waiting
 for data and consumes the cancel file. Allow up to twelve model requests per turn.
 
@@ -130,7 +139,7 @@ successful receipts (`OK`). Page Up and Page Down scroll the transcript.
 | Ctrl+O | Toggle the dim five-line reasoning preview and the one-line time and estimated token badge |
 
 Tier 2 prompts show numbered changes and a BLAKE3 pre-image stamp for
-edits and overwrites, or the sandbox command and timeout for shell runs.
+edits, creates and overwrites, or the sandbox command and timeout for shell runs.
 Press `y` once, `s` for the same scope, `n` to reject or uppercase `N`
 to enter a rejection note and redirect the model. The first keyboard or
 same-UID socket decision wins. If the socket is unavailable the keyboard
@@ -148,6 +157,7 @@ still works. An unanswered prompt rejects after 30 seconds.
 | `/model` | Reopen the picker and change the workspace default. Esc returns to the current session |
 | `/undo [turn]` | Reverse the specified turn or the current turn after checking the committed bytes |
 | `/diff` | Show net committed changes. In dry mode review staged files and approve or reject flushing them |
+| `/discard` | Drop remaining dry-mode edits without changing already published files |
 | `/tier read\|dry\|chat\|host` | Change permissions and clear remembered approvals. Host auto-approves writes and sandboxed commands |
 | `/think on\|off\|verifier` | Request reasoning for all calls, no calls or just the verifier |
 | `/skill NAME` | Append a discovered skill body without rebuilding the prefix |
@@ -244,21 +254,28 @@ arguments and scrubbed tool results. The title is scrubbed separately.
 
 - Session start reads optional `SOUL.md`, `USER.md`, `AGENTS.md`, the first
   150 lines of `MEMORY.md`, and YAML summaries from `skills/*/SKILL.md`.
-  Nested instructions and loaded skill bodies enter the trajectory.
+  Startup files are scrubbed and bounded. New chats pin skill content
+  hashes. Start a new chat to load a changed skill or an unpinned skill
+  from an older checkpoint. Nested instructions and loaded skill bodies
+  enter the trajectory.
   Starter files are in `templates/`.
-- `fs_edit` requires a matching whole-file BLAKE3 stamp from `fs_read`.
+- `fs_edit` requires the latest whole-file BLAKE3 stamp from a read or edit.
   Fuzzy mode allows trimmed whitespace on up to 32 unique whole lines.
-  `fs_write` asks before replacing an existing file. Text files are limited
+  Tier 2 also reviews new files. Text files are limited
   to 1 MiB. Search uses regex and nested gitignore rules with a traversal
   budget.
 - Treat `.pdxh/` as sensitive. The harness creates it with mode 0700.
   Receipts are scrubbed using pattern matching. Large results have a
-  middle section removed and the full raw text goes to
-  `.pdxh/scratch/<call_id>.log` for ranged reads. Redaction is heuristic.
+  middle section removed. The full scrubbed text goes to
+  `.pdxh/scratch/<session-hash>-<turn>-<call_id>.log` for same-session
+  ranged reads. Redaction is heuristic. Older scratch files may contain
+  unsanitized data and are no longer readable through the tool.
 - `harness_ctl` supports `load_skill` by name, `prune_subtask` by tool-call
   ID, `undo_turn`, and `verify_subagent` with the verification task in
-  `name`. The verifier makes one fresh, tool-free request and accepts only
-  an explicit Pass. The model checker covers the finite policy and receipt
+  `name`. Verification uses current-turn database receipts, independent
+  of chat pruning. Missing, unsuccessful, staged or excessive evidence
+  returns Hold. The verifier makes one tool-free request and accepts
+  only an explicit Pass. The model checker covers the finite policy and receipt
   classes in `src/gate/model_spec.blood`, separate from OS enforcement.
 
 ## Workspace transactions
@@ -272,7 +289,15 @@ The disk ledger uses [SQLite WAL](https://www.sqlite.org/wal.html) with
 `PENDING` intent with the receipt key, path, full BLAKE3 digests and
 pre-image. A missing file has a distinct marker. After file publication
 and directory sync, a single database transaction commits the intent and
-updates its exact receipt. A multi-file turn can commit partially.
+updates its exact receipt. A non-dry preflight failure abandons the
+unjournaled receipt. A rejected rename aborts the intent even when another
+writer created identical bytes. If the rename succeeded but a later step
+failed, recovery must verify the new state and sync the parent before
+granting undo rights. Uncertain or unreadable results stay pending.
+
+A multi-file flush or undo can finish partially. Inspect the receipts and
+retry the remaining work. Repeated dry edits coalesce against the original
+disk bytes and belong to the last staging turn.
 
 On startup the lock holder sweeps stale publication files from the private
 `.pdxh/stage/` directory. It checks pending work against current bytes.
@@ -310,7 +335,9 @@ saves its ledger and a binary Git diff in
 then removes the checkout. Review the patch before applying it. Ignored
 untracked files are excluded from the diff. A crash or failed export can
 leave a worktree for manual inspection. Git shares repository metadata
-and can use repository-local configuration.
+and can use repository-local configuration. The wrapper refuses filter
+drivers before checkout and export. Keep the checkout and Git configuration
+under your control throughout the run.
 
 ## Native shell sandbox
 
@@ -321,7 +348,9 @@ UID and GID 1000, switches roots and closes inherited descriptors above
 stderr. It exposes read-only `/usr`, minimal devices, a fresh read-only
 `/proc` and a private 64 MiB `/tmp`. It sets no-new-privileges and a
 native x86-64 seccomp allowlist that blocks sockets, namespace changes
-and mount operations. A setup failure stops the command.
+and mount operations. The launcher rejects terminal standard descriptors,
+blocks ioctl and prevents clearing the parent-death signal. A setup
+failure stops the command.
 
 - `PDXH_SANDBOX_FS=overlay` is the default. [OverlayFS](https://docs.kernel.org/filesystems/overlayfs.html)
   uses a read-only workspace lower layer and a temporary upper layer.
@@ -333,7 +362,8 @@ and mount operations. A setup failure stops the command.
   The copy has a 64 MiB per-file limit. Both modes use 256 MiB of tmpfs
   space for workspace changes or copies and permit 100 directory levels.
 - The initial scan hides `.pdxh*`, `.git`, `.blood`, `.toolchain`, `.aws`,
-  `.codex`, `.agents`, `.ssh` and `.env*` at every depth. Overlay mode
+  `.codex`, `.agents`, `.ssh`, `.env*`, common credential files and stores,
+  `.gitattributes` and `.gitmodules` at every depth, ignoring case. Overlay mode
   bind-mounts empty mode-0000 masks. Keep other secrets outside the
   tree. Newly appearing paths can race the scan. Git ignore patterns
   only affect search.
@@ -341,7 +371,8 @@ and mount operations. A setup failure stops the command.
   A monotonic [pidfd](https://man7.org/linux/man-pages/man2/pidfd_open.2.html)
   supervisor kills namespace PID 1 on expiry. Foreground capture is capped
   at 1 MiB. Background calls discard output and return a supervisor PID
-  that confirms launch only. Child limits disable core dumps and set
+  with status 202. This indicates dispatch only, never a verified successful
+  exit. Child limits disable core dumps and set
   2 GiB address space, 512 descriptors, 64 MiB file size and a process
   limit of 1024 per real UID. These limits do not provide an aggregate
   memory or CPU quota.

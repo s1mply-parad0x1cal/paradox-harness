@@ -3,27 +3,24 @@ namespace pdxh.gate
 @derive(Copy, Eq, Hash, Ord)
 pub enum Reply { AllowOnce, AllowScope, Reject }
 
+@derive(std.Json)
+pub struct Request {
+    pub session: str, pub turn: i64, pub call_id: str, pub scope: str,
+    pub preview: str = "", pub workspace: str = "", pub nonce: str = "",
+}
+
 pub service ApprovalGate {
-    fn ask(scope: str) -> Reply;
-    fn review(scope: str, preview: str) -> Reply { let _ = scope; let _ = preview; .Reject }
+    fn ask(request: Request) -> Reply;
 }
 
 pub layer HeadlessFailClosedGate: ApprovalGate {
-    fn ask(scope: str) -> Reply {
-        let _ = scope
-        .Reject
-    }
-}
-
-pub fn pre_execute(tier: Tier, action: Action, scope: str) -> Outcome needs { ApprovalGate } {
-    let d = classify(tier, action)
-    let reply = if d == .Ask { ApprovalGate.ask(scope) } else { Reply.Reject }
-    resolve(action, d, reply)
+    fn ask(request: Request) -> Reply { let _ = request; .Reject }
 }
 
 pub layer TuiApprovalGate: ApprovalGate needs { std.sys.Stdio } {
-    fn ask(scope: str) -> Reply {
-        std.sys.Stdio.eprintln("Approve ${std.json.encode(scope)}? [once/scope/reject]")
+    fn ask(request: Request) -> Reply {
+        if !request.preview.is_empty() { std.sys.Stdio.eprintln(terminal.sanitize(request.preview)) }
+        std.sys.Stdio.eprintln("Approve ${terminal.sanitize_visible(std.json.encode(request.scope))}? [once/scope/reject]")
         let input = std.bytes.Bytes.new()
         let n = std.sys.Stdio.read_in(mut input) ?? 0
         if n == 0 || n > 32 { return .Reject }
@@ -34,71 +31,103 @@ pub layer TuiApprovalGate: ApprovalGate needs { std.sys.Stdio } {
     }
 }
 
-pub fn authorize(tier: Tier, action: Action, scope: str, mut scopes: Vec<str>) -> Outcome needs { ApprovalGate } {
+// Scope grants bind the exact rendered proposal, including its pre/post stamps.
+pub fn pre_execute(tier: Tier, action: Action, request: Request, mut scopes: Vec<str>) -> Outcome needs { ApprovalGate } {
     let d = classify(tier, action)
-    if d != .Ask { return pre_execute(tier, action, scope) }
-    if scopes.contains(scope) { return resolve(action, d, .AllowScope) }
-    let reply = ApprovalGate.ask(scope)
-    if reply == .AllowScope { scopes.push(scope.clone()) }
+    if d != .Ask || action == .Outside { return resolve(action, d, .Reject) }
+    let fields: Vec<str> = [request.scope.clone(), request.preview.clone()]
+    let key = pdxh.ledger.digest(std.bytes.of_str(std.json.encode(fields)))
+    if scopes.contains(key) { return resolve(action, d, .AllowScope) }
+    let reply = ApprovalGate.ask(request)
+    if reply == .AllowScope && action != .Destructive { scopes.push(move key) }
     resolve(action, d, reply)
 }
 
-pub fn review(scope: str, preview: str, mut scopes: Vec<str>) -> bool needs { ApprovalGate } {
-    if scopes.contains(scope) { return true }
-    let reply = ApprovalGate.review(scope, preview)
-    if reply == .AllowScope { scopes.push(scope.clone()) }
-    reply != .Reject
-}
-
 pub layer MuxApprovalGate: ApprovalGate needs {
-    pdxh.Console, std.sys.Net, std.sys.Unix, std.sys.Clock, std.os.Libc
+    pdxh.Console, std.sys.Net, std.sys.Unix, std.sys.Clock, std.os.Libc, std.sys.Random
 } {
-    fn ask(scope: str) -> Reply { mux(scope, "") }
-    fn review(scope: str, preview: str) -> Reply { mux(scope, preview) }
-}
-
-priv fn mux(scope: str, preview: str) -> Reply needs {
-    pdxh.Console, std.sys.Net, std.sys.Unix, std.sys.Clock, std.os.Libc
-} {
-    let _ = pdxh.Console.pump(-1, false, 0)
-    if pdxh.Console.interrupted() { return .Reject }
-    pdxh.Console.confirm("$preview\n${std.json.encode(scope)}")
-    let start = std.sys.Clock.now()
-    let answer: Option<Reply> = try mux_listen(scope, start)
-    pdxh.Console.confirm("")
-    answer ?? Reply.Reject
-}
-
-priv fn chord(fd: i32, start: u64) -> Option<Reply> needs { pdxh.Console, std.sys.Clock } {
-    loop {
-        if std.sys.Clock.now()-start >= 30000000000 { return .Some(.Reject) }
-        let ready = pdxh.Console.pump(fd, false, 80)
-        if std.sys.Clock.now()-start >= 30000000000 { return .Some(.Reject) }
-        if pdxh.Console.decision() is .Some(answer) { return .Some(answer) }
-        if ready { return .None }
+    fn ask(request: Request) -> Reply {
+        let _ = pdxh.Console.pump(-1, false, 0)
+        if pdxh.Console.interrupted() { return .Reject }
+        pdxh.Console.confirm("${request.preview}\n${std.json.encode(request.scope)}")
+        let start = std.sys.Clock.now()
+        let answer = provide { Keyboard } {
+            socket_prompt(request, start) ?? (wait_key(start))
+        }
+        pdxh.Console.confirm("")
+        answer
     }
 }
 
-priv fn mux_peer(fd: std.os.Fd, uid: u32, scope: str, start: u64) -> Reply
-    needs { pdxh.Console, std.sys.Net, std.sys.Unix, std.sys.Clock }
-    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    if std.sys.Unix.peer(fd)?.uid() != uid { return .Reject }
-    std.sys.Net.set_nonblocking(fd, true)?
-    std.sys.Net.send(fd, "{\"scope\":${std.json.encode(scope)}}\n")?
-    let buf = std.bytes.Bytes.new()
-    while buf.len() <= 1024 {
-        if chord(fd.borrow().raw_fd(), start) is .Some(answer) { return answer }
-        if std.sys.Net.recv_upto(fd, mut buf, 1025)? == 0 || buf.len() > 1024 { return .Reject }
-        if buf.view_of()[buf.len()-1] == 10 { return parse_decision(buf.to_str()?)? }
+pub service ApprovalInput {
+    fn poll(fd: i32, writing: bool) -> (bool, Option<Reply>)
+}
+
+pub layer Keyboard: ApprovalInput needs { pdxh.Console } {
+    fn poll(fd: i32, writing: bool) -> (bool, Option<Reply>) {
+        let ready = pdxh.Console.pump(fd, writing, 80)
+        (ready, pdxh.Console.decision())
+    }
+}
+
+pub layer PeerOnly: ApprovalInput needs { std.sys.Clock } {
+    fn poll(fd: i32, writing: bool) -> (bool, Option<Reply>) {
+        let _ = fd
+        let _ = writing
+        std.sys.Clock.sleep(std.time.millis(10))
+        (true, .None)
+    }
+}
+
+priv fn wait_key(start: u64) -> Reply needs { pdxh.Console, std.sys.Clock } {
+    while std.sys.Clock.now()-start < 30000000000 {
+        let _ = pdxh.Console.pump(-1, false, 80)
+        if pdxh.Console.decision() is .Some(answer) { return answer }
     }
     .Reject
 }
 
-priv fn parse_decision(text: str) -> Reply fails { std.json.Bad } {
+priv fn parse_decision(text: str, nonce: str) -> Option<Reply> fails { std.json.Bad } {
     let frame = std.json.Cursor.new(text)
     let _ = frame.raw()?
+    if nonce.is_empty() || frame.field("nonce")?.as_str()? != nonce { return .None }
     let answer = frame.field("decision")?.as_str()?
-    if answer == "allow_once" { return .AllowOnce }
-    if answer == "allow_scope" { return .AllowScope }
-    .Reject
+    if answer == "allow_once" { return .Some(.AllowOnce) }
+    if answer == "allow_scope" { return .Some(.AllowScope) }
+    if answer == "reject" { return .Some(.Reject) }
+    .None
+}
+
+// Bound one peer's time and memory. A dropped or invalid frame has no vote.
+priv fn respond(fd: std.os.Fd, uid: u32, request: Request, start: u64) -> Option<Reply>
+    needs { ApprovalInput, std.sys.Net, std.sys.Unix, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if std.sys.Unix.peer(fd)?.uid() != uid { return .None }
+    std.sys.Net.set_nonblocking(fd, true)?
+    let out = std.bytes.Bytes.new()
+    out.push_str(std.json.encode(request))
+    out.push_str("\n")
+    let offset = 0u64
+    let buf = std.bytes.Bytes.new()
+    let connected = std.sys.Clock.now()
+    while std.sys.Clock.now()-connected < 5000000000 {
+        let (ready, key) = ApprovalInput.poll(fd.borrow().raw_fd(), offset < out.len())
+        if std.sys.Clock.now()-start >= 30000000000 { return .Some(.Reject) }
+        if key.is_some() { return key }
+        if !ready { continue }
+        try {
+            if offset < out.len() {
+                let n = std.sys.Net.send_from(fd, out, offset)?
+                if n == 0 { return .None }
+                offset += n
+            } else {
+                if std.sys.Net.recv_upto(fd, mut buf, 1025-buf.len())? == 0 || buf.len() > 1024 { return .None }
+                if buf.view_of()[buf.len()-1] == 10 { return parse_decision(buf.to_str()?, request.nonce)? }
+            }
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue,
+            _ => ?
+        }
+    }
+    .None
 }

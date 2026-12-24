@@ -41,21 +41,42 @@ pub fn resolve(applied: bool) needs { sql.Db } fails { sql.Error } {
 
 namespace pdxh
 
-pub fn commit_image(session: str, turn: i64, image: ledger.Image, undo: bool)
-    needs { Changes, sql.Db } fails { sql.Error, Problem, std.sys.IoError } {
-    ledger.journal(session, turn, image, undo)?
+// Only failures raised by apply itself precede the rename. Keep the abort
+// guard out of recovery and receipt finalization, which can fail independently.
+priv fn apply_pending(image: ledger.Image, undo: bool) -> Publication
+    needs { Changes, sql.Db } fails { Problem, std.sys.IoError } {
+    errdefer { let _ = (try ledger.resolve(false)).is_ok() }
     Changes.apply(image, undo)?
-    ledger.resolve(true)?
 }
 
-// Recovery observes the disk and never replays a write onto an unknown version.
-pub fn reconcile() needs { std.sys.Fs, sql.Db } fails { sql.Error, Problem, std.sys.IoError } {
-    let .Some(item) = ledger.unresolved()? else { return }
+pub fn commit_image(session: str, turn: i64, image: ledger.Image, undo: bool)
+    needs { Changes, sql.Db, std.sys.Fs } fails { sql.Error, Problem, std.sys.IoError } {
+    ledger.journal(session, turn, image, undo)?
+    let outcome = apply_pending(image, undo)?
+    match move outcome {
+        .Durable => ledger.resolve(true)?,
+        .Published(e) => {
+            let .Some(item) = ledger.unresolved()? else { fail .Conflict }
+            recover_intent(item, true)?
+            fail e
+        },
+        .Uncertain(e) => fail e,
+    }
+}
+
+// An in-process late failure can only confirm publication. An unreadable or
+// changed target stays pending. Only crash recovery can also infer an abort.
+priv fn recover_intent(item: ledger.Intent, published: bool) needs { std.sys.Fs, sql.Db }
+    fails { sql.Error, Problem, std.sys.IoError } {
     let actual = if inspect(item.target_path)? { ledger.digest(std.sys.Fs.read(item.target_path)?) } else { "absent" }
-    if actual != item.new_blake3 && actual != item.expected_blake3 { fail .Conflict }
+    if actual != item.new_blake3 && (published || actual != item.expected_blake3) { fail .Conflict }
     let parent = std.path.parent(item.target_path) ?? "."
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent }))?
     ledger.resolve(actual == item.new_blake3)?
+}
+
+pub fn reconcile() needs { std.sys.Fs, sql.Db } fails { sql.Error, Problem, std.sys.IoError } {
+    if ledger.unresolved()? is .Some(item) { recover_intent(item, false)? }
 }
 
 pub fn open_ledger() needs { std.sys.Fs, sql.Db } fails { sql.Error, Problem, std.sys.IoError } {

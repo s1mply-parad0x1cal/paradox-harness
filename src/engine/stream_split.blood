@@ -1,6 +1,6 @@
 namespace pdxh.engine
 
-pub struct Splitter { pub thinking: bool = false, pub pending: str = "" }
+pub struct Splitter { pub depth: u64 = 0, pub pending: str = "" }
 pub struct Chunk { pub answer: str = "", pub trace: str = "" }
 
 pub fn split(mut state: Splitter, data: str) -> Chunk {
@@ -8,16 +8,20 @@ pub fn split(mut state: Splitter, data: str) -> Chunk {
     state.pending.push(data)
     let offset = 0u64
     while offset < state.pending.len() {
-        let tag = if state.thinking { "</think>" } else { "<think>" }
         let rest = state.pending[offset..state.pending.len()]
-        if tag.starts_with(rest) && rest.len() < tag.len() { break }
-        if rest.starts_with(tag) {
-            state.thinking = !state.thinking
-            offset += tag.len()
+        if rest.starts_with("<think>") {
+            state.depth += 1
+            offset += 7
             continue
         }
+        if rest.starts_with("</think>") {
+            if state.depth > 0 { state.depth -= 1 }
+            offset += 8
+            continue
+        }
+        if "<think>".starts_with(rest) || "</think>".starts_with(rest) { break }
         let next = state.pending.find_from("<", offset + 1) ?? state.pending.len()
-        if state.thinking { out.trace.push(state.pending[offset..next]) }
+        if state.depth > 0 { out.trace.push(state.pending[offset..next]) }
         else { out.answer.push(state.pending[offset..next]) }
         offset = next
     }
@@ -39,7 +43,7 @@ pub enum Error { Cancelled, Incomplete, Limit, Invalid, Transport }
 pub fn event(mut response: Response, data: str) -> str fails { Error, std.json.Bad } {
     if response.done { fail .Invalid }
     if data == "[DONE]" {
-        if response.state.thinking { fail .Incomplete }
+        if response.state.depth > 0 { fail .Incomplete }
         response.answer.push(response.state.pending)
         response.done = true
         return ""
@@ -47,7 +51,8 @@ pub fn event(mut response: Response, data: str) -> str fails { Error, std.json.B
     let root = std.json.Cursor.new(data)
     let choices = root.field("choices")?
     let .Ok(choice) = try choices.index(0) else { return "" }
-    if choice.str_or("finish_reason", "")? == "length" { fail .Incomplete }
+    let reason = choice.str_or("finish_reason", "")?
+    if reason == "length" || reason == "content_filter" { fail .Incomplete }
     let .Some(delta) = choice.opt_field("delta")? else { return "" }
     let part = split(mut response.state, delta.str_or("content", "")?)
     response.answer.push(part.answer)
@@ -56,9 +61,19 @@ pub fn event(mut response: Response, data: str) -> str fails { Error, std.json.B
             let i = item.u64_or("index", 0)?
             if i >= 16 || i > response.calls.len() { fail .Limit }
             if i == response.calls.len() { response.calls.push(Delta {}) }
-            response.calls[i].id.push(item.str_or("id", "")?)
+            let id = item.str_or("id", "")?
+            if !id.is_empty() {
+                if response.calls[i].id.is_empty() {
+                    if id.len() > 128 { fail .Limit }
+                    response.calls[i].id = id.clone()
+                } else if response.calls[i].id != id { fail .Invalid }
+            }
             if item.opt_field("function")? is .Some(f) {
-                response.calls[i].name.push(f.str_or("name", "")?)
+                let name = f.str_or("name", "")?
+                if !name.is_empty() && !((!id.is_empty() || !response.calls[i].args.is_empty()) && response.calls[i].name == name) {
+                    response.calls[i].name.push(name)
+                }
+                if response.calls[i].name.len() > 128 { fail .Limit }
                 response.calls[i].args.push(f.str_or("arguments", "")?)
             }
         }

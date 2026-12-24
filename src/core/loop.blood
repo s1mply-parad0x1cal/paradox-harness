@@ -14,7 +14,7 @@ pub fn message(role: str, text: str) -> str {
 }
 
 pub fn decode_call(d: engine.Delta) -> Call fails { std.json.Bad, Problem } {
-    if d.id.is_empty() || d.id.len() > 128 || d.id.contains("/") || !relative(d.id) { fail Problem.Invalid }
+    if !valid_id(d.id) { fail Problem.Invalid }
     let a = std.json.Cursor.new(d.args)
     let c = Call { id: d.id.clone(), tool: d.name.clone(),
         path: a.str_or("path", "")?, first: a.u64_or("first", 1)?, last: a.u64_or("last", 0)?,
@@ -37,7 +37,10 @@ pub fn exchange(mut run: Run, model: str) -> Option<str>
         return .Some(reply.answer.clone())
     }
     let calls: Vec<str> = []
+    let ids: Vec<str> = []
     for d in reply.calls {
+        if ids.contains(d.id) || ledger.used(run.session, run.turn, d.id)? { fail .Conflict }
+        ids.push(d.id.clone())
         let id = std.json.encode(d.id)
         let name = std.json.encode(d.name)
         let args = std.json.encode(d.args)

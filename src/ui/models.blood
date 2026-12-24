@@ -52,7 +52,7 @@ priv fn model_key(mut menu: ModelMenu, code: u32, mods: u8) {
         menu.result = .Cancel
     } else if !menu.question.is_empty() {
         if code == terminal.KEY_ENTER { menu.result = .Submitted(menu.filter.text()) }
-        else if menu.filter.text().len() < 128 || code == terminal.KEY_BACKSPACE || ctrl {
+        else if menu.filter.text().len() < 128 || code == terminal.KEY_BACKSPACE || code >= 0xe000 || ctrl {
             let _ = menu.filter.handle_key(tui.KeyEvent { code, mods })
         }
     } else if menu.history && ctrl && n > 0 && (code == 'n' || code == 'f' || code == 'e' || code == 'x') {
@@ -72,7 +72,7 @@ priv fn model_key(mut menu: ModelMenu, code: u32, mods: u8) {
         }
     } else if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
         if n > 0 { menu.cursor = (menu.cursor + (if code == terminal.KEY_UP { n-1 } else { 1 })) % n }
-    } else if menu.filter.text().len() < 128 || code == terminal.KEY_BACKSPACE || ctrl {
+    } else if menu.filter.text().len() < 128 || code == terminal.KEY_BACKSPACE || code >= 0xe000 || ctrl {
         let _ = menu.filter.handle_key(tui.KeyEvent { code, mods })
         filter_models(mut menu)
     }

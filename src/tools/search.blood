@@ -39,7 +39,7 @@ pub fn code_search(fs: OverlayFs, pattern: str) -> str needs { std.sys.Fs }
         let text: Option<str> = try read(fs, path)
         if text is .Some(body) {
             let n = 0u64
-            for line in body.lines() {
+            for line in scrub(body).lines() {
                 n += 1
                 if matcher.matches(line) { result.push("$path:$n:$line\n") }
                 if result.len() >= 65536 { return move result }
