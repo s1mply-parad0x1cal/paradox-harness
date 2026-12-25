@@ -700,21 +700,13 @@ priv fn copy_sealed(root: std.os.DirFd, path: str, dest: str)
     std.os.fchmod(out.borrow().raw_fd(), if (info.mode & 73) == 0 { 420 } else { 493 })?
 }
 
-priv fn populate(root: std.os.DirFd, dir: str, depth: u64, overlay_mode: bool, keep_tc: bool, keep_blood: bool)
+priv fn populate(root: std.os.DirFd, dir: str, depth: u64, overlay_mode: bool, keep_tc: bool)
     needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
     if depth > 100 { fail std.sys.io(.Denied, "workspace depth") }
     let prefix = if dir == "." { "" } else { "$dir/" }
     for e in pinned_list(root, dir)? {
         let path = "$prefix${e.name}"
         if depth == 0 && keep_tc && e.name == ".toolchain" && e.kind == .Dir { continue }
-        if depth == 0 && overlay_mode && keep_blood && e.name == ".blood" {
-            if e.kind != .Dir {
-                let parent = directory(root, dir)?
-                defer std.os.DirFd.close_quiet(move parent)
-                try { parent.unlink_at(e.name, 0)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
-            }
-            continue
-        }
         let dest = "/tmp/root/work/$path"
         let masked = !relative(path)
         if e.kind == .File {
@@ -740,7 +732,7 @@ priv fn populate(root: std.os.DirFd, dir: str, depth: u64, overlay_mode: bool, k
             }
         } else if e.kind == .Dir {
             if !overlay_mode { std.sys.Fs.create_dir(dest)? }
-            populate(root, path, depth + 1, overlay_mode, false, false)?
+            populate(root, path, depth + 1, overlay_mode, false)?
         } else if e.kind == .File {
             if overlay_mode { let _ = pinned_stat(root, path)? }
             else { copy_sealed(root, path, dest)? }
@@ -748,7 +740,7 @@ priv fn populate(root: std.os.DirFd, dir: str, depth: u64, overlay_mode: bool, k
     }
 }
 
-priv fn mount_workspace(source: std.os.DirFd, mode: str, scratch_opts: str, keep_tc: bool, keep_blood: bool) -> bool
+priv fn mount_workspace(source: std.os.DirFd, mode: str, scratch_opts: str, keep_tc: bool) -> bool
     needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
     let mounted = false
     if mode == "overlay" || mode == "probe" {
@@ -770,10 +762,10 @@ priv fn mount_workspace(source: std.os.DirFd, mode: str, scratch_opts: str, keep
     if mounted {
         let merged = root_dir("/tmp/root/work")?
         defer std.os.DirFd.close_quiet(move merged)
-        populate(merged, ".", 0, true, keep_tc, keep_blood)?
+        populate(merged, ".", 0, true, keep_tc)?
     } else {
         mount_fs("tmpfs", "/tmp/root/work", "tmpfs", 6, scratch_opts)?
-        populate(source, ".", 0, false, false, false)?
+        populate(source, ".", 0, false, false)?
     }
     mounted
 }
@@ -824,7 +816,7 @@ priv fn rootfs(mode: str, strict: bool, cache_on: bool, mask_tc: bool) -> (bool,
         mount_fs("/dev/$name", "/tmp/root/dev/$name", "", 4096, "")?
     }
     let has_clang = host_exec_ok("/usr/bin/clang")
-    let overlay_mode = mount_workspace(source, mode, scratch_opts, want_tc, want_cache)?
+    let overlay_mode = mount_workspace(source, mode, scratch_opts, want_tc)?
     if want_tc {
         let src_tc = beneath_dir(source, ".toolchain")?
         defer std.os.DirFd.close_quiet(move src_tc)
@@ -847,18 +839,6 @@ priv fn rootfs(mode: str, strict: bool, cache_on: bool, mask_tc: bool) -> (bool,
         defer std.os.DirFd.close_quiet(move target_dir)
         writable_bind("/proc/self/fd/${xdg_dir.raw_fd()}", "/tmp/root/cache/xdg")?
         writable_bind("/proc/self/fd/${target_dir.raw_fd()}", "/tmp/root/cache/target")?
-        if overlay_mode {
-            let blood_dir = directory(source, ".pdxh/build-cache/blood")?
-            defer std.os.DirFd.close_quiet(move blood_dir)
-            if !std.sys.Fs.exists("/tmp/root/work/.blood")? {
-                std.sys.Fs.create_dir("/tmp/root/work/.blood")?
-            }
-            let work_root = root_dir("/tmp/root/work")?
-            defer std.os.DirFd.close_quiet(move work_root)
-            let check_blood = beneath_dir(work_root, ".blood")?
-            std.os.DirFd.close_quiet(move check_blood)
-            writable_bind("/proc/self/fd/${blood_dir.raw_fd()}", "/tmp/root/work/.blood")?
-        }
     }
     let _ = SandboxSys.cd(c"/tmp/root")?
     let _ = SandboxSys.pivot(155, c".", c".")?
@@ -915,6 +895,7 @@ priv fn sandbox_child(command: str, mode: str, strict: bool, cache_on: bool, mas
         if tc_mounted && has_clang { env.push(c"BLOOD_CC=/usr/bin/clang".as_ptr()) }
         if cache_on && mode != "probe" {
             env.push(c"XDG_CACHE_HOME=/cache/xdg".as_ptr())
+            env.push(c"BLOOD_CACHE_DIR=/cache/xdg/blood".as_ptr())
             env.push(c"CARGO_TARGET_DIR=/cache/target".as_ptr())
         }
         env.push(0)
@@ -1126,6 +1107,11 @@ priv fn ensure_private_subdir(parent: std.os.DirFd, name: str, dev: u64) -> std.
     try { parent.mkdir_at_bytes(name, 448)? } catch {
         std.os.Errno { code } => { if code != std.os.EEXIST { fail std.sys.io_of(code, name) } },
     }
+    open_private_subdir(parent, name, dev)?
+}
+
+priv fn open_private_subdir(parent: std.os.DirFd, name: str, dev: u64) -> std.os.DirFd
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     let dir = try { beneath_dir(parent, name)? } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, name),
     }
@@ -1148,7 +1134,7 @@ pub fn ensure_build_cache_at(base: str) needs { std.os.Libc, LinuxFs } fails { s
     defer std.os.DirFd.close_quiet(move pdxh_dir)
     let cache_dir = ensure_private_subdir(pdxh_dir, "build-cache", dev)?
     defer std.os.DirFd.close_quiet(move cache_dir)
-    for sub in ["xdg", "blood", "target"] {
+    for sub in ["xdg", "target"] {
         let child = ensure_private_subdir(cache_dir, sub, dev)?
         std.os.DirFd.close_quiet(move child)
     }
@@ -1241,9 +1227,18 @@ pub fn clean_build_cache_at(base: str) -> u64 needs { std.os.Libc, LinuxFs } fai
     let .Some(dir) = move cache_dir else { return 0 }
     defer std.os.DirFd.close_quiet(move dir)
     for sub in ["xdg", "blood", "target"] {
-        let child = ensure_private_subdir(dir, sub, dev)?
+        // Include pre-0.0.23 stores in explicit cleanup without recreating them.
+        let child = try { open_private_subdir(dir, sub, dev)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => { continue },
+            _ => ?
+        }
         defer std.os.DirFd.close_quiet(move child)
         wipe_children(child, dev, 0)?
+        if sub == "blood" {
+            try { dir.unlink_at(sub, 0x200)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, sub),
+            }
+        }
     }
     try { dir.sync()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "sync") }
     before

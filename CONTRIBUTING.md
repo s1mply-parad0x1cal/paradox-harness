@@ -8,20 +8,20 @@ and offline verification invariants.
 
 ## 1. Host Prerequisites & Pinned Toolchain
 
-`pdxh` targets **Linux x86-64** (`kernel >= 5.9`) and pins **Blood `0.0.22`**. Do not submit changes
-tested only against an unpinned `dev` compiler build.
+`pdxh` targets **Linux x86-64** (`kernel >= 5.9`) and pins **Blood `0.0.23`**. Do not submit changes
+tested only against an unpinned `dev` compiler build. Use Blood's default user cache or set
+`BLOOD_CACHE_DIR` outside the checkout. Remove any old checkout-local `XDG_CACHE_HOME` override.
 
 1. Ensure Clang/LLD (`clang`), `git`, `curl`, `tar`, and `sha256sum` are installed.
-2. Bootstrap the pinned Blood `0.0.22` compiler into `.toolchain/`:
+2. Bootstrap the pinned Blood `0.0.23` compiler into `.toolchain/`:
    ```sh
    ./scripts/bootstrap-toolchain.sh
    export PATH="$PWD/.toolchain:$PATH"
    export BLOOD_CC="$(command -v clang)"
-   export XDG_CACHE_HOME="$PWD/.blood/cache"
-   blood --version   # must report blood 0.0.22
+   blood --version   # must report blood 0.0.23
    blood pkg fetch
    ```
-3. Before relying on unfamiliar Blood `0.0.22` syntax or package APIs, consult
+3. Before relying on unfamiliar Blood `0.0.23` syntax or package APIs, consult
    `.toolchain/share/skill/SKILL.md`, `blood guide list`, `blood guide packages`, and
    `blood show --sig <symbol>`.
 
@@ -62,7 +62,6 @@ built binary:
 ```sh
 export PATH="$PWD/.toolchain:$PATH"
 export BLOOD_CC="$(command -v clang)"
-export XDG_CACHE_HOME="$PWD/.blood/cache"
 
 BLOOD_CPU=generic blood check
 BLOOD_CPU=generic blood build -o ./pdxh
@@ -77,7 +76,7 @@ If touching packaging or installation scripts (`scripts/*.sh`), also run the off
 round-trip check:
 
 ```sh
-./scripts/package-release.sh --version v0.9.0-rc1
+./scripts/package-release.sh --version ci-smoke
 TMP_PREFIX="$(mktemp -d)"
 PDXH_ENGINE_PORT=1 ./scripts/install.sh --from-dist dist --prefix "$TMP_PREFIX"
 PDXH_ENGINE_PORT=1 "$TMP_PREFIX/pdxh" doctor

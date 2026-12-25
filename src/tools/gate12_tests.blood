@@ -102,14 +102,19 @@ test "build cache persists across shell runs isolates .pdxh enforces quota and c
         std.sys.write_text("$root/hello.txt", "workspace\n")?
 
         let first = shell_exec_at(bin, root,
-            "set -eu; test ! -r /work/.pdxh; test ! -e /work/.pdxh/secret.txt; test \"$$XDG_CACHE_HOME\" = /cache/xdg; test \"$$CARGO_TARGET_DIR\" = /cache/target; printf cached1 > /cache/xdg/x; printf cached2 > /cache/target/t; if [ \"$$PDXH_SANDBOX_FS\" = overlay ]; then printf cached3 > /work/.blood/b; fi",
+            "set -eu; test ! -r /work/.pdxh; test ! -e /work/.pdxh/secret.txt; test \"$$XDG_CACHE_HOME\" = /cache/xdg; test \"$$CARGO_TARGET_DIR\" = /cache/target; printf cached1 > /cache/xdg/x; printf cached2 > /cache/target/t; test \"$$BLOOD_CACHE_DIR\" = /cache/xdg/blood; mkdir -p \"$$BLOOD_CACHE_DIR/v1/ws/mini/f36\"; printf cached3 > \"$$BLOOD_CACHE_DIR/v1/ws/mini/f36/store\"",
             8000, false)?
         assert first.status == 0
         assert !std.sys.Fs.exists("$root/.blood")?
-        assert build_cache_bytes_at(root)? >= 14
+        assert !std.sys.Fs.exists("$root/.pdxh/build-cache/blood")?
+        assert std.sys.Fs.read_text("$root/.pdxh/build-cache/xdg/blood/v1/ws/mini/f36/store")? == "cached3"
+        assert build_cache_bytes_at(root)? == 21
+        std.sys.Fs.create_dir_mode("$root/.pdxh/build-cache/blood", 448)?
+        std.sys.write_text("$root/.pdxh/build-cache/blood/legacy", "old")?
+        assert build_cache_bytes_at(root)? == 24
 
         let second = shell_exec_at(bin, root,
-            "set -eu; grep -qx cached1 /cache/xdg/x; grep -qx cached2 /cache/target/t; if [ \"$$PDXH_SANDBOX_FS\" = overlay ]; then grep -qx cached3 /work/.blood/b; fi; head -c 1500000 /dev/zero > /cache/target/blob",
+            "set -eu; grep -qx cached1 /cache/xdg/x; grep -qx cached2 /cache/target/t; grep -qx cached3 /cache/xdg/blood/v1/ws/mini/f36/store; head -c 1500000 /dev/zero > /cache/target/blob",
             8000, false)?
         assert second.status == 0
         assert !std.sys.Fs.exists("$root/.blood")?
@@ -149,6 +154,8 @@ test "build cache persists across shell runs isolates .pdxh enforces quota and c
         assert clean_out.status == .Code(0)
         assert std.text.from_utf8_slice(clean_out.stdout)?.contains("Build cache cleaned")
         assert build_cache_bytes_at(root)? == 0
+        assert !std.sys.Fs.exists("$root/.pdxh/build-cache/blood")?
+        assert !std.sys.Fs.exists("$root/.pdxh/build-cache/xdg/blood")?
     }
 }
 
@@ -182,7 +189,7 @@ int main(void) {
         if std.sys.Fs.exists(".toolchain/blood")? {
             // Verify read-only .toolchain passthrough, seccomp enforcement, and real multi-file blood check in build profile.
             let self_host = launch_with(bin, ".",
-                "set -eu; test -x /work/.toolchain/blood; test ! -w /work/.toolchain; test ! -w /work/.toolchain/blood; if touch /work/.toolchain/tamper 2>/dev/null; then exit 1; fi; cat << 'EOF' > /tmp/sec.c\n$probe_c\nEOF\n\"$$BLOOD_CC\" /tmp/sec.c -o /tmp/sec && /tmp/sec; mkdir -p /tmp/pkg/src; printf 'Package {\\n  name: \"mini\"\\n  version: \"0.1.0\"\\n  entry: \"mini.main\"\\n  toolchain: \"0.0.22\"\\n  src: \".\"\\n}\\n' > /tmp/pkg/package.blood; printf 'namespace mini\\npub fn add(a: i64, b: i64) -> i64 { a + b }\\n' > /tmp/pkg/src/lib.blood; printf 'namespace mini\\npub fn main() { assert add(2, 3) == 5 }\\n' > /tmp/pkg/src/main.blood; cd /tmp/pkg && blood check && blood check",
+                "set -eu; test -x /work/.toolchain/blood; test ! -w /work/.toolchain; test ! -w /work/.toolchain/blood; if touch /work/.toolchain/tamper 2>/dev/null; then exit 1; fi; cat << 'EOF' > /tmp/sec.c\n$probe_c\nEOF\n\"$$BLOOD_CC\" /tmp/sec.c -o /tmp/sec && /tmp/sec; mkdir -p /tmp/pkg/src; printf 'Package {\\n  name: \"mini\"\\n  version: \"0.1.0\"\\n  entry: \"mini.main\"\\n  toolchain: \"0.0.23\"\\n  src: \".\"\\n}\\n' > /tmp/pkg/package.blood; printf 'namespace mini\\npub fn add(a: i64, b: i64) -> i64 { a + b }\\n' > /tmp/pkg/src/lib.blood; printf 'namespace mini\\npub fn main() { assert add(2, 3) == 5 }\\n' > /tmp/pkg/src/main.blood; cd /tmp/pkg && blood check && blood check",
                 45000, false, "overlay", "build", false, false)?
             assert self_host.status == 0 && self_host.output.contains("ok: check")
         }

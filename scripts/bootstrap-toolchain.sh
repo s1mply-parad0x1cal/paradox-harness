@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BLOOD_VERSION="0.0.22"
+BLOOD_VERSION="0.0.23"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST_DIR="${ROOT_DIR}/.toolchain"
 
@@ -10,11 +10,10 @@ usage() {
 Usage: scripts/bootstrap-toolchain.sh [--version VERSION] [--dest DIR]
 
 Downloads and SHA-256-verifies the pinned Blood pre-alpha compiler archive
-from official GitHub Releases into .toolchain/, then purges stale .blood/ and
-.pdxh/build-cache/blood compiler stores.
+from official GitHub Releases into .toolchain/. Existing caches are preserved.
 
 Options:
-  --version VERSION  Blood release version without leading 'v' (default: 0.0.22)
+  --version VERSION  Blood release version without leading 'v' (default: 0.0.23)
   --dest DIR         Destination directory (default: <repo>/.toolchain)
   -h, --help         Show this help text
 EOF
@@ -66,6 +65,9 @@ BASE_URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}
 
 pinned_sha256() {
     case "${1}:${2}" in
+        0.0.23:linux-x86_64) printf '%s\n' "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a" ;;
+        0.0.23:linux-arm64)  printf '%s\n' "d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e" ;;
+        0.0.23:macos-arm64)  printf '%s\n' "f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355" ;;
         0.0.22:linux-x86_64) printf '%s\n' "f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b" ;;
         0.0.22:linux-arm64)  printf '%s\n' "2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468" ;;
         0.0.22:macos-arm64)  printf '%s\n' "c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4" ;;
@@ -132,9 +134,14 @@ if [[ ! -x "${EXTRACTED_ROOT}/blood" ]]; then
     EXTRACTED_ROOT="$(dirname "$CANDIDATE")"
 fi
 
-VER_OUT="$("${EXTRACTED_ROOT}/blood" --version)"
-if [[ "$VER_OUT" != *"${BLOOD_VERSION}"* ]]; then
+VER_OUT="$(cd "$EXTRACTED_ROOT" && NO_COLOR=1 ./blood --version)"
+if [[ "$VER_OUT" != "blood ${BLOOD_VERSION} "* ]]; then
     echo "error: unexpected compiler version output: ${VER_OUT}" >&2
+    exit 1
+fi
+
+if [[ ! -s "${EXTRACTED_ROOT}/std-store/sysroot.k2" ]]; then
+    echo "error: missing Blood standard library store" >&2
     exit 1
 fi
 
@@ -150,5 +157,4 @@ fi
 mv "$STAGE_DEST" "$DEST_DIR"
 rm -rf "$OLD_DEST"
 
-rm -rf "${ROOT_DIR}/.blood" "${ROOT_DIR}/.pdxh/build-cache/blood"
 echo "Installed ${VER_OUT} -> ${DEST_DIR}"

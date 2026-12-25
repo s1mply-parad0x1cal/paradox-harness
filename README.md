@@ -1,7 +1,7 @@
 # `paradox-harness` (`pdxh`)
 
 `pdxh` is a local-first, kernel-sandboxed coding agent harness written in
-[Blood `0.0.22`](https://github.com/anomalyco/blood/releases/tag/v0.0.22) for `paradox-engine` and
+[Blood `0.0.23`](https://github.com/anomalyco/blood/releases/tag/v0.0.23) for `paradox-engine` and
 OpenAI-compatible `127.0.0.1` streaming inference servers (`llama-server`, `llama-swap`, `vLLM`,
 `SGLang`, `Ollama`).
 
@@ -43,16 +43,19 @@ and runs `pdxh doctor`:
 upgrade. Existing workspace `.pdxh/ledger.db` databases migrate additively inside a `BEGIN IMMEDIATE`
 transaction when opened by a newer release.
 
-### B. Reproducible Source Build (Pinned Blood `0.0.22`)
+### B. Reproducible Source Build (Pinned Blood `0.0.23`)
 
-Requires Linux x86-64, Clang/LLD (`clang`), `curl`, `tar`, `sha256sum`, and `git` (optional, for
-`git_inspect` and `--worktree`):
+Requires Linux x86-64, Clang/LLD (`clang`), `curl`, `tar`, `sha256sum`, and `git` for package fetching.
+
+Blood 0.0.23 stores packages and compiler artifacts outside the checkout. If you followed the
+previous build instructions, unset the checkout-local `XDG_CACHE_HOME` before building. Use the
+default user cache or point `BLOOD_CACHE_DIR` at an external directory. Run `blood pkg fetch`
+once to populate the new cache. The old `.blood/` directory is ignored.
 
 ```sh
 ./scripts/bootstrap-toolchain.sh
 export PATH="$PWD/.toolchain:$PATH"
 export BLOOD_CC="$(command -v clang)"
-export XDG_CACHE_HOME="$PWD/.blood/cache"
 
 blood pkg fetch
 BLOOD_CPU=generic blood check
@@ -67,7 +70,7 @@ To build a distributable release tarball (`dist/pdxh-<version>-linux-x86_64.tar.
 `dist/SHA256SUMS.txt`) after running all verification gates and ELF `NEEDED` checks:
 
 ```sh
-./scripts/package-release.sh --version v0.9.1
+./scripts/package-release.sh --version v0.9.2
 ```
 
 ### C. Arch Linux Local Package (`PKGBUILD`)
@@ -149,11 +152,13 @@ under 50 ms:
   network, and PID namespaces) with hooks, external diffs, textconv, fsmonitor, credential helpers,
   and all network protocols disabled, keeping `.git` completely inaccessible to `shell_exec` and
   file tools.
-- Disk-backed `shell_exec` runs mount an isolated `0700` `.pdxh/build-cache/{xdg,blood,target}`
+- Disk-backed `shell_exec` runs mount an isolated `0700` `.pdxh/build-cache/{xdg,target}`
   (`PDXH_BUILD_CACHE=on|off`, `PDXH_CACHE_MAX_MIB=2048` quota) while keeping `/work/.pdxh` masked
   `0000`, and expose `<workspace>/.toolchain` read-only (`MS_RDONLY | MS_NOSUID | MS_NODEV`) when
   present so `pdxh` can self-host compiler checks inside the sandbox without allowing `.toolchain`
-  edits.
+  edits. Blood writes to `/cache/xdg/blood` inside the sandbox, backed by
+  `.pdxh/build-cache/xdg/blood`. The workspace's `.blood/` stays masked. `pdxh cache clean`
+  also removes the legacy `.pdxh/build-cache/blood` directory.
 
 ### Split Verifier & Model-Checked Authorization
 - Finite authorization and compaction invariants are exhaustively model-checked offline with
@@ -165,7 +170,7 @@ under 50 ms:
 
 ### Loopback Transport & Residual POSIX Boundaries
 - Inference connects **only** to `http://127.0.0.1:<port>/v1/...` with `http.LiteralLookup`, no
-  redirects, and `http.TlsNone` (Blood `0.0.22`'s userspace `pkg/tls` and `std.crypto` are
+  redirects, and `http.TlsNone` (Blood `0.0.23`'s userspace `pkg/tls` and `std.crypto` are
   unaudited; terminate TLS externally if bridging a remote host).
 - Advisory `flock`/`F_SETLEASE` locks, OverlayFS lower layers, initial secret-mask scans, and
   heuristic credential scrubbing reduce accidental and model-driven hazards but do not defend
@@ -348,7 +353,7 @@ and `audit.md`. Built-in slash commands always retain priority and cannot be sha
 | `PDXH_CONTEXT_PRESSURE` | `70,85,95` | Increasing percentages (`10..100`) for warning, auto-compaction, and request stop ceiling |
 | `PDXH_SANDBOX_FS` | `overlay` | `overlay` (zero-copy OverlayFS `userxattr` with `memfd` fallback) or `memfd` (64 MiB/file sealed copy) |
 | `PDXH_SANDBOX_PROFILE` | `build` | `build` (16 GiB AS, 512 MiB FSIZE, 2048 FDs, 256 MiB `/tmp`) or `strict` (2 GiB AS, 64 MiB FSIZE, 512 FDs, 64 MiB `/tmp`) |
-| `PDXH_BUILD_CACHE` | `on` | `on` or `off`; bind-mounts isolated `.pdxh/build-cache/{xdg,blood,target}` in disk-backed `shell_exec` |
+| `PDXH_BUILD_CACHE` | `on` | `on` or `off`; bind-mounts isolated `.pdxh/build-cache/{xdg,target}` in disk-backed `shell_exec` |
 | `PDXH_CACHE_MAX_MIB` | `2048` | Pre-launch quota (`1..1048576` MiB) enforced across `.pdxh/build-cache/` |
 | `PDXH_MASK_TOOLCHAIN` | `0` | Set `1` to hide `<workspace>/.toolchain` inside `shell_exec` instead of mounting it read-only |
 | `PDXH_VERBOSE` | `0` | Set `1` to stream sanitized reasoning traces to `stderr` in line-oriented CLI modes |

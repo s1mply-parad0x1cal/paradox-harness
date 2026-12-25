@@ -14,7 +14,10 @@ test "Unix approval retries transient accepts and serves the same nonce" {
     provide { std.sys.Host, std.os.Libc } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
-        let path = "${tmp.path()}/approve.sock"
+        let dir = std.os.DirFd.open_dir_nofollow(tmp.path())?
+        defer std.os.DirFd.close_quiet(move dir)
+        assert (std.sys.stat_mode(dir.borrow().fstat()?) & 511) == 448
+        let path = "/proc/self/fd/${dir.raw_fd()}/approve.sock"
         let listener = std.sys.Unix.listen(path, 4)?
         defer std.sys.Net.close_quiet(move listener)
         std.sys.Net.set_nonblocking(listener, true)?

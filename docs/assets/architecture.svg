@@ -33,7 +33,7 @@
   <!-- Header -->
   <rect x="20" y="18" width="1160" height="58" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
   <text x="38" y="45" class="mono title">pdxh (paradox-harness)</text>
-  <text x="38" y="64" class="sans subtitle">Local-First, Kernel-Sandboxed Coding Agent Harness · Blood 0.0.22 · Single Linux x86-64 Executable</text>
+  <text x="38" y="64" class="sans subtitle">Local-First, Kernel-Sandboxed Coding Agent Harness · Blood 0.0.23 · Single Linux x86-64 Executable</text>
   <rect x="780" y="33" width="175" height="26" rx="6" fill="#0d2239" stroke="#1f6feb" stroke-width="1"/>
   <text x="867" y="50" text-anchor="middle" class="mono badge" fill="#79c0ff">libc.so.6 + libm.so.6</text>
   <rect x="968" y="33" width="194" height="26" rx="6" fill="#12261e" stroke="#238636" stroke-width="1"/>
@@ -132,7 +132,7 @@
   <!-- Sandbox Step 2 -->
   <rect x="628" y="432" width="534" height="54" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
   <text x="642" y="453" class="mono box-title">2. Ephemeral /work &amp; Isolated Build Cache</text>
-  <text x="642" y="473" class="mono body">OverlayFS userxattr (or memfd) · 0700 .pdxh/build-cache/{xdg,blood}</text>
+  <text x="642" y="473" class="mono body">OverlayFS userxattr (or memfd) · 0700 .pdxh/build-cache/{xdg,target}</text>
 
   <!-- Sandbox Step 3 -->
   <rect x="628" y="496" width="534" height="54" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>

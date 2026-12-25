@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      BLOOD_VERSION: "0.0.22"
+      BLOOD_VERSION: "0.0.23"
       BLOOD_CPU: generic
     steps:
       - name: Checkout repository
@@ -39,7 +39,7 @@ jobs:
         with:
           path: |
             .toolchain
-            .blood/cache
+            ${{ runner.temp }}/blood/v1/pkgs
           key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('scripts/bootstrap-toolchain.sh', 'package.lock') }}
           restore-keys: |
             blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
@@ -51,10 +51,12 @@ jobs:
           fi
           echo "$PWD/.toolchain" >> "$GITHUB_PATH"
           echo "BLOOD_CC=$(command -v clang)" >> "$GITHUB_ENV"
-          echo "XDG_CACHE_HOME=$PWD/.blood/cache" >> "$GITHUB_ENV"
+          echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood" >> "$GITHUB_ENV"
 
       - name: Fetch Blood dependencies
-        run: blood pkg fetch
+        run: |
+          blood pkg fetch
+          blood pkg fetch --offline
 
       - name: Type-check, build, test, and lint
         run: |

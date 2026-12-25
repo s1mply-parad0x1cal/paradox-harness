@@ -2,7 +2,7 @@ Package {
     name: "pdxh"
     version: "0.1.0"
     entry: "pdxh.main"
-    toolchain: "0.0.22"
+    toolchain: "0.0.23"
     src: "."
     ffi: Ffi { symbols: [
         "syscall", "renameat2", "statx", "linkat", "memfd_create", "fcntl",

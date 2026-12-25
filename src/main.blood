@@ -1,6 +1,6 @@
 namespace pdxh
 
-pub const VERSION: str = "0.9.1"
+pub const VERSION: str = "0.9.2"
 
 pub fn banner() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("pdxh (paradox-harness)\n")?
@@ -246,7 +246,7 @@ priv fn run_cli(raw_args: Vec<str>) -> i32
         terminal.HostSys, std.os.ExitCleanup }
     fails { sql.Error } {
     if !raw_args.is_empty() && (raw_args[0] == "--version" || raw_args[0] == "-V") && raw_args.len() == 1 {
-        return write_stdout_line("pdxh $VERSION (Blood 0.0.22)\n")
+        return write_stdout_line("pdxh $VERSION (Blood 0.0.23)\n")
     }
     let want_json = for a in raw_args { if a == "--json" { break true } } else { false }
     let parsed_res = try parse_cli_opts(raw_args)

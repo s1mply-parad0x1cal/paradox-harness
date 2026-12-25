@@ -103,7 +103,7 @@ svg_parts = [
     '  <circle cx="22" cy="20" r="5.5" fill="#ff5f56"/>',
     '  <circle cx="40" cy="20" r="5.5" fill="#ffbd2e"/>',
     '  <circle cx="58" cy="20" r="5.5" fill="#27c93f"/>',
-    '  <text x="480" y="24" text-anchor="middle" class="title">pdxh — workspace/demo (Linux x86-64 · Blood 0.0.22)</text>',
+    '  <text x="480" y="24" text-anchor="middle" class="title">pdxh — workspace/demo (Linux x86-64 · Blood 0.0.23)</text>',
 ]
 
 y = 66

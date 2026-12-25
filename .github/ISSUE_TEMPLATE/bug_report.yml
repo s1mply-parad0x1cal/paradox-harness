@@ -14,7 +14,7 @@ body:
     attributes:
       label: pdxh version
       description: Output of `pdxh --version` (or commit SHA if built from source)
-      placeholder: "pdxh 0.9.1 (Blood 0.0.22)"
+      placeholder: "pdxh 0.9.2 (Blood 0.0.23)"
     validations:
       required: true
 

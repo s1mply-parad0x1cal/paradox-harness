@@ -2,7 +2,20 @@
 
 All notable changes to `paradox-harness` (`pdxh`) are documented in this file.
 
-## [v0.9.1] — Unreleased (Gate 15: Architecture & TUI Visuals, GitHub CI/Release Workflows & Arch Packaging)
+## [v0.9.2] — 2026-12-25 (Blood 0.0.23)
+
+### Changed
+- Upgraded the pinned compiler and first-party packages to Blood `0.0.23`. Builds and CI now use
+  an external cache. Remove checkout-local `XDG_CACHE_HOME` overrides and rerun `blood pkg fetch`.
+- Routed sandboxed Blood builds through the isolated XDG cache. `pdxh cache clean` also retires
+  the legacy workspace cache mount's backing directory.
+
+### Fixed
+- Unix socket tests now use descriptor-relative addresses even when temporary workspace paths
+  exceed the Linux socket address limit.
+- Release packaging checks the compiler pin and the complete binary version against the tag.
+
+## [v0.9.1] — 2026-12-25 (Gate 15: Architecture & TUI Visuals, GitHub CI/Release Workflows & Arch Packaging)
 
 ### Added
 - `docs/assets/architecture.svg`: Deterministic vector architecture diagram illustrating the 3-Zone

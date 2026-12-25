@@ -1,13 +1,13 @@
 # Maintainer: paradox-harness contributors
 pkgname=pdxh
-pkgver=0.9.1
+pkgver=0.9.2
 pkgrel=1
 pkgdesc="Local-first, kernel-sandboxed coding agent harness written in Blood"
 arch=('x86_64')
 url="https://github.com/s1mply-parad0x1cal/paradox-harness"
 license=('MIT')
 depends=('glibc')
-makedepends=('clang' 'lld' 'curl' 'tar')
+makedepends=('clang' 'lld' 'git' 'curl' 'tar')
 optdepends=(
     'git: git_inspect and --worktree support'
     'clang: source builds and C/Blood compilation tasks'
@@ -17,12 +17,12 @@ sha256sums=('SKIP')
 
 prepare() {
     cd "${srcdir}/paradox-harness-${pkgver}"
-    ./scripts/bootstrap-toolchain.sh --version 0.0.22 --dest "${srcdir}/.toolchain"
+    ./scripts/bootstrap-toolchain.sh
 }
 
 build() {
     cd "${srcdir}/paradox-harness-${pkgver}"
-    export PATH="${srcdir}/.toolchain:${PATH}"
+    export PATH="$PWD/.toolchain:${PATH}"
     export BLOOD_CC="$(command -v clang)"
     export XDG_CACHE_HOME="${srcdir}/.blood-cache"
     export BLOOD_CPU=generic
@@ -34,7 +34,7 @@ build() {
 
 check() {
     cd "${srcdir}/paradox-harness-${pkgver}"
-    export PATH="${srcdir}/.toolchain:${PATH}"
+    export PATH="$PWD/.toolchain:${PATH}"
     export BLOOD_CC="$(command -v clang)"
     export XDG_CACHE_HOME="${srcdir}/.blood-cache"
     export BLOOD_CPU=generic

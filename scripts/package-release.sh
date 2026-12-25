@@ -16,7 +16,7 @@ blood check, native tests, blood lint, and dynamic linkage verification
   <out-dir>/SHA256SUMS.txt
 
 Options:
-  --version VERSION  Release version tag (default: git exact tag or v0.9.0-rc1)
+  --version VERSION  Release version tag (default: git exact tag or v0.9.2)
   --out-dir DIR      Output directory (default: <repo>/dist)
   -h, --help         Show this help text
 EOF
@@ -49,7 +49,7 @@ done
 cd "$ROOT_DIR"
 
 if [[ -z "$VERSION" ]]; then
-    VERSION="$(git describe --tags --exact-match 2>/dev/null || printf 'v0.9.1')"
+    VERSION="$(git describe --tags --exact-match 2>/dev/null || printf 'v0.9.2')"
 fi
 if [[ ! "$VERSION" =~ ^(v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._]+)?|ci-[A-Za-z0-9._-]+)$ ]]; then
     echo "error: invalid release version '$VERSION'" >&2
@@ -63,7 +63,6 @@ if [[ -x "${ROOT_DIR}/.toolchain/blood" ]]; then
     export PATH="${ROOT_DIR}/.toolchain:${PATH}"
 fi
 export BLOOD_CC="${BLOOD_CC:-$(command -v clang)}"
-export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${ROOT_DIR}/.blood/cache}"
 
 for req in LICENSE THIRD-PARTY-NOTICES.md README.md templates; do
     if [[ ! -e "${ROOT_DIR}/${req}" ]]; then
@@ -72,19 +71,29 @@ for req in LICENSE THIRD-PARTY-NOTICES.md README.md templates; do
     fi
 done
 
-echo "==> Compiler: $(blood --version)"
+COMPILER="$(NO_COLOR=1 blood --version)"
+PIN="$(awk -F'"' '/^[[:space:]]*toolchain:/ { print $2; exit }' package.blood)"
+echo "==> Compiler: $COMPILER"
+if [[ -z "$PIN" || "$COMPILER" != "blood $PIN "* ]]; then
+    echo "error: expected Blood $PIN from package.blood" >&2
+    exit 1
+fi
 echo "==> Running BLOOD_CPU=generic blood check..."
 BLOOD_CPU=generic blood check
 
 echo "==> Building portable binary (BLOOD_CPU=generic)..."
 BLOOD_CPU=generic blood build -o ./pdxh
 
+ACTUAL_VER="$(./pdxh --version)"
+if [[ "$ACTUAL_VER" != *" (Blood $PIN)" ]]; then
+    echo "error: ./pdxh --version does not report Blood $PIN" >&2
+    exit 1
+fi
 if [[ "$VERSION" != ci-* ]]; then
     EXPECTED_VER="${VERSION#v}"
-    ACTUAL_VER="$("./pdxh" --version | tr -d '\r\n')"
     echo "==> Verifying version synchronization (${VERSION})..."
-    if [[ "$ACTUAL_VER" != "pdxh ${EXPECTED_VER} ("* ]]; then
-        echo "error: ./pdxh --version mismatch for release ${VERSION}: got '${ACTUAL_VER}', expected prefix 'pdxh ${EXPECTED_VER} ('" >&2
+    if [[ "$ACTUAL_VER" != "pdxh ${EXPECTED_VER} (Blood $PIN)" ]]; then
+        echo "error: ./pdxh --version mismatch for release ${VERSION}: got '${ACTUAL_VER}', expected 'pdxh ${EXPECTED_VER} (Blood $PIN)'" >&2
         exit 1
     fi
     if [[ -f "${ROOT_DIR}/packaging/arch/PKGBUILD" ]]; then

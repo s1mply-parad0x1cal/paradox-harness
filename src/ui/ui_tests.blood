@@ -191,17 +191,24 @@ test "PTY MuxApprovalGate reviews real overwrite by chord then Unix peer" {
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
-        let path = "${tmp.path()}/fixture.txt"
+        // Exceed Linux sun_path even with a short TMPDIR. Bind and connect via
+        // the pinned directory just as the real approval listener does.
+        let root = "${tmp.path()}/long-workspace-name-for-unix-approval-socket-addresses-beyond-the-linux-sockaddr-path-limit-0123456789"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        let path = "$root/fixture.txt"
         std.sys.write_text(path, "red")?
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
-        let opts = pty.SpawnOptions { cwd: tmp.path(), env: .Clear([("PDXH_ENGINE_PORT", "$port")]) }
-        let socket = "${tmp.path()}/.pdxh/approve.sock"
-        std.sys.Fs.create_dir_mode("${tmp.path()}/.pdxh", 448)?
+        let opts = pty.SpawnOptions { cwd: root.clone(), env: .Clear([("PDXH_ENGINE_PORT", "$port")]) }
+        std.sys.Fs.create_dir_mode("$root/.pdxh", 448)?
+        let dir = std.os.DirFd.open_dir_nofollow("$root/.pdxh")?
+        defer std.os.DirFd.close_quiet(move dir)
+        assert (std.sys.stat_mode(dir.borrow().fstat()?) & 511) == 448
+        let socket = "/proc/self/fd/${dir.raw_fd()}/approve.sock"
         let stale = std.sys.Unix.listen(socket, 1)?
         std.sys.Net.close_quiet(move stale)
-        assert std.sys.Fs.exists(socket)?
+        assert std.sys.Fs.exists("$root/.pdxh/approve.sock")?
         let p = pty.Pty.spawn(std.sys.Fs.resolve("pdxh")?, ["chat", "offline", "initial"], opts)?
         defer dispose_pty(move p)
         let body = ""
@@ -228,12 +235,13 @@ test "PTY MuxApprovalGate reviews real overwrite by chord then Unix peer" {
                 assert test_ready(peer) && std.sys.Net.recv(peer, mut buf)? > 0
                 let req = std.json.decode<gate.Request>(buf.to_str()?)?
                 assert req.scope == "fs_write fixture.txt" && req.turn == 2 && req.call_id == "blue"
-                assert req.preview.contains("+1 blue") && req.workspace == tmp.path() && !req.nonce.is_empty()
+                assert req.preview.contains("+1 blue") && req.workspace == root && !req.nonce.is_empty()
                 std.sys.Net.send(peer, "{\"decision\":\"allow_once\",\"nonce\":\"${req.nonce}\"}\n")?
             }
             let reply = fixture_request(listener, mut body, fixture_answer())?
             defer std.sys.Net.close_quiet(move reply)
             let _ = until(mut p, "finished")?
+            assert !std.sys.Fs.exists("$root/.pdxh/approve.sock")?
             assert std.sys.Fs.read_text(path)? == value
             if value == "green" { p.write_all("next\r")? }
         }
