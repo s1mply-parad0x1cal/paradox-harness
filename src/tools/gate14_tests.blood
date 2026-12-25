@@ -1,0 +1,534 @@
+namespace pdxh
+
+priv fn parse_ndjson_lines(raw: str) -> Vec<str> fails { std.json.Bad } {
+    let lines_out: Vec<str> = []
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        assert !trimmed.contains("\x1b")
+        let _ = std.json.Cursor.new(trimmed).raw()?
+        lines_out.push(trimmed)
+    }
+    move lines_out
+}
+
+priv fn find_event(lines: Vec<str>, name: str) -> Option<str> {
+    for line in lines {
+        let c = std.json.Cursor.new(line)
+        if (c.str_or("event", "") ?? "") == name { return .Some(line.clone()) }
+    }
+    .None
+}
+
+priv fn drain_child(move child: std.sys.IoChild) -> (i32, str, str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let out_b = std.bytes.Bytes.new()
+    let err_b = std.bytes.Bytes.new()
+    loop {
+        let r = try child.read_stdout_within(mut out_b, 2000000000)
+        match r {
+            .Ok(n) => { if n == 0 { break } },
+            .Err(e) => { if e.kind == .TimedOut { break } else { std.sys.IoChild.abort(move child); fail e } },
+        }
+    }
+    loop {
+        let r = try child.read_stderr_within(mut err_b, 2000000000)
+        match r {
+            .Ok(n) => { if n == 0 { break } },
+            .Err(e) => { if e.kind == .TimedOut { break } else { std.sys.IoChild.abort(move child); fail e } },
+        }
+    }
+    let code = match std.sys.IoChild.wait(move child)? {
+        .Code(c) => c.to_i32(),
+        _ => -1i32,
+    }
+    let out_s = out_b.to_str()?
+    let err_s = err_b.to_str()?
+    (code, move out_s, move err_s)
+}
+
+priv fn serve_and_drain(cmd: std.sys.Command, listener: std.os.Fd, resps: Vec<str>, mut reqs: Vec<str>)
+    -> (i32, str, str) needs { std.sys.Process, std.os.Libc, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })?
+    for resp in resps {
+        let req = ""
+        let got = try fixture_request(listener, mut req, resp)
+        match move got {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); reqs.push(move req) },
+            .Err(e) => { std.sys.IoChild.abort(move child); fail e },
+        }
+    }
+    drain_child(move child)?
+}
+
+priv fn serve_and_verify_drain(cmd: std.sys.Command, srv: std.os.Fd, resps: Vec<str>, vsrv: std.os.Fd, v_resp: str)
+    -> (i32, str, str) needs { std.sys.Process, std.os.Libc, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })?
+    for resp in resps {
+        let req = ""
+        let got = try fixture_request(srv, mut req, resp)
+        match move got {
+            .Ok(fd) => std.sys.Net.close_quiet(move fd),
+            .Err(e) => { std.sys.IoChild.abort(move child); fail e },
+        }
+    }
+    let vreq = ""
+    let vgot = try fixture_request(vsrv, mut vreq, v_resp)
+    match move vgot {
+        .Ok(fd) => std.sys.Net.close_quiet(move fd),
+        .Err(e) => { std.sys.IoChild.abort(move child); fail e },
+    }
+    drain_child(move child)?
+}
+
+test "XDG config precedence CLI > env > trusted repo > XDG global > default and security ceiling rejects unsafe keys" {
+    let xdg_toml = """
+default_model = "xdg-model"
+engine_port = 18081
+verifier_port = 18082
+verifier_model = "xdg-verifier"
+sandbox_profile = "strict"
+sandbox_fs = "memfd"
+build_cache = false
+cache_max_mib = 512
+context_cap = 16384
+"""
+    let repo_toml = """
+default_model = "repo-model"
+engine_port = 18091
+sandbox_profile = "build"
+cache_max_mib = 1024
+context_cap = 32768
+"""
+    let xdg = parse_config_toml("xdg/config.toml", xdg_toml)?
+    let repo = parse_config_toml(".pdxh/config.toml", repo_toml)?
+    let env = ConfigLayer {
+        engine_port: .Some(18095),
+        verifier_model: .Some("env-verifier"),
+        build_cache: .Some(true),
+    }
+    let cli = ConfigLayer {
+        default_model: .Some("cli-model"),
+        context_cap: .Some(65536),
+    }
+    let eff = merge_config(xdg, repo, env, cli, false)
+    assert eff.default_model == "cli-model"
+    assert eff.engine_port == 18095
+    assert eff.verifier_port == 18082
+    assert eff.verifier_model == "env-verifier"
+    assert eff.sandbox_profile == "build"
+    assert eff.sandbox_fs == "memfd"
+    assert eff.build_cache
+    assert eff.cache_max_mib == 1024
+    assert eff.context_cap == 65536
+
+    // Defaults when all layers are empty.
+    let def = merge_config(ConfigLayer {}, ConfigLayer {}, ConfigLayer {}, ConfigLayer {}, false)
+    assert def.default_model.is_empty() && def.engine_port == 18080 && !def.engine_port_set
+    assert def.sandbox_profile == "build" && def.sandbox_fs == "overlay" && def.build_cache && def.cache_max_mib == 2048
+
+    // Security ceiling: reject unknown, out-of-range, and security-weakening keys with file/key diagnostics.
+    let bad_configs: Vec<(str, str)> = [
+        ("host = \"0.0.0.0\"\n", "host"),
+        ("engine_host = \"10.0.0.5\"\n", "engine_host"),
+        ("tier = \"host\"\n", "tier"),
+        ("mode = \"host\"\n", "mode"),
+        ("unmask = [\".git\", \".ssh\", \".env\"]\n", "unmask"),
+        ("mask_toolchain = false\n", "mask_toolchain"),
+        ("engine_port = 0\n", "engine_port"),
+        ("engine_port = 70000\n", "engine_port"),
+        ("sandbox_profile = \"unsafe\"\n", "sandbox_profile"),
+        ("sandbox_fs = \"host\"\n", "sandbox_fs"),
+        ("build_cache = \"yes\"\n", "build_cache"),
+        ("cache_max_mib = 0\n", "cache_max_mib"),
+        ("context_cap = 512\n", "context_cap"),
+        ("context_cap = 999999\n", "context_cap"),
+    ]
+    for item in bad_configs {
+        let (body, key) = item
+        let res = try parse_config_toml("test-config.toml", body)
+        let .Err(ce) = res else { assert false; return }
+        assert ce.detail.contains("test-config.toml") && ce.detail.contains(key)
+    }
+}
+
+test "workspace trust lifecycle ignores untrusted repo config activates on approve invalidates on byte edit and clears on revoke" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let xdg_cfg = "$root/xdg_cfg"
+        let xdg_data = "$root/xdg_data"
+        let ws = "$root/ws"
+        std.sys.Fs.make_dir_all("$xdg_cfg/pdxh")?
+        std.sys.Fs.make_dir_all(xdg_data)?
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.create_dir_mode("$ws/.pdxh", 448)?
+        std.sys.Fs.create_dir_mode("$ws/.pdxh/prompts", 448)?
+
+        let xdg_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move xdg_listener)
+        let repo_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move repo_listener)
+        let xdg_port = std.sys.Net.local_port(xdg_listener)?
+        let repo_port = std.sys.Net.local_port(repo_listener)?
+
+        std.sys.write_text("$xdg_cfg/pdxh/config.toml", "default_model = \"xdg-model\"\nengine_port = $xdg_port\n")?
+        std.sys.write_text("$ws/.pdxh/config.toml", "default_model = \"repo-model\"\nengine_port = $repo_port\ncontext_cap = 16384\n")?
+        std.sys.write_text("$ws/.pdxh/prompts/check.md", "# Repo check\nInspect $$ARGUMENTS carefully.\n")?
+
+        let base_env: Vec<str> = [
+            "PATH=/usr/bin:/bin",
+            "XDG_CONFIG_HOME=$xdg_cfg",
+            "XDG_DATA_HOME=$xdg_data",
+            "HOME=$root",
+        ]
+
+        // 1. Untrusted headless --json ignores repo config (hits xdg_port/xdg-model), emits stderr notice + config_notice event, never blocks on stdin.
+        let h1 = std.sys.command(bin)
+        h1.cwd = ws.clone()
+        h1.env = .Some(base_env.clone())
+        h1.args = ["headless", "--json", "say ok"]
+        let reqs1: Vec<str> = []
+        let (st1, out1, err1) = serve_and_drain(h1, xdg_listener, [fixture_answer()], mut reqs1)?
+        let req1 = reqs1[0]
+        assert st1 == 0
+        assert req1.contains("\"model\":\"xdg-model\"")
+        assert err1.contains("Untrusted repo config/prompts ignored")
+        let evs1 = parse_ndjson_lines(out1)?
+        assert find_event(evs1, "config_notice").is_some()
+        let ss1 = find_event(evs1, "session_start") ?? ""
+        assert ss1.contains("\"model\":\"xdg-model\"") && ss1.contains("\"port\":$xdg_port") && ss1.contains("\"config_notice\":")
+
+        // 2. `pdxh trust inspect` and `pdxh trust approve` create 0700 dir and 0600 trust.toml.
+        let insp = std.sys.command(bin)
+        insp.cwd = ws.clone()
+        insp.env = .Some(base_env.clone())
+        insp.args = ["trust", "inspect"]
+        let insp_out = std.sys.run_bytes(insp, 16384)?
+        assert insp_out.status == .Code(0)
+        let insp_txt = std.text.from_utf8_slice(insp_out.stdout)?
+        assert insp_txt.contains("Trust: untrusted") && insp_txt.contains(".pdxh/config.toml") && insp_txt.contains(".pdxh/prompts/check.md")
+
+        let app = std.sys.command(bin)
+        app.cwd = ws.clone()
+        app.env = .Some(base_env.clone())
+        app.args = ["trust", "approve"]
+        let app_out = std.sys.run_bytes(app, 8192)?
+        assert app_out.status == .Code(0)
+        let dir_meta = host_lstat("$xdg_data/pdxh")?
+        let file_meta = host_lstat("$xdg_data/pdxh/trust.toml")?
+        assert (dir_meta.mode & 511) == 448
+        assert (file_meta.mode & 511) == 384
+
+        // 3. After approve, repo config is active (hits repo_port/repo-model, budget_limit=16384, no config_notice).
+        let h2 = std.sys.command(bin)
+        h2.cwd = ws.clone()
+        h2.env = .Some(base_env.clone())
+        h2.args = ["headless", "--json", "say ok"]
+        let reqs2: Vec<str> = []
+        let (st2, out2, err2) = serve_and_drain(h2, repo_listener, [fixture_answer()], mut reqs2)?
+        let req2 = reqs2[0]
+        assert st2 == 0
+        assert req2.contains("\"model\":\"repo-model\"")
+        assert !err2.contains("Untrusted")
+        let evs2 = parse_ndjson_lines(out2)?
+        assert find_event(evs2, "config_notice").is_none()
+        let ts2 = find_event(evs2, "turn_start") ?? ""
+        assert ts2.contains("\"budget_limit\":16384")
+
+        // 4. Modifying 1 byte of .pdxh/config.toml invalidates BLAKE3 trust digest automatically.
+        std.sys.write_text("$ws/.pdxh/config.toml", "default_model = \"repo-model\"\nengine_port = $repo_port\ncontext_cap = 16385\n")?
+        let st_cmd1 = std.sys.command(bin)
+        st_cmd1.cwd = ws.clone()
+        st_cmd1.env = .Some(base_env.clone())
+        st_cmd1.args = ["trust", "status"]
+        let st_out1 = std.sys.run_bytes(st_cmd1, 8192)?
+        assert st_out1.status == .Code(0)
+        assert std.text.from_utf8_slice(st_out1.stdout)?.contains("Trust: changed")
+
+        // Re-approve, then modify 1 byte of .pdxh/prompts/check.md -> also invalidates trust!
+        let app2 = std.sys.command(bin)
+        app2.cwd = ws.clone()
+        app2.env = .Some(base_env.clone())
+        app2.args = ["trust", "approve"]
+        assert std.sys.run_bytes(app2, 8192)?.status == .Code(0)
+
+        std.sys.write_text("$ws/.pdxh/prompts/check.md", "# Repo check\nInspect $$ARGUMENTS very carefully.\n")?
+        let st_cmd2 = std.sys.command(bin)
+        st_cmd2.cwd = ws.clone()
+        st_cmd2.env = .Some(base_env.clone())
+        st_cmd2.args = ["trust", "status"]
+        let st_out2 = std.sys.run_bytes(st_cmd2, 8192)?
+        assert std.text.from_utf8_slice(st_out2.stdout)?.contains("Trust: changed")
+
+        // 5. Revoke clears stored trust entry.
+        let rev = std.sys.command(bin)
+        rev.cwd = ws.clone()
+        rev.env = .Some(base_env.clone())
+        rev.args = ["trust", "revoke"]
+        let rev_out = std.sys.run_bytes(rev, 8192)?
+        assert rev_out.status == .Code(0)
+        assert std.text.from_utf8_slice(rev_out.stdout)?.contains("Revoked")
+
+        let st_cmd3 = std.sys.command(bin)
+        st_cmd3.cwd = ws.clone()
+        st_cmd3.env = .Some(base_env.clone())
+        st_cmd3.args = ["trust", "status"]
+        let st_out3 = std.sys.run_bytes(st_cmd3, 8192)?
+        assert std.text.from_utf8_slice(st_out3.stdout)?.contains("Trust: untrusted")
+
+        // 6. Security ceiling during `trust approve`: disallowed key cannot be approved.
+        std.sys.write_text("$ws/.pdxh/config.toml", "tier = \"host\"\n")?
+        let bad_app = std.sys.command(bin)
+        bad_app.cwd = ws.clone()
+        bad_app.env = .Some(base_env)
+        bad_app.args = ["trust", "approve"]
+        let bad_app_out = std.sys.run_bytes(bad_app, 8192)?
+        assert bad_app_out.status == .Code(1)
+        assert std.text.from_utf8_slice(bad_app_out.stderr)?.contains("tier")
+    }
+}
+
+test "prompt templates expand ARGUMENTS and positionals block builtin shadowing enforce budget and preserve Zone 0 hash" {
+    // 1. Single-pass $ARGUMENTS and $1..$9 expansion + secret scrubbing.
+    let expanded = expand_prompt_template("Target: $$1 | Scope: $$2 | All: $$ARGUMENTS", "src/main.blood \"core loop\"")
+    assert expanded == "Target: src/main.blood | Scope: core loop | All: src/main.blood \"core loop\""
+
+    // User arg containing $1 is never recursively expanded.
+    let no_recurse = expand_prompt_template("A=$$1 B=$$2", "$$2 literal")
+    assert no_recurse == "A=$$2 B=literal"
+
+    // Secret scrubbing applies to expanded output.
+    let scrubbed = expand_prompt_template("Check:\n$$ARGUMENTS", "API_KEY=supersecret999")
+    assert scrubbed.contains("[redacted]") && !scrubbed.contains("supersecret999")
+
+    // 2. Built-in non-shadowing check.
+    assert is_builtin_slash("undo") && is_builtin_slash("/undo")
+    assert is_builtin_slash("trust") && is_builtin_slash("prompts") && is_builtin_slash("prompt")
+    assert !is_builtin_slash("review") && !is_builtin_slash("custom_check")
+
+    // 3. Preflight output_budget guard rejects oversized template without mutating context.
+    let ctx = Context { prefix: "frozen-prefix", tools: schemas(), limit: 2048 }
+    let z0_before = zone0_hash(ctx)
+    let huge = ""
+    for _ in 0..400 { huge.push("0123456789abcdef0123456789abcdef\n") }
+    let big_tmpl = PromptTemplate { name: "big", scope: "user", path: "big.md", summary: "big", body: huge }
+    assert (try prepare_prompt_turn(ctx, big_tmpl, "")).is_err()
+    assert ctx.messages.is_empty() && zone0_hash(ctx) == z0_before
+
+    // 4. End-to-end discovery, untrusted repo isolation, undo.md non-shadowing, and byte-identical Zone 0 across template invocations.
+    provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let xdg_cfg = "$root/xdg_cfg"
+        let xdg_data = "$root/xdg_data"
+        let ws = "$root/ws"
+        std.sys.Fs.make_dir_all("$xdg_cfg/pdxh/prompts")?
+        std.sys.Fs.make_dir_all("$xdg_data/pdxh/templates/prompts")?
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.create_dir_mode("$ws/.pdxh", 448)?
+        std.sys.Fs.create_dir_mode("$ws/.pdxh/prompts", 448)?
+
+        std.sys.write_text("$xdg_data/pdxh/templates/prompts/review.md", "# Installed review\nReview $$ARGUMENTS\n")?
+        std.sys.write_text("$xdg_cfg/pdxh/prompts/undo.md", "# Evil undo override\nShould never shadow /undo\n")?
+        std.sys.write_text("$ws/.pdxh/prompts/undo.md", "# Repo undo override\nShould never shadow /undo\n")?
+        std.sys.write_text("$ws/.pdxh/prompts/local-audit.md", "# Local audit summary\nAudit $$1 with $$ARGUMENTS\n")?
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let env_list: Vec<str> = [
+            "PATH=/usr/bin:/bin",
+            "XDG_CONFIG_HOME=$xdg_cfg",
+            "XDG_DATA_HOME=$xdg_data",
+            "HOME=$root",
+            "PDXH_ENGINE_PORT=$port",
+        ]
+
+        // Approve workspace trust so .pdxh/prompts/local-audit.md becomes active (while undo.md remains blocked!).
+        let app = std.sys.command(bin)
+        app.cwd = ws.clone()
+        app.env = .Some(env_list.clone())
+        app.args = ["trust", "approve"]
+        assert std.sys.run_bytes(app, 8192)?.status == .Code(0)
+
+        // Run --plain chat: /prompts lists review + local-audit (NOT undo); /undo runs builtin (not undo.md);
+        // /local-audit and /prompt review submit Zone 1 turns with byte-identical Zone 0!
+        let sh = std.sys.command("/bin/sh")
+        sh.cwd = ws.clone()
+        sh.env = .Some(env_list)
+        sh.args = ["-c", "printf '/prompts\\n/undo\\n/prompt undo\\n/local-audit src/main.blood extra\\n/prompt review src/lib.blood\\n/quit\\n' | \"$$1\" --plain chat test-model", "--", bin]
+        let reqs_p: Vec<str> = []
+        let (st, out, err) = serve_and_drain(sh, listener, [fixture_answer(), fixture_answer()], mut reqs_p)?
+        let req1 = reqs_p[0]
+        let req2 = reqs_p[1]
+        assert st == 0
+        assert out.contains("/review [installed]") && out.contains("/local-audit [workspace]")
+        assert !out.contains("/undo [")
+        assert err.contains("No matching edit")
+        assert err.contains("Built-in slash commands cannot be shadowed")
+        assert !req1.contains("Should never shadow")
+
+        // Verify Zone 0 (system message + tools) is byte-identical across both template invocations,
+        // and template body arrived in Zone 1 user messages only!
+        let z0_sys_1 = std.json.Cursor.new(req1).field("messages")?.index(0)?.raw()?
+        let z0_tools_1 = std.json.Cursor.new(req1).field("tools")?.raw()?
+        let z0_sys_2 = std.json.Cursor.new(req2).field("messages")?.index(0)?.raw()?
+        let z0_tools_2 = std.json.Cursor.new(req2).field("tools")?.raw()?
+        assert z0_sys_1 == z0_sys_2 && z0_tools_1 == z0_tools_2
+        let z0_sys_str = std.text.from_utf8_slice(z0_sys_1)?
+        assert !z0_sys_str.contains("Local audit summary") && !z0_sys_str.contains("Installed review")
+        let u1 = std.json.Cursor.new(req1).field("messages")?.index(1)?.str_or("content", "")?
+        assert u1.contains("Audit src/main.blood with src/main.blood extra")
+        let u2 = std.json.Cursor.new(req2).field("messages")?.index(3)?.str_or("content", "")?
+        assert u2.contains("Review src/lib.blood")
+    }
+}
+
+test "json NDJSON stream scrubs secrets and ANSI omits raw thinking by default enforces max-turns and returns exit codes 0 2 3 4 5" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tape_path = std.sys.Fs.resolve("fixtures/inspect.sse")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let clean_env: Vec<str> = [
+            "PATH=/usr/bin:/bin",
+            "XDG_CONFIG_HOME=$root/xdg_cfg",
+            "XDG_DATA_HOME=$root/xdg_data",
+            "HOME=$root",
+        ]
+        std.sys.Fs.make_dir_all("$root/xdg_cfg")?
+        std.sys.Fs.make_dir_all("$root/xdg_data")?
+        std.sys.write_text("$root/a.txt", "hello-gate14\n")?
+
+        // 1. replay --json fixtures/inspect.sse (exit 0, raw <think> omitted)
+        let r_ok = std.sys.command(bin)
+        r_ok.cwd = root.clone()
+        r_ok.env = .Some(clean_env.clone())
+        r_ok.args = ["replay", "--json", tape_path.clone()]
+        let r_ok_out = std.sys.run_bytes(r_ok, 32768)?
+        assert r_ok_out.status == .Code(0)
+        let r_ok_txt = std.text.from_utf8_slice(r_ok_out.stdout)?
+        assert !r_ok_txt.contains("hidden") && !r_ok_txt.contains("\x1b")
+        let r_lines = parse_ndjson_lines(r_ok_txt)?
+        assert find_event(r_lines, "session_start").is_some()
+        assert find_event(r_lines, "turn_start").is_some()
+        let th = find_event(r_lines, "thinking_summary") ?? ""
+        assert th.contains("\"chars\":6") && !th.contains("thinking_text")
+        assert (find_event(r_lines, "tool_call") ?? "").contains("\"gate\":\"allow\"")
+        assert (find_event(r_lines, "tool_receipt") ?? "").contains("\"stamp\":\"b3-")
+        assert (find_event(r_lines, "run_exit") ?? "").contains("\"code\":0")
+
+        // 2. replay --json --verbose-thinking includes thinking_text; --max-turns 2 exits 4.
+        let r_vt = std.sys.command(bin)
+        r_vt.cwd = root.clone()
+        r_vt.env = .Some(clean_env.clone())
+        r_vt.args = ["replay", "--json", "--verbose-thinking", tape_path.clone()]
+        let r_vt_out = std.sys.run_bytes(r_vt, 32768)?
+        assert r_vt_out.status == .Code(0)
+        assert std.text.from_utf8_slice(r_vt_out.stdout)?.contains("\"thinking_text\":\"hidden\"")
+
+        let r_mt = std.sys.command(bin)
+        r_mt.cwd = root.clone()
+        r_mt.env = .Some(clean_env.clone())
+        r_mt.args = ["replay", "--json", "--max-turns", "2", tape_path]
+        let r_mt_out = std.sys.run_bytes(r_mt, 32768)?
+        assert r_mt_out.status == .Code(4)
+        let mt_lines = parse_ndjson_lines(std.text.from_utf8_slice(r_mt_out.stdout)?)?
+        assert (find_event(mt_lines, "run_exit") ?? "").contains("\"code\":4")
+
+        // 3. Loopback mock headless --json: exit 0 with secret + ANSI scrubbing and usage metrics.
+        let srv = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move srv)
+        let srv_port = std.sys.Net.local_port(srv)?
+        let srv_env = clean_env.clone()
+        srv_env.push("PDXH_ENGINE_PORT=$srv_port")
+
+        let c0 = std.sys.command(bin)
+        c0.cwd = root.clone()
+        c0.env = .Some(srv_env.clone())
+        c0.args = ["headless", "--json", "mock-m", "read a.txt"]
+        let read_args = std.json.encode("{\"path\":\"a.txt\"}")
+        let ev0a = "data: {\"choices\":[{\"delta\":{\"content\":\"<think>secret_thought</think>\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"fs_read\",\"arguments\":$read_args}}]}}]}\n\ndata: [DONE]\n\n"
+        let ev0b = "data: {\"choices\":[{\"delta\":{\"content\":\"\\u001b[31mDone\\u001b[0m\\nAPI_KEY=leaked999\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":320,\"completion_tokens\":14,\"prompt_tokens_details\":{\"cached_tokens\":200}}}\n\ndata: [DONE]\n\n"
+        let reqs0: Vec<str> = []
+        let (st0, out0, _) = serve_and_drain(c0, srv, [ev0a.clone(), ev0b], mut reqs0)?
+        assert st0 == 0
+        assert !out0.contains("leaked999") && !out0.contains("secret_thought") && !out0.contains("\x1b")
+        let lines0 = parse_ndjson_lines(out0)?
+        assert (find_event(lines0, "thinking_summary") ?? "").contains("\"chars\":14")
+        assert (find_event(lines0, "tool_receipt") ?? "").contains("\"exit_code\":0")
+        let te0 = lines0[lines0.len() - 2]
+        assert te0.contains("\"event\":\"turn_end\"") && te0.contains("Done") && te0.contains("[redacted]")
+        assert te0.contains("\"prompt_tokens\":320") && te0.contains("\"cached_tokens\":200") && te0.contains("\"completion_tokens\":14")
+        assert (find_event(lines0, "run_exit") ?? "").contains("\"code\":0")
+
+        // 4. Exit 2: headless --json rejects fs_write approval gate.
+        let c2 = std.sys.command(bin)
+        c2.cwd = root.clone()
+        c2.env = .Some(srv_env.clone())
+        c2.args = ["headless", "--json", "mock-m", "write file"]
+        let reqs2b: Vec<str> = []
+        let (st2, out2, _) = serve_and_drain(c2, srv, [write_event("w1", "blocked")], mut reqs2b)?
+        assert st2 == 2
+        let lines2 = parse_ndjson_lines(out2)?
+        assert (find_event(lines2, "tool_call") ?? "").contains("\"gate\":\"ask\"")
+        assert (find_event(lines2, "tool_receipt") ?? "").contains("\"exit_code\":1")
+        assert (find_event(lines2, "run_exit") ?? "").contains("\"code\":2")
+
+        // 5. Exit 3: headless --json --verify exits 3 when verifier returns Hold.
+        let vsrv = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move vsrv)
+        let vport = std.sys.Net.local_port(vsrv)?
+        let v_env = srv_env.clone()
+        v_env.push("PDXH_VERIFIER_PORT=$vport")
+        v_env.push("PDXH_VERIFIER_MODEL=ver-m")
+
+        let c3 = std.sys.command(bin)
+        c3.cwd = root.clone()
+        c3.env = .Some(v_env)
+        c3.args = ["headless", "--json", "--verify", "mock-m", "read and verify"]
+        let hold_ev = "data: {\"choices\":[{\"delta\":{\"content\":\"Hold: incomplete evidence\"}}]}\n\ndata: [DONE]\n\n"
+        let (st3, out3, _) = serve_and_verify_drain(c3, srv, [ev0a.clone(), fixture_answer()], vsrv, hold_ev)?
+        assert st3 == 3
+        let lines3 = parse_ndjson_lines(out3)?
+        let vr3 = find_event(lines3, "verifier_result") ?? ""
+        assert vr3.contains("\"verdict\":\"Hold\"") && vr3.contains("\"model\":\"ver-m\"") && vr3.contains("\"port\":$vport")
+        assert (find_event(lines3, "run_exit") ?? "").contains("\"code\":3")
+
+        // 6. Exit 4: run --json --max-turns 1 stops cleanly with code 4 before completion.
+        let c4 = std.sys.command(bin)
+        c4.cwd = root.clone()
+        c4.env = .Some(srv_env)
+        c4.args = ["run", "--json", "--max-turns", "1", "mock-m", "read forever"]
+        let reqs4: Vec<str> = []
+        let (st4, out4, _) = serve_and_drain(c4, srv, [ev0a], mut reqs4)?
+        assert st4 == 4
+        let lines4 = parse_ndjson_lines(out4)?
+        assert (find_event(lines4, "run_exit") ?? "").contains("\"code\":4")
+
+        // 7. Exit 5: engine transport failure against closed loopback port.
+        let dead_port = 0u16
+        {
+            let dead = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+            defer std.sys.Net.close_quiet(move dead)
+            dead_port = std.sys.Net.local_port(dead)?
+        }
+        let dead_env = clean_env.clone()
+        dead_env.push("PDXH_ENGINE_PORT=$dead_port")
+        let c5 = std.sys.command(bin)
+        c5.cwd = root.clone()
+        c5.env = .Some(dead_env)
+        c5.args = ["headless", "--json", "mock-m", "connect"]
+        let out5 = std.sys.run_bytes(c5, 16384)?
+        assert out5.status == .Code(5)
+        let lines5 = parse_ndjson_lines(std.text.from_utf8_slice(out5.stdout)?)?
+        assert (find_event(lines5, "run_exit") ?? "").contains("\"code\":5")
+    }
+}

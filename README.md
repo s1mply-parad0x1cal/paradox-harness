@@ -26,7 +26,7 @@ and runs `pdxh doctor`:
 ./scripts/install.sh
 
 # Pin a specific release tag or custom prefix
-./scripts/install.sh --version v0.9.0-rc1 --prefix "$HOME/.local/bin"
+./scripts/install.sh --version v0.9.0 --prefix "$HOME/.local/bin"
 
 # Install offline from a local dist/ folder produced by scripts/package-release.sh
 ./scripts/install.sh --from-dist ./dist
@@ -63,7 +63,7 @@ To build a distributable release tarball (`dist/pdxh-<version>-linux-x86_64.tar.
 `dist/SHA256SUMS.txt`) after running all verification gates and ELF `NEEDED` checks:
 
 ```sh
-./scripts/package-release.sh --version v0.9.0-rc1
+./scripts/package-release.sh --version v0.9.0
 ```
 
 ### C. Kernel Prerequisites & `pdxh doctor`
@@ -173,14 +173,16 @@ full-screen TUI. No inference request is sent until you submit a prompt.
 ./pdxh run local-coder "Fix failing unit test"   # Single Tier 2 turn with terminal approval
 ./pdxh socket local-coder "Apply migration"      # Tier 2 turn using .pdxh/approve.sock
 ./pdxh headless local-coder "Inspect build"      # Tier 2 turn rejecting all approval prompts
+./pdxh headless --json --max-turns 4 local-coder "Inspect build"  # Machine-readable NDJSON stream
 ./pdxh host local-coder "Run test matrix"        # Tier 3 turn auto-approving writes & sandboxed shell
 ./pdxh --worktree run local-coder "Prototype X"  # Run in detached HEAD worktree & export binary patch
+./pdxh trust [status|inspect|approve|revoke]     # Inspect, BLAKE3-approve, or revoke repo config/prompts
 ./pdxh sessions                                  # List saved sessions, fork lineage, tokens & titles
 ./pdxh export [SESSION] --format md|jsonl        # Atomic 0600 Markdown or NDJSON session export
 ./pdxh /undo SESSION_ID [TURN]                   # Verify committed bytes & roll back a turn from CLI
 ./pdxh cache [status|clean]                      # Inspect or clean .pdxh/build-cache/ under lock
 ./pdxh doctor [--json] [--require-engine]        # Run local kernel, sandbox, ledger & endpoint checks
-./pdxh replay fixtures/inspect.sse [--fault]     # Tier 0 deterministic offline SSE simulation
+./pdxh replay [--json] fixtures/inspect.sse [--fault]  # Tier 0 deterministic offline SSE simulation
 ```
 
 | Mode | Tier | Persistence & Approval Behavior |
@@ -193,6 +195,21 @@ full-screen TUI. No inference request is sent until you submit a prompt.
 | `socket` | Tier 2 | Approvals delegated exclusively to same-UID `.pdxh/approve.sock` |
 | `headless` | Tier 2 | Rejects every action requiring interactive approval (fail-closed CI/batch check) |
 | `host` | Tier 3 | Auto-approves workspace writes and sandboxed `shell_exec` (`__sandbox_init` still enforced) |
+
+### Structured Headless Automation (`--json`, `--max-turns` & Exit Codes)
+Pass `--json` to `run`, `read`, `headless`, `dry`, or `replay` (with optional `--max-turns <1..64>`,
+`--verbose-thinking`, and `--verify`) to emit scrubbed, ANSI-free single-line NDJSON events on
+`stdout`: `config_notice` (when untrusted repo config/prompts are ignored), `session_start`,
+`turn_start`, `thinking_summary` (raw `<think>` text omitted unless `--verbose-thinking` is passed),
+`tool_call`, `tool_receipt`, `compaction`, `verifier_result`, `turn_end`, and `run_exit`.
+
+Headless and `--json` runs enforce deterministic process exit codes:
+- `0`: Completed cleanly (`Pass` if verifier ran)
+- `1`: Usage, config, lock-contention, or workspace initialization error
+- `2`: Permission / approval gate rejected
+- `3`: Verifier returned `Hold`
+- `4`: Context budget exhausted or `--max-turns` reached before completion
+- `5`: Engine transport / HTTP / stream error
 
 ### Unix Socket Approval Protocol (`.pdxh/approve.sock`)
 While an approval is pending in `socket` mode or interactive `chat`, a same-UID local client may
@@ -259,6 +276,9 @@ In the `/sessions` (`pdxh -r` / `pdxh resume`) picker: `Enter` resumes, `Ctrl+N`
 | `/tier read\|dry\|chat\|host` | Switch permission tier and clear remembered approval scopes |
 | `/think on\|off\|verifier` | Request model reasoning on all calls, no calls, or verifier calls only |
 | `/skill <name>` | Append a pinned `skills/<name>/SKILL.md` body into Zone 1 |
+| `/prompts` | List discovered zero-Zone-0 Markdown prompt templates (`installed`, `user`, trusted `workspace`) |
+| `/<template> [args]` or `/prompt <name> [args]` | Expand `$ARGUMENTS` and `$1`..`$9` (scrubbed & budget-checked) and submit as a Zone 1 user turn (Zone 0 unchanged; cannot shadow built-ins) |
+| `/trust [status\|inspect\|approve\|revoke]` | Inspect, BLAKE3-approve, or revoke repo-local `.pdxh/config.toml`, `pdxh.toml`, and `.pdxh/prompts/*.md` |
 | `/verify [task]` | Run an isolated tool-free receipt verification via `PDXH_VERIFIER_PORT` / `PDXH_VERIFIER_MODEL` |
 | `/context [history]` | Show token breakdown by Zone/role, generation reserve, and compaction history |
 | `/compact [preview]` | Preview or apply non-destructive Zone 1 tool-output compaction |
@@ -270,10 +290,34 @@ In the `/sessions` (`pdxh -r` / `pdxh resume`) picker: `Enter` resumes, `Ctrl+N`
 
 ---
 
-## 5. Environment Reference
+## 5. XDG Configuration, Workspace Trust & Environment Reference
+
+### Precedence & Safe TOML Keys
+Configuration resolves strictly in order:
+`CLI flags` > `PDXH_* env vars` > `trusted <workspace>/.pdxh/config.toml` (or `<workspace>/pdxh.toml`) > `${XDG_CONFIG_HOME:-$HOME/.config}/pdxh/config.toml` > compiled defaults.
+
+Only 9 safe TOML keys are accepted (`default_model`, `engine_port`, `verifier_port`, `verifier_model`,
+`sandbox_profile`, `sandbox_fs`, `build_cache`, `cache_max_mib`, `context_cap`). Unknown or
+out-of-range keys fail closed with file/key diagnostics. Config files cannot alter `127.0.0.1`
+loopback binding, unmask sensitive paths, or auto-select Tier 3 `host` mode.
+
+Repo-local config and `.pdxh/prompts/*.md` files are ignored until approved via `pdxh trust inspect`
+and `pdxh trust approve` (or `/trust inspect` + `/trust approve`). Approved digests are stored in
+`${XDG_DATA_HOME:-$HOME/.local/share}/pdxh/trust.toml` (dir `0700`, file `0600`) keyed by canonical
+workspace `realpath` -> combined BLAKE3 manifest digest; any byte modification automatically
+invalidates trust until re-approved.
+
+### Prompt Templates (`templates/prompts/*.md`)
+Reusable Markdown templates are discovered from `${XDG_CONFIG_HOME:-$HOME/.config}/pdxh/prompts/`,
+`${XDG_DATA_HOME:-$HOME/.local/share}/pdxh/templates/prompts/` (installed starter set: `review.md`,
+`commit-msg.md`, `audit.md`), and trusted `<workspace>/.pdxh/prompts/`. Built-in slash commands
+always retain priority and cannot be shadowed by template filenames.
+
+### Environment Variables
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
+| `PDXH_DEFAULT_MODEL` | *(none)* | Default model ID when omitted on CLI (overridden by `--model` or positional `<model>`) |
 | `PDXH_ENGINE_PORT` | `18080` | Pin primary loopback worker/router port (`1..65535`); disables multi-port discovery |
 | `PDXH_ENGINE_PORTS` | `18080,8080,11434,1234` | Up to 8 comma-separated loopback ports scanned by the model picker |
 | `PDXH_VERIFIER_PORT` | `PDXH_ENGINE_PORT` | Separate loopback port (`1..65535`) for `/verify` & `verify_subagent` to preserve primary KV cache |

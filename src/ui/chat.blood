@@ -53,8 +53,8 @@ priv fn session_diff(run: Run) needs { sql.Db, Console } fails { sql.Error } {
 
 priv fn slash(mut run: Run, active_port: u16, input: str)
     needs { Console, sql.Db, Changes, std.sys.Fs, gate.ApprovalGate, Verifier, std.sys.Env, std.sys.Process,
-        std.sys.Clock, std.os.Libc, LinuxFs, SandboxSys, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
-    fails { Problem, sql.Error, std.sys.IoError, std.Malformed } {
+        std.sys.Clock, std.sys.Random, std.os.Libc, LinuxFs, SandboxSys, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
+    fails { Problem, sql.Error, std.sys.IoError, std.Malformed, ConfigError } {
     let n = input.find_from(" ", 0) ?? input.len()
     let cmd = input[0..n]
     let arg = input[n..input.len()].trim()
@@ -105,7 +105,7 @@ priv fn slash(mut run: Run, active_port: u16, input: str)
     } else if cmd == "/pending" {
         Console.say(pending_command(mut run, arg)?)
     } else if cmd == "/cache" {
-        if arg.is_empty() || arg == "status" { Console.say(cache_status_at(".")?) }
+        if arg.is_empty() || arg == "status" { Console.say(cache_status_with(".", effective_sandbox_config(run.config))?) }
         else if arg == "clean" {
             if run.dry || run.tier == .Tier1_ReadOnly { fail .Denied }
             Console.say(cache_clean_at(".")?)
@@ -113,8 +113,13 @@ priv fn slash(mut run: Run, active_port: u16, input: str)
         else { fail .Invalid }
     } else if cmd == "/doctor" {
         if !arg.is_empty() { fail .Invalid }
-        let report = run_doctor(DoctorOptions { binary: "/proc/self/exe", base: ".", has_db: true, require_engine: false, port_override: active_port })
+        let report = run_doctor(DoctorOptions { binary: "/proc/self/exe", base: ".", has_db: true, require_engine: false, port_override: active_port, config: .Some(run.config.clone()) })
         Console.say(format_doctor(report).trim())
+    } else if cmd == "/trust" {
+        Console.say(handle_trust_subcommand(mut run, arg)?)
+    } else if cmd == "/prompts" {
+        if !arg.is_empty() { fail .Invalid }
+        Console.say(format_prompts_list(discover_prompts(".", run.config.repo_trusted)))
     } else if cmd == "/verify" {
         let task = if arg.is_empty() { "Verify the most recent task against the tool evidence." } else { arg.clone() }
         match record_operator_verify(mut run, task)? {
@@ -122,7 +127,7 @@ priv fn slash(mut run: Run, active_port: u16, input: str)
             .Hold(reason) => Console.say("Hold · $reason"),
         }
     } else {
-        Console.say("/sessions   /resume [id]   /new   /model [id|list]\n/rename [title]   /title <text>   /fork [title]   /rewind <turn> [--note \"...\"]\n/export [md|jsonl|json]   /delete   /pending [clear]   !<cmd>   !!<cmd>\n/undo [turn]   /diff   /discard   /tier read|dry|chat|host   /think on|off|verifier\n/skill name   /verify [task]   /cache [status|clean]   /doctor   /clear   /quit\n/context [history]   /compact [preview]   /budget   /stats")
+        Console.say("/sessions   /resume [id]   /new   /model [id|list]\n/rename [title]   /title <text>   /fork [title]   /rewind <turn> [--note \"...\"]\n/export [md|jsonl|json]   /delete   /pending [clear]   !<cmd>   !!<cmd>\n/undo [turn]   /diff   /discard   /tier read|dry|chat|host   /think on|off|verifier\n/skill name   /prompts   /prompt <name> [args]   /trust [status|inspect|approve|revoke]\n/verify [task]   /cache [status|clean]   /doctor   /clear   /quit\n/context [history]   /compact [preview]   /budget   /stats")
     }
 }
 
@@ -207,7 +212,7 @@ priv fn conversation(mut run: Run, target: Model, input: str)
 
 priv fn chat_loop(mut run: Run, mut target: Model) -> Selection
     needs { Console, Changes, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db, std.sys.Clock,
-        std.sys.Env, std.sys.Process, std.os.Libc, LinuxFs, SandboxSys, engine.Monitor,
+        std.sys.Env, std.sys.Process, std.sys.Random, std.os.Libc, LinuxFs, SandboxSys, engine.Monitor,
         http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
     fails { sql.Error, Problem } {
     loop {
@@ -245,13 +250,21 @@ priv fn chat_loop(mut run: Run, mut target: Model) -> Selection
                 let child_id = rewind_session(mut run, target, turn_target, note)?
                 rewound = .Some(move child_id)
             } else if input.starts_with("/") {
-                slash(mut run, target.port, input.trim())?
+                if resolve_prompt_invocation(".", run.config.repo_trusted, cmd)? is .Some((tmpl, raw_args)) {
+                    let expanded = prepare_prompt_turn(run.context, tmpl, raw_args)?
+                    provide { Interactive(target.port) } {
+                        conversation(mut run, target, expanded)?
+                    }
+                } else {
+                    slash(mut run, target.port, input.trim())?
+                }
             } else {
                 provide { Interactive(target.port) } {
                     conversation(mut run, target, input)?
                 }
             }
         } catch {
+            ConfigError { detail } => Console.say("Config error · ${terminal.sanitize_visible(detail)}"),
             engine.Error.Limit => Console.say("Context or round limit reached · /compact"),
             engine.Error.Transport => Console.say("Engine unavailable · check loopback worker"),
             engine.Error.Incomplete => Console.say("Incomplete response"),
@@ -357,6 +370,9 @@ priv fn activate(run: Run, target: Model, base: Panel, prompt: str) needs { Cons
         worktree: base.worktree, limit: run.context.limit, prefix: prefix[3..11].clone(),
         paths: workspace_paths(run.fs) ?? [] }
     log_line(mut panel, "pdxh · ${run.session} · /sessions · /model")
+    if !run.config.config_notice.is_empty() {
+        log_line(mut panel, "Notice: ${run.config.config_notice}")
+    }
     if run.turn > 0 { restore_log(mut panel, run) }
     if !prompt.is_empty() { panel.queue.push(prompt.clone()) }
     Console.start(panel)
@@ -368,12 +384,26 @@ pub fn chat_ui(model: str, port: u16, prompt: str, resume: Option<str>)
         std.sys.Clock, std.sys.Random, sql.Db, std.os.Libc, LinuxFs, SandboxSys, terminal.HostSys, std.os.ExitCleanup, engine.Monitor,
         http.HostLookup, http.Tls, std.sys.Poll }
     fails { sql.Error, Problem } {
+    let sc = sandbox_config()?
+    let cfg = EffectiveConfig {
+        engine_port: port, engine_port_set: std.sys.Env.var("PDXH_ENGINE_PORT").is_some(),
+        sandbox_fs: sc.fs, sandbox_profile: sc.profile, build_cache: sc.cache,
+        cache_max_mib: sc.max_mib, mask_toolchain: sc.mask_toolchain,
+    }
+    chat_ui_with(model, port, prompt, resume, cfg)?
+}
+
+pub fn chat_ui_with(model: str, port: u16, prompt: str, resume: Option<str>, cfg: EffectiveConfig)
+    needs { Changes, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs,
+        std.sys.Clock, std.sys.Random, sql.Db, std.os.Libc, LinuxFs, SandboxSys, terminal.HostSys, std.os.ExitCleanup, engine.Monitor,
+        http.HostLookup, http.Tls, std.sys.Poll }
+    fails { sql.Error, Problem } {
     let tree = std.sys.Env.var("PDXH_WORKTREE_SESSION")
-    let fs = sandbox_badge()?
+    let fs = effective_sandbox_badge(cfg)
     let initial = Panel { model: model.clone(), port, fs, worktree: tree.is_some(), prefix: "" }
-    provide { Dashboard(initial), InteractiveShell, gate.MuxApprovalGate } {
+    provide { Dashboard(initial), InteractiveShellConfig(effective_sandbox_config(cfg)), gate.MuxApprovalGate } {
         let active = Model { id: model.clone(), port }
-        let run = Run { session: "", turn: 0, fs: overlay(), context: Context { prefix: "", tools: "" } }
+        let run = Run { session: "", turn: 0, config: cfg.clone(), fs: overlay(), context: Context { prefix: "", tools: "" } }
         let action = if model.is_empty() { Selection.Models } else { Selection.Fresh }
         if resume is .Some(id) { action = if id.is_empty() { Selection.History } else { Selection.Resume(id.clone()) } }
         loop {
@@ -399,8 +429,8 @@ pub fn chat_ui(model: str, port: u16, prompt: str, resume: Option<str>)
                 let id = if first && tree.is_some() { tree.clone() ?? "" } else { "s${std.sys.Clock.wall().ns}" }
                 run = Run { interactive: true, session: move id, turn: 0,
                     tier: if read_only { gate.Tier.Tier1_ReadOnly } else { gate.Tier.Tier2_WorkspaceWrite },
-                    dry: run.dry, fs: overlay(), context: freeze() }
-                configure_budget(mut run.context)?
+                    dry: run.dry, config: cfg.clone(), fs: overlay(), context: freeze() }
+                configure_budget_with(mut run.context, run.config)?
                 activate(run, active, initial, if first { prompt } else { "" })
             } else if action is .Resume(id) {
                 let selected: Option<ChatSnapshot> = try {
@@ -429,15 +459,15 @@ pub fn chat_ui(model: str, port: u16, prompt: str, resume: Option<str>)
                         prompts: saved.prompts.clone(),
                         parent_session: saved.parent_session.clone(), fork_turn: saved.fork_turn,
                         tier: if read_only || saved.read_only { gate.Tier.Tier1_ReadOnly } else { gate.Tier.Tier2_WorkspaceWrite },
-                        dry: run.dry || saved.dry, fs: overlay(), context: saved.context.clone(), interrupted: saved.interrupted }
-                    configure_budget(mut run.context)?
+                        dry: run.dry || saved.dry, config: cfg.clone(), fs: overlay(), context: saved.context.clone(), interrupted: saved.interrupted }
+                    configure_budget_with(mut run.context, run.config)?
                     activate(run, active, initial, "")
                 }
             }
             if !notice.is_empty() { Console.say(notice) }
             let init_port = active.port
             let init_id = active.id.clone()
-            action = provide { InteractiveSplitVerifier(init_port, init_id) } {
+            action = provide { InteractiveSplitVerifierWith(run.config.clone(), init_port, init_id) } {
                 chat_loop(mut run, mut active)?
             }
             if action is .Cancel { return }

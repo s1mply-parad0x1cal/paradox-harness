@@ -36,6 +36,8 @@ pub struct Response {
     pub metrics: Metrics = Metrics {},
     pub state: Splitter = Splitter {}, pub answer: str = "",
     pub calls: Vec<Delta> = [], pub done: bool = false,
+    pub thinking_chars: u64 = 0, pub thinking_start_ns: u64 = 0,
+    pub thinking_end_ns: u64 = 0, pub thinking_text: str = "",
 }
 
 @derive(Copy)
@@ -86,5 +88,16 @@ pub fn event(mut response: Response, data: str) -> str fails { Error, std.json.B
         }
     }
     let reasoning = delta.str_or("reasoning_content", "")?
-    "$reasoning${part.trace}"
+    let trace = "$reasoning${part.trace}"
+    if !trace.is_empty() {
+        for i in 0..trace.len() {
+            if (trace.byte(i) & 0xc0) != 0x80 { response.thinking_chars += 1 }
+        }
+        if response.thinking_text.len() < 65536 {
+            let room = 65536 - response.thinking_text.len()
+            if trace.len() <= room { response.thinking_text.push(trace) }
+            else { response.thinking_text.push(trace[0..trace.floor_char_boundary(room)]) }
+        }
+    }
+    move trace
 }

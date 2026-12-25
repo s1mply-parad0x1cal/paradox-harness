@@ -116,11 +116,15 @@ pub layer ReadOnlyVerifier(model: str): Verifier needs { engine.EngineTransport 
 }
 
 priv struct SplitState {
-    port: u16, model: str, last: Option<engine.VerifierMetrics> = .None,
+    port: u16, model: str, cfg: Option<EffectiveConfig> = .None, last: Option<engine.VerifierMetrics> = .None,
 }
 
 priv fn open_split_state(port: u16, model: str) -> std.sync.Mutex<SplitState> {
-    std.sync.Mutex.new(SplitState { port, model: model.clone() })
+    std.sync.Mutex.new(SplitState { port, model: model.clone(), cfg: .None })
+}
+
+priv fn open_split_state_with(eff: EffectiveConfig, port: u16, model: str) -> std.sync.Mutex<SplitState> {
+    std.sync.Mutex.new(SplitState { port, model: model.clone(), cfg: .Some(eff.clone()) })
 }
 
 pub layer SplitVerifier(initial_port: u16, initial_model: str): Verifier
@@ -128,33 +132,9 @@ pub layer SplitVerifier(initial_port: u16, initial_model: str): Verifier
     let state: std.sync.Mutex<SplitState> = open_split_state(initial_port, initial_model)
 
     fn verify_subagent(task: str, evidence: str) -> Verdict {
-        let (p_port, p_model) = state.with { s => (s.port, s.model.clone()) }
+        let (p_port, p_model, _) = state.with { s => (s.port, s.model.clone(), s.cfg.clone()) }
         let .Ok(cfg) = try resolve_verifier(p_port, p_model) else { return .Hold("invalid verifier config") }
-        if cfg.model.is_empty() { return .Hold("verifier model unset") }
-        let start = std.sys.Clock.now()
-        let body = verifier_body(cfg.model, task, evidence)
-        let reply: Option<engine.Response> = provide { engine.Loopback(cfg.port) } {
-            try engine.EngineTransport.chat(body)
-        }
-        let now = std.sys.Clock.now()
-        let elapsed_ns = if now > start { now - start } else { 0 }
-        let .Some(r) = reply else {
-            state.with { mut s =>
-                s.last = .Some(engine.VerifierMetrics { model: cfg.model.clone(), port: cfg.port, verdict: "unavailable", elapsed_ns })
-            }
-            return .Hold("verifier unavailable")
-        }
-        let pass = r.calls.is_empty() && r.answer.trim() == "Pass"
-        let verdict_label = if pass { "Pass" } else { "Hold" }
-        state.with { mut s =>
-            s.last = .Some(engine.VerifierMetrics {
-                model: cfg.model.clone(), port: cfg.port, verdict: verdict_label.clone(),
-                usage: if r.metrics.elapsed_ns > 0 || r.metrics.usage.is_some() { r.metrics.usage } else { .None },
-                elapsed_ns: if r.metrics.elapsed_ns > 0 { r.metrics.elapsed_ns } else { elapsed_ns },
-            })
-        }
-        if pass { return .Pass }
-        .Hold(compact(scrub(r.answer)))
+        run_split_verify(state, cfg, task, evidence)
     }
 
     fn last_metrics() -> Option<engine.VerifierMetrics> {
@@ -164,4 +144,53 @@ pub layer SplitVerifier(initial_port: u16, initial_model: str): Verifier
     fn set_primary(port: u16, model: str) {
         state.with { mut s => s.port = port; s.model = model.clone() }
     }
+}
+
+pub layer SplitVerifierWith(eff: EffectiveConfig, initial_port: u16, initial_model: str): Verifier
+    needs { engine.Monitor, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let state: std.sync.Mutex<SplitState> = open_split_state_with(eff, initial_port, initial_model)
+
+    fn verify_subagent(task: str, evidence: str) -> Verdict {
+        let (p_port, p_model, opt_eff) = state.with { s => (s.port, s.model.clone(), s.cfg.clone()) }
+        let cfg = if opt_eff is .Some(e) { effective_verifier_config(e, p_port, p_model) }
+            else { VerifierConfig { port: p_port, model: p_model, custom_port: false, custom_model: false } }
+        run_split_verify(state, cfg, task, evidence)
+    }
+
+    fn last_metrics() -> Option<engine.VerifierMetrics> {
+        state.with { s => s.last.clone() }
+    }
+
+    fn set_primary(port: u16, model: str) {
+        state.with { mut s => s.port = port; s.model = model.clone() }
+    }
+}
+
+priv fn run_split_verify(state: std.sync.Mutex<SplitState>, cfg: VerifierConfig, task: str, evidence: str) -> Verdict
+    needs { engine.Monitor, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if cfg.model.is_empty() { return .Hold("verifier model unset") }
+    let start = std.sys.Clock.now()
+    let body = verifier_body(cfg.model, task, evidence)
+    let reply: Option<engine.Response> = provide { engine.Loopback(cfg.port) } {
+        try engine.EngineTransport.chat(body)
+    }
+    let now = std.sys.Clock.now()
+    let elapsed_ns = if now > start { now - start } else { 0 }
+    let .Some(r) = reply else {
+        state.with { mut s =>
+            s.last = .Some(engine.VerifierMetrics { model: cfg.model.clone(), port: cfg.port, verdict: "unavailable", elapsed_ns })
+        }
+        return .Hold("verifier unavailable")
+    }
+    let pass = r.calls.is_empty() && r.answer.trim() == "Pass"
+    let verdict_label = if pass { "Pass" } else { "Hold" }
+    state.with { mut s =>
+        s.last = .Some(engine.VerifierMetrics {
+            model: cfg.model.clone(), port: cfg.port, verdict: verdict_label.clone(),
+            usage: if r.metrics.elapsed_ns > 0 || r.metrics.usage.is_some() { r.metrics.usage } else { .None },
+            elapsed_ns: if r.metrics.elapsed_ns > 0 { r.metrics.elapsed_ns } else { elapsed_ns },
+        })
+    }
+    if pass { return .Pass }
+    .Hold(compact(scrub(r.answer)))
 }

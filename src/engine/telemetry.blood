@@ -39,6 +39,10 @@ priv fn usage_frame(root: std.json.Cursor) -> Option<Usage> {
 
 pub fn mark_time(mut r: Response, start: u64, now: u64, trace: str) {
     if now <= start { return }
+    if !trace.is_empty() {
+        if r.thinking_start_ns == 0 { r.thinking_start_ns = now }
+        r.thinking_end_ns = now
+    }
     if r.metrics.first_ns == 0 && (!trace.is_empty() || !r.answer.is_empty() || !r.calls.is_empty()) {
         r.metrics.first_ns = now-start
     }

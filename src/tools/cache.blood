@@ -27,12 +27,15 @@ pub fn sandbox_badge() -> str needs { std.sys.Env } fails { Problem } {
     "$short:${cfg.profile}"
 }
 
-pub fn cache_status_at(base: str) -> str needs { std.sys.Env, std.os.Libc, LinuxFs } fails { Problem, std.sys.IoError } {
-    let cfg = sandbox_config()?
+pub fn cache_status_with(base: str, cfg: SandboxConfig) -> str needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     let used = build_cache_bytes_at(base)?
     let state = if cfg.cache { "on" } else { "off" }
     let mib = used / 1048576
     "Build cache: $state · $mib/${cfg.max_mib} MiB ($used bytes) · profile ${cfg.profile}"
+}
+
+pub fn cache_status_at(base: str) -> str needs { std.sys.Env, std.os.Libc, LinuxFs } fails { Problem, std.sys.IoError } {
+    cache_status_with(base, sandbox_config()?)?
 }
 
 pub fn cache_clean_at(base: str) -> str needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {

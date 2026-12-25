@@ -14,7 +14,38 @@ pub struct Run {
     pub parent_session: str = "", pub fork_turn: i64 = 0,
     pub escapes: Vec<StagedEscape> = [], pub escape_seq: u64 = 0, pub verify_seq: u64 = 0,
     pub session: str, pub turn: i64, pub tier: gate.Tier = .Tier2_WorkspaceWrite,
-    pub interactive: bool = false, pub dry: bool = false, pub scopes: Vec<str> = [], pub smoke: bool = false, pub phase: u8 = 0, pub fs: OverlayFs, pub context: Context,
+    pub interactive: bool = false, pub dry: bool = false, pub scopes: Vec<str> = [], pub smoke: bool = false, pub phase: u8 = 0,
+    pub config: EffectiveConfig = EffectiveConfig {},
+    pub max_turns: u64 = 12, pub event_turn: i64 = 0,
+    pub gate_denied: bool = false, pub verifier_ran: bool = false, pub verifier_hold: bool = false,
+    pub fs: OverlayFs, pub context: Context,
+}
+
+pub fn tool_gate_label(run: Run, call: Call) -> str {
+    let edit = call.tool == "fs_edit"
+    let write = call.tool == "fs_write"
+    let file = edit || write || call.tool == "fs_read"
+    let log = call.tool == "fs_read" && scratch(call.path) && call.path.starts_with(scratch_prefix(run.session))
+    if file && !log && !relative(call.path) { return "deny" }
+    let ctl = call.tool == "harness_ctl"
+    let shell = call.tool == "shell_exec"
+    let git_tool = call.tool == "git_inspect"
+    if git_tool && (!call.path.is_empty() && !relative(call.path) || run.tier == .Tier0_PureSim) { return "deny" }
+    if shell && run.dry { return "deny" }
+    if run.smoke && ((file && call.path != "value.txt") || write ||
+        (shell && (call.command != "grep -qx green value.txt" || call.background)) ||
+        (!file && !shell)) { return "deny" }
+    let action = if shell { gate.Action.Shell }
+        else if ctl && (call.action == "undo_turn" || call.action == "verify_subagent") { gate.Action.Destructive }
+        else if edit || write {
+            if run.tier == .Tier0_PureSim || run.dry { gate.Action.Simulate } else { gate.Action.Write }
+        }
+        else { gate.Action.Read }
+    match gate.classify(run.tier, action) {
+        .Allow => "allow",
+        .Ask => "ask",
+        .Deny => "deny",
+    }
 }
 
 pub fn receipt(run: Run, call: Call) -> gate.ToolReceipt {
@@ -46,7 +77,7 @@ priv fn review_file(mut run: Run, r: gate.ToolReceipt, tool: str, before: str, a
 }
 
 priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
-    needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.Db, Shell, Verifier }
+    needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.Db, Shell, Verifier, EventSink }
     fails { Problem, std.sys.IoError, std.Malformed, sql.Error } {
     let edit = call.tool == "fs_edit"
     let write = call.tool == "fs_write"
@@ -95,14 +126,32 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
     }
     if ctl && call.action == "verify_subagent" {
         if outcome != .Commit { fail .Denied }
-        match verify_receipts(mut run, call.name)? {
-            .Pass => return verifier_note("Pass", run.context.metrics.verifier),
-            .Hold(reason) => { r.status = 1; return verifier_note("Hold: $reason", run.context.metrics.verifier) },
+        let v_res = verify_receipts(mut run, call.name)?
+        let ev_t = if run.event_turn > 0 { run.event_turn } else { run.turn }
+        run.verifier_ran = true
+        let vm = run.context.metrics.verifier
+        let v_model = if vm is .Some(v) { v.model.clone() } else { "" }
+        let v_port = if vm is .Some(v) { v.port } else { 0u16 }
+        let v_ms = if vm is .Some(v) { v.elapsed_ns / 1000000 } else { 0u64 }
+        match v_res {
+            .Pass => {
+                run.verifier_hold = false
+                EventSink.verifier_result(ev_t, v_model, v_port, "Pass", v_ms)
+                return verifier_note("Pass", run.context.metrics.verifier)
+            },
+            .Hold(reason) => {
+                run.verifier_hold = true
+                EventSink.verifier_result(ev_t, v_model, v_port, "Hold", v_ms)
+                r.status = 1
+                return verifier_note("Hold: $reason", run.context.metrics.verifier)
+            },
         }
     }
     if ctl && call.action == "prune_subtask" {
         if !valid_id(call.name) { fail .Invalid }
         let .Some(cut) = plan_reduction(run, "tool", call.name)? else { fail .Missing }
+        let ev_t = if run.event_turn > 0 { run.event_turn } else { run.turn }
+        EventSink.compaction(ev_t, cut.before, cut.after, cut.checksum)
         run.context.reductions.push(move cut)
         return "pruned"
     }
@@ -184,11 +233,14 @@ pub fn flush(mut run: Run) needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.D
     run.fs = overlay()
 }
 
-pub fn execute(mut run: Run, call: Call) -> gate.ToolReceipt
-    needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.Db, Shell, Verifier }
+pub fn execute_ev(mut run: Run, call: Call) -> gate.ToolReceipt
+    needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.Db, Shell, Verifier, EventSink }
     fails { Problem, std.sys.IoError, sql.Error } {
     if !valid_id(call.id) { fail .Invalid }
     if ledger.used(run.session, run.turn, call.id)? { fail .Conflict }
+    let ev_t = if run.event_turn > 0 { run.event_turn } else { run.turn }
+    EventSink.tool_call(ev_t, call.id, call.tool, tool_gate_label(run, call))
+    let t0 = EventSink.now_ns()
     let r = receipt(run, call)
     let result = try {
         r.status = 0
@@ -196,7 +248,7 @@ pub fn execute(mut run: Run, call: Call) -> gate.ToolReceipt
     } catch {
         Problem.Stale => { r.status = 1; "error: stale stamp" },
         Problem.Ambiguous => { r.status = 1; "error: ambiguous hunk" },
-        Problem.Denied => { r.status = 1; "error: rejected" },
+        Problem.Denied => { run.gate_denied = true; r.status = 1; "error: rejected" },
         Problem.Missing => { r.status = 1; "error: not found" },
         Problem.Outside => { r.status = 1; "error: outside workspace" },
         Problem.Invalid => { r.status = 1; "error: invalid request" },
@@ -243,5 +295,14 @@ pub fn execute(mut run: Run, call: Call) -> gate.ToolReceipt
         else if run.phase == 1 && call.tool == "fs_edit" { run.phase = 2 }
         else if run.phase == 2 && call.tool == "shell_exec" { run.phase = 3 }
     }
+    let t1 = EventSink.now_ns()
+    let elapsed_ms = if t1 > t0 { (t1 - t0) / 1000000 } else { 0u64 }
+    EventSink.tool_receipt(ev_t, r.call_id, r.tool, r.status, extract_receipt_stamp(r.output), elapsed_ms)
     move r
+}
+
+pub fn execute(mut run: Run, call: Call) -> gate.ToolReceipt
+    needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.Db, Shell, Verifier }
+    fails { Problem, std.sys.IoError, sql.Error } {
+    provide { SilentEvents } { execute_ev(mut run, call)? }
 }

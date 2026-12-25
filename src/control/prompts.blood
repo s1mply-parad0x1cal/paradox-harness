@@ -1,0 +1,238 @@
+namespace pdxh
+
+pub struct PromptTemplate {
+    pub name: str,
+    pub scope: str,
+    pub path: str,
+    pub summary: str,
+    pub body: str,
+}
+
+pub fn is_builtin_slash(raw_name: str) -> bool {
+    let name = if raw_name.starts_with("/") { raw_name[1..raw_name.len()] } else { raw_name }
+    name == "undo" || name == "rewind" || name == "compact" || name == "verify" ||
+        name == "model" || name == "tier" || name == "think" || name == "skill" ||
+        name == "context" || name == "budget" || name == "stats" || name == "cache" ||
+        name == "doctor" || name == "export" || name == "sessions" || name == "title" ||
+        name == "pending" || name == "trust" || name == "prompts" || name == "prompt" ||
+        name == "diff" || name == "clear" || name == "quit" || name == "help" ||
+        name == "new" || name == "resume" || name == "history" || name == "rename" ||
+        name == "fork" || name == "delete" || name == "discard"
+}
+
+pub fn valid_template_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn template_summary(body: str) -> str {
+    for line in scrub(body).lines() {
+        let s = line.trim()
+        if s.is_empty() { continue }
+        while s.starts_with("#") { s = s[1..s.len()].trim() }
+        let clean = terminal.sanitize_visible(s)
+        if clean.is_empty() { continue }
+        return if clean.len() > 80 { clean[0..clean.floor_char_boundary(80)].clone() } else { move clean }
+    }
+    "(empty template)"
+}
+
+priv fn scan_prompt_dir(dir: str, scope: str, mut found: Vec<PromptTemplate>) needs { std.os.Libc } {
+    let .Ok(dm) = try host_lstat(dir) else { return }
+    if dm.kind != .Dir { return }
+    let .Ok(entries) = try host_list_dir(dir) else { return }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".md") { names.push(e.name.clone()) }
+    }
+    names.sort()
+    for fname in names {
+        let stem = fname[0..fname.len() - 3]
+        if !valid_template_name(stem) || is_builtin_slash(stem) { continue }
+        let full = "$dir/$fname"
+        let bytes_opt: Option<Vec<u8>> = try {
+            let .Some(b) = host_read_regular_bytes(full, 65536)? else { fail std.sys.io(.NotFound, full) }
+            move b
+        }
+        let .Some(raw_bytes) = bytes_opt else { continue }
+        if raw_bytes.is_empty() { continue }
+        let .Ok(body) = try std.text.from_utf8(raw_bytes) else { continue }
+        let item = PromptTemplate {
+            name: stem.clone(),
+            scope: scope.clone(),
+            path: move full,
+            summary: template_summary(body),
+            body: move body,
+        }
+        let replaced = for i in 0..found.len() {
+            if found[i].name == item.name {
+                found[i] = item.clone()
+                break true
+            }
+        } else { false }
+        if !replaced { found.push(move item) }
+    }
+}
+
+pub fn discover_prompts(base: str, repo_trusted: bool) -> Vec<PromptTemplate> needs { std.sys.Env, std.os.Libc } {
+    let found: Vec<PromptTemplate> = []
+    if xdg_installed_prompts_dir() is .Some(dir) { scan_prompt_dir(dir, "installed", mut found) }
+    if xdg_config_prompts_dir() is .Some(dir) { scan_prompt_dir(dir, "user", mut found) }
+    if repo_trusted {
+        if (try canonical_workspace(base)) is .Ok(root) {
+            scan_prompt_dir("$root/.pdxh/prompts", "workspace", mut found)
+        }
+    }
+    found.sort_by { a, b => a.name.cmp(b.name) }
+    move found
+}
+
+pub fn split_prompt_args(raw: str) -> Vec<str> {
+    let args: Vec<str> = []
+    let cur = ""
+    let in_single = false
+    let in_double = false
+    let has_token = false
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if in_single {
+            if b == 39 { in_single = false }
+            else { cur.push(raw[i..i + 1]) }
+            i += 1
+        } else if in_double {
+            if b == 92 && i + 1 < raw.len() {
+                cur.push(raw[i + 1..i + 2])
+                i += 2
+            } else if b == 34 {
+                in_double = false
+                i += 1
+            } else {
+                cur.push(raw[i..i + 1])
+                i += 1
+            }
+        } else if b == 32 || b == 9 || b == 10 || b == 13 {
+            if has_token {
+                args.push(cur.clone())
+                cur = ""
+                has_token = false
+            }
+            i += 1
+        } else if b == 39 {
+            in_single = true
+            has_token = true
+            i += 1
+        } else if b == 34 {
+            in_double = true
+            has_token = true
+            i += 1
+        } else {
+            cur.push(raw[i..i + 1])
+            has_token = true
+            i += 1
+        }
+    }
+    if has_token { args.push(cur) }
+    move args
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+pub fn expand_prompt_template(body: str, raw_args: str) -> str {
+    let trimmed_args = raw_args.trim()
+    let pos = split_prompt_args(trimmed_args)
+    let out = ""
+    let used_placeholder = false
+    let i = 0u64
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == 36 {
+            let rest = body[i..body.len()]
+            if rest.starts_with("$$ARGUMENTS") {
+                let after_idx = i + 10
+                if after_idx >= body.len() || !is_ident_byte(body.byte(after_idx)) {
+                    out.push(trimmed_args)
+                    used_placeholder = true
+                    i = after_idx
+                    continue
+                }
+            }
+            if i + 1 < body.len() {
+                let d = body.byte(i + 1)
+                if d >= 49 && d <= 57 {
+                    let after_idx = i + 2
+                    if after_idx >= body.len() || !is_ident_byte(body.byte(after_idx)) {
+                        let slot = (d - 49).to_u64()
+                        if slot < pos.len() { out.push(pos[slot]) }
+                        used_placeholder = true
+                        i = after_idx
+                        continue
+                    }
+                }
+            }
+        }
+        let next = i + 1
+        while next < body.len() && (body.byte(next) & 0xc0) == 0x80 { next += 1 }
+        out.push(body[i..next])
+        i = next
+    }
+    if !used_placeholder && !trimmed_args.is_empty() {
+        if !out.ends_with("\n") { out.push("\n") }
+        out.push("\n$trimmed_args")
+    }
+    scrub(out).trim()
+}
+
+pub fn prepare_prompt_turn(c: Context, tmpl: PromptTemplate, raw_args: str) -> str fails { Problem } {
+    let expanded = expand_prompt_template(tmpl.body, raw_args)
+    if expanded.is_empty() { fail .Invalid }
+    if expanded.len() > 65536 { fail .TooLarge }
+    let entry = message("user", expanded)
+    if output_budget(c, estimate(c) + token_cost(entry)) == 0 { fail .TooLarge }
+    move expanded
+}
+
+pub fn format_prompts_list(templates: Vec<PromptTemplate>) -> str {
+    if templates.is_empty() {
+        return "No prompt templates discovered (checked XDG config, installed templates, and trusted .pdxh/prompts/)"
+    }
+    let out = "Prompt templates (${templates.len()} · zero Zone 0 cost):\n"
+    for t in templates {
+        out.push("  /${t.name} [${t.scope}] — ${t.summary}\n")
+    }
+    out.trim()
+}
+
+pub fn resolve_prompt_invocation(base: str, repo_trusted: bool, input: str)
+    -> Option<(PromptTemplate, str)> needs { std.sys.Env, std.os.Libc } fails { Problem } {
+    let trimmed = input.trim()
+    if !trimmed.starts_with("/") { return .None }
+    let sp = trimmed.find_from(" ", 0) ?? trimmed.len()
+    let cmd = trimmed[0..sp]
+    let rest = trimmed[sp..trimmed.len()].trim()
+    if cmd == "/prompt" {
+        if rest.is_empty() { fail .Invalid }
+        let sp2 = rest.find_from(" ", 0) ?? rest.len()
+        let name = rest[0..sp2]
+        let args = rest[sp2..rest.len()].trim()
+        if !valid_template_name(name) { fail .Invalid }
+        if is_builtin_slash(name) { fail .Denied }
+        for t in discover_prompts(base, repo_trusted) {
+            if t.name == name { return .Some((t.clone(), move args)) }
+        }
+        fail .Missing
+    }
+    let stem = cmd[1..cmd.len()]
+    if is_builtin_slash(stem) || !valid_template_name(stem) { return .None }
+    for t in discover_prompts(base, repo_trusted) {
+        if t.name == stem { return .Some((t.clone(), move rest)) }
+    }
+    .None
+}

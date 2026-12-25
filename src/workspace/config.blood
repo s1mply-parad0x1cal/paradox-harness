@@ -1,0 +1,524 @@
+namespace pdxh
+
+pub struct ConfigError {
+    pub detail: str,
+}
+
+pub struct ConfigLayer {
+    pub default_model: Option<str> = .None,
+    pub engine_port: Option<u16> = .None,
+    pub verifier_port: Option<u16> = .None,
+    pub verifier_model: Option<str> = .None,
+    pub sandbox_profile: Option<str> = .None,
+    pub sandbox_fs: Option<str> = .None,
+    pub build_cache: Option<bool> = .None,
+    pub cache_max_mib: Option<u64> = .None,
+    pub context_cap: Option<u64> = .None,
+}
+
+pub struct EffectiveConfig {
+    pub default_model: str = "",
+    pub engine_port: u16 = 18080,
+    pub engine_port_set: bool = false,
+    pub verifier_port: u16 = 0,
+    pub verifier_port_set: bool = false,
+    pub verifier_model: str = "",
+    pub verifier_model_set: bool = false,
+    pub sandbox_profile: str = "build",
+    pub sandbox_fs: str = "overlay",
+    pub build_cache: bool = true,
+    pub cache_max_mib: u64 = 2048,
+    pub context_cap: u64 = 0,
+    pub mask_toolchain: bool = false,
+    pub repo_trusted: bool = false,
+    pub trust_status: str = "none",
+    pub config_notice: str = "",
+    pub workspace_realpath: str = "",
+}
+
+pub struct TrustFile {
+    pub rel_path: str,
+    pub bytes_len: u64,
+    pub blake3: str,
+    pub preview: str,
+}
+
+pub struct TrustInspection {
+    pub workspace: str,
+    pub status: str,
+    pub digest: str,
+    pub stored_digest: str,
+    pub files: Vec<TrustFile>,
+    pub config_errors: Vec<str>,
+}
+
+priv fn cfg_err(detail: str) -> ConfigError {
+    ConfigError { detail: detail.clone() }
+}
+
+priv fn abs_env(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(val) = std.sys.Env.var(name) else { return .None }
+    let trimmed = val.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("/") || trimmed.contains("\0") ||
+        trimmed.contains("\n") || trimmed.contains("\r") { return .None }
+    .Some(trimmed)
+}
+
+pub fn xdg_config_dir() -> Option<str> needs { std.sys.Env } {
+    if abs_env("XDG_CONFIG_HOME") is .Some(xdg) { return .Some("$xdg/pdxh") }
+    if abs_env("HOME") is .Some(home) { return .Some("$home/.config/pdxh") }
+    .None
+}
+
+pub fn xdg_config_file() -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = xdg_config_dir() else { return .None }
+    .Some("$dir/config.toml")
+}
+
+pub fn xdg_config_prompts_dir() -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = xdg_config_dir() else { return .None }
+    .Some("$dir/prompts")
+}
+
+pub fn xdg_data_dir() -> Option<str> needs { std.sys.Env } {
+    if abs_env("XDG_DATA_HOME") is .Some(xdg) { return .Some("$xdg/pdxh") }
+    if abs_env("HOME") is .Some(home) { return .Some("$home/.local/share/pdxh") }
+    .None
+}
+
+pub fn xdg_installed_prompts_dir() -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = xdg_data_dir() else { return .None }
+    .Some("$dir/templates/prompts")
+}
+
+pub fn trust_ledger_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = xdg_data_dir() else { return .None }
+    .Some("$dir/trust.toml")
+}
+
+pub fn parse_config_toml(path: str, text: str) -> ConfigLayer fails { ConfigError } {
+    if text.len() > 65536 { fail cfg_err("$path: config file exceeds 64 KiB limit") }
+    let doc = try { toml.parse(text)? } catch {
+        toml.Error { line, col, msg, .. } => fail cfg_err("$path:$line:$col: invalid TOML: $msg"),
+    }
+    let toml.Value.Table { entries } = doc else {
+        fail cfg_err("$path: root TOML value must be a table")
+    }
+    let layer = ConfigLayer {}
+    for entry in entries {
+        let key = entry.key
+        if key == "default_model" {
+            let toml.Value.Str { v } = entry.value else { fail cfg_err("$path: '$key' must be a string") }
+            if !valid_model_name(v) { fail cfg_err("$path: invalid value for '$key'") }
+            layer.default_model = .Some(v.clone())
+        } else if key == "engine_port" {
+            let toml.Value.Int { v } = entry.value else { fail cfg_err("$path: '$key' must be an integer in 1..65535") }
+            if v < 1 || v > 65535 { fail cfg_err("$path: '$key' out of range 1..65535") }
+            layer.engine_port = .Some(v.to_u16())
+        } else if key == "verifier_port" {
+            let toml.Value.Int { v } = entry.value else { fail cfg_err("$path: '$key' must be an integer in 1..65535") }
+            if v < 1 || v > 65535 { fail cfg_err("$path: '$key' out of range 1..65535") }
+            layer.verifier_port = .Some(v.to_u16())
+        } else if key == "verifier_model" {
+            let toml.Value.Str { v } = entry.value else { fail cfg_err("$path: '$key' must be a string") }
+            if !valid_model_name(v) { fail cfg_err("$path: invalid value for '$key'") }
+            layer.verifier_model = .Some(v.clone())
+        } else if key == "sandbox_profile" {
+            let toml.Value.Str { v } = entry.value else { fail cfg_err("$path: '$key' must be \"build\" or \"strict\"") }
+            if v != "build" && v != "strict" { fail cfg_err("$path: '$key' must be \"build\" or \"strict\"") }
+            layer.sandbox_profile = .Some(v.clone())
+        } else if key == "sandbox_fs" {
+            let toml.Value.Str { v } = entry.value else { fail cfg_err("$path: '$key' must be \"overlay\" or \"memfd\"") }
+            if v != "overlay" && v != "memfd" { fail cfg_err("$path: '$key' must be \"overlay\" or \"memfd\"") }
+            layer.sandbox_fs = .Some(v.clone())
+        } else if key == "build_cache" {
+            let toml.Value.Bool { v } = entry.value else { fail cfg_err("$path: '$key' must be a boolean") }
+            layer.build_cache = .Some(v)
+        } else if key == "cache_max_mib" {
+            let toml.Value.Int { v } = entry.value else { fail cfg_err("$path: '$key' must be an integer in 1..1048576") }
+            if v < 1 || v > 1048576 { fail cfg_err("$path: '$key' out of range 1..1048576") }
+            layer.cache_max_mib = .Some(v.to_u64())
+        } else if key == "context_cap" {
+            let toml.Value.Int { v } = entry.value else { fail cfg_err("$path: '$key' must be an integer in 2048..262144") }
+            if v < 2048 || v > 262144 { fail cfg_err("$path: '$key' out of range 2048..262144") }
+            layer.context_cap = .Some(v.to_u64())
+        } else {
+            fail cfg_err("$path: unknown or disallowed config key '$key'")
+        }
+    }
+    move layer
+}
+
+pub fn apply_layer(mut dst: ConfigLayer, src: ConfigLayer) {
+    if src.default_model is .Some(v) { dst.default_model = .Some(v.clone()) }
+    if src.engine_port is .Some(v) { dst.engine_port = .Some(v) }
+    if src.verifier_port is .Some(v) { dst.verifier_port = .Some(v) }
+    if src.verifier_model is .Some(v) { dst.verifier_model = .Some(v.clone()) }
+    if src.sandbox_profile is .Some(v) { dst.sandbox_profile = .Some(v.clone()) }
+    if src.sandbox_fs is .Some(v) { dst.sandbox_fs = .Some(v.clone()) }
+    if src.build_cache is .Some(v) { dst.build_cache = .Some(v) }
+    if src.cache_max_mib is .Some(v) { dst.cache_max_mib = .Some(v) }
+    if src.context_cap is .Some(v) { dst.context_cap = .Some(v) }
+}
+
+priv fn parse_u64_strict(name: str, raw: str, min_v: u64, max_v: u64) -> u64 fails { ConfigError } {
+    let n = std.num.parse_u64(raw) ?? 0
+    if n < min_v || n > max_v || "$n" != raw {
+        fail cfg_err("env $name: expected integer in $min_v..$max_v")
+    }
+    n
+}
+
+pub fn env_config_layer() -> (ConfigLayer, bool) needs { std.sys.Env } fails { ConfigError } {
+    let layer = ConfigLayer {}
+    if std.sys.Env.var("PDXH_DEFAULT_MODEL") is .Some(raw) {
+        if !valid_model_name(raw) { fail cfg_err("env PDXH_DEFAULT_MODEL: invalid model name") }
+        layer.default_model = .Some(raw.clone())
+    }
+    if std.sys.Env.var("PDXH_ENGINE_PORT") is .Some(raw) {
+        layer.engine_port = .Some(parse_u64_strict("PDXH_ENGINE_PORT", raw, 1, 65535)?.to_u16())
+    }
+    if std.sys.Env.var("PDXH_VERIFIER_PORT") is .Some(raw) {
+        layer.verifier_port = .Some(parse_u64_strict("PDXH_VERIFIER_PORT", raw, 1, 65535)?.to_u16())
+    }
+    if std.sys.Env.var("PDXH_VERIFIER_MODEL") is .Some(raw) {
+        if !valid_model_name(raw) { fail cfg_err("env PDXH_VERIFIER_MODEL: invalid model name") }
+        layer.verifier_model = .Some(raw.clone())
+    }
+    if std.sys.Env.var("PDXH_SANDBOX_PROFILE") is .Some(raw) {
+        if raw != "build" && raw != "strict" { fail cfg_err("env PDXH_SANDBOX_PROFILE: must be build or strict") }
+        layer.sandbox_profile = .Some(raw.clone())
+    }
+    if std.sys.Env.var("PDXH_SANDBOX_FS") is .Some(raw) {
+        if raw != "overlay" && raw != "memfd" { fail cfg_err("env PDXH_SANDBOX_FS: must be overlay or memfd") }
+        layer.sandbox_fs = .Some(raw.clone())
+    }
+    if std.sys.Env.var("PDXH_BUILD_CACHE") is .Some(raw) {
+        if raw == "on" || raw == "true" { layer.build_cache = .Some(true) }
+        else if raw == "off" || raw == "false" { layer.build_cache = .Some(false) }
+        else { fail cfg_err("env PDXH_BUILD_CACHE: must be on or off") }
+    }
+    if std.sys.Env.var("PDXH_CACHE_MAX_MIB") is .Some(raw) {
+        layer.cache_max_mib = .Some(parse_u64_strict("PDXH_CACHE_MAX_MIB", raw, 1, 1048576)?)
+    }
+    if std.sys.Env.var("PDXH_CONTEXT_CAP") is .Some(raw) {
+        layer.context_cap = .Some(parse_u64_strict("PDXH_CONTEXT_CAP", raw, 2048, 262144)?)
+    }
+    if std.sys.Env.var("PDXH_CONTEXT_LIMIT") is .Some(raw) {
+        layer.context_cap = .Some(parse_u64_strict("PDXH_CONTEXT_LIMIT", raw, 2048, 262144)?)
+    }
+    let mask_raw = std.sys.Env.var("PDXH_MASK_TOOLCHAIN") ?? "0"
+    if mask_raw != "0" && mask_raw != "1" { fail cfg_err("env PDXH_MASK_TOOLCHAIN: must be 0 or 1") }
+    (move layer, mask_raw == "1")
+}
+
+pub fn merge_config(xdg: ConfigLayer, repo: ConfigLayer, env: ConfigLayer, cli: ConfigLayer, mask_toolchain: bool) -> EffectiveConfig {
+    let merged = ConfigLayer {}
+    apply_layer(mut merged, xdg)
+    apply_layer(mut merged, repo)
+    apply_layer(mut merged, env)
+    apply_layer(mut merged, cli)
+    EffectiveConfig {
+        default_model: (merged.default_model ?? "").clone(),
+        engine_port: merged.engine_port ?? 18080,
+        engine_port_set: merged.engine_port.is_some(),
+        verifier_port: merged.verifier_port ?? 0,
+        verifier_port_set: merged.verifier_port.is_some(),
+        verifier_model: (merged.verifier_model ?? "").clone(),
+        verifier_model_set: merged.verifier_model.is_some(),
+        sandbox_profile: (merged.sandbox_profile ?? "build").clone(),
+        sandbox_fs: (merged.sandbox_fs ?? "overlay").clone(),
+        build_cache: merged.build_cache ?? true,
+        cache_max_mib: merged.cache_max_mib ?? 2048,
+        context_cap: merged.context_cap ?? 0,
+        mask_toolchain,
+    }
+}
+
+pub fn effective_sandbox_config(cfg: EffectiveConfig) -> SandboxConfig {
+    SandboxConfig {
+        fs: cfg.sandbox_fs.clone(),
+        profile: cfg.sandbox_profile.clone(),
+        cache: cfg.build_cache,
+        max_mib: cfg.cache_max_mib,
+        mask_toolchain: cfg.mask_toolchain,
+    }
+}
+
+pub fn effective_sandbox_badge(cfg: EffectiveConfig) -> str {
+    let short = if cfg.sandbox_fs == "memfd" { "memfd" } else { "ovl" }
+    "$short:${cfg.sandbox_profile}"
+}
+
+pub fn effective_verifier_config(cfg: EffectiveConfig, primary_port: u16, primary_model: str) -> VerifierConfig {
+    let port = if cfg.verifier_port_set { cfg.verifier_port } else { primary_port }
+    let model = if cfg.verifier_model_set { cfg.verifier_model.clone() } else { primary_model.clone() }
+    VerifierConfig { port, model: move model, custom_port: cfg.verifier_port_set, custom_model: cfg.verifier_model_set }
+}
+
+pub fn configure_budget_with(mut c: Context, cfg: EffectiveConfig) needs { std.sys.Env } fails { Problem } {
+    if cfg.context_cap > 0 { c.budget.requested = cfg.context_cap }
+    let cap_opt: Option<str> = if cfg.context_cap > 0 { .Some("${cfg.context_cap}") } else { .None }
+    c.budget = settings(c.budget, cap_opt, std.sys.Env.var("PDXH_MAX_TOKENS"),
+        std.sys.Env.var("PDXH_CONTEXT_PRESSURE"))?
+    c.limit = effective_limit(c.budget)
+}
+
+priv fn host_read_regular(path: str, max_bytes: u64) -> Option<Vec<u8>>
+    needs { std.os.Libc } fails { ConfigError, std.sys.IoError } {
+    try { host_read_regular_bytes(path, max_bytes)? } catch {
+        std.sys.IoError { kind: .Denied, .. } => fail cfg_err("$path: must be a regular file (symlinks refused)"),
+        std.sys.IoError { kind: .Invalid, .. } => fail cfg_err("$path: exceeds $max_bytes byte limit"),
+        std.sys.IoError { kind, path: p } => fail std.sys.io(kind, p),
+    }
+}
+
+priv fn load_trust_map() -> std.SecureMap<str, str>
+    needs { std.sys.Env, std.os.Libc, std.sys.Random } fails { ConfigError, std.sys.IoError, std.Malformed } {
+    let map: std.SecureMap<str, str> = std.SecureMap.new()?
+    let .Some(path) = trust_ledger_path() else { return move map }
+    let .Some(bytes) = host_read_regular(path, 262144)? else { return move map }
+    let text = std.text.from_utf8(bytes)?
+    let doc = try { toml.parse(text)? } catch {
+        toml.Error { line, col, msg, .. } => fail cfg_err("$path:$line:$col: invalid trust ledger TOML: $msg"),
+    }
+    let toml.Value.Table { entries } = doc else { fail cfg_err("$path: invalid trust ledger root") }
+    for entry in entries {
+        if entry.key != "workspaces" { fail cfg_err("$path: unexpected table '${entry.key}' in trust ledger") }
+        let toml.Value.Table { entries: ws_entries } = entry.value else {
+            fail cfg_err("$path: [workspaces] must be a table")
+        }
+        for item in ws_entries {
+            let toml.Value.Str { v } = item.value else {
+                fail cfg_err("$path: trust digest for '${item.key}' must be a string")
+            }
+            if !v.starts_with("b3-") || v.len() != 67 {
+                fail cfg_err("$path: malformed trust digest for '${item.key}'")
+            }
+            map.insert(item.key.clone(), v.clone())
+        }
+    }
+    move map
+}
+
+priv fn serialize_trust_map(map: std.SecureMap<str, str>) -> str fails { ConfigError } {
+    let keys = map.keys()
+    keys.sort()
+    let out = "[workspaces]\n"
+    for k in keys {
+        if map.get_cloned_str(k) is .Some(v) {
+            out.push("${std.json.encode(k)} = ${std.json.encode(v)}\n")
+        }
+    }
+    let _ = try { toml.parse(out)? } catch {
+        toml.Error { msg, .. } => fail cfg_err("internal trust.toml format error: $msg"),
+    }
+    move out
+}
+
+priv fn file_preview(bytes: Vec<u8>) -> str {
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else { return "[non-UTF-8]" }
+    let clean = scrub(text)
+    let lines_out: Vec<str> = []
+    for line in clean.lines() {
+        let s = terminal.sanitize_visible(line.trim())
+        if s.is_empty() { continue }
+        lines_out.push(if s.len() > 96 { s[0..s.floor_char_boundary(96)].clone() } else { move s })
+        if lines_out.len() >= 3 { break }
+    }
+    std.text.join(lines_out, " | ")
+}
+
+priv fn collect_repo_trust_files(root: str) -> (Vec<TrustFile>, Vec<str>)
+    needs { std.os.Libc } fails { ConfigError, std.sys.IoError, std.Malformed } {
+    let files: Vec<TrustFile> = []
+    let errors: Vec<str> = []
+    for rel in ["pdxh.toml", ".pdxh/config.toml"] {
+        if rel.starts_with(".pdxh/") {
+            if (try host_lstat("$root/.pdxh")) is .Ok(dinfo) {
+                if dinfo.kind != .Dir { fail cfg_err("$root/.pdxh: must be a real directory") }
+            } else { continue }
+        }
+        let full = "$root/$rel"
+        if host_read_regular(full, 65536)? is .Some(bytes) {
+            let text = std.text.from_utf8_slice(bytes)?
+            if (try parse_config_toml(rel, text)) is .Err(ce) {
+                errors.push(ce.detail.clone())
+            }
+            let digest_hex = ledger.digest(bytes)
+            files.push(TrustFile {
+                rel_path: rel.clone(),
+                bytes_len: bytes.len(),
+                blake3: "b3-$digest_hex",
+                preview: file_preview(bytes),
+            })
+        }
+    }
+    let pdxh_meta = try host_lstat("$root/.pdxh")
+    if pdxh_meta is .Ok(dm) {
+        if dm.kind == .Dir {
+            let pdir = "$root/.pdxh/prompts"
+            if (try host_lstat(pdir)) is .Ok(pm) {
+                if pm.kind != .Dir { fail cfg_err("$pdir: must be a real directory") }
+                let names: Vec<str> = []
+                for entry in host_list_dir(pdir)? {
+                    if !entry.name.ends_with(".md") { continue }
+                    names.push(entry.name.clone())
+                }
+                names.sort()
+                for name in names {
+                    let rel = ".pdxh/prompts/$name"
+                    let full = "$pdir/$name"
+                    if host_read_regular(full, 65536)? is .Some(bytes) {
+                        let digest_hex = ledger.digest(bytes)
+                        files.push(TrustFile {
+                            rel_path: move rel,
+                            bytes_len: bytes.len(),
+                            blake3: "b3-$digest_hex",
+                            preview: file_preview(bytes),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    (move files, move errors)
+}
+
+pub fn combined_trust_digest(files: Vec<TrustFile>) -> str {
+    if files.is_empty() { return "" }
+    let manifest = ""
+    for f in files {
+        manifest.push("${f.rel_path}\t${f.bytes_len}\t${f.blake3}\n")
+    }
+    "b3-${ledger.digest(std.bytes.of_str(manifest))}"
+}
+
+pub fn canonical_workspace(base: str) -> str needs { std.os.Libc } fails { std.sys.IoError } {
+    host_resolve(base)?
+}
+
+pub fn inspect_workspace_trust(base: str) -> TrustInspection
+    needs { std.sys.Env, std.os.Libc, std.sys.Random } fails { ConfigError, std.sys.IoError, std.Malformed } {
+    let workspace = canonical_workspace(base)?
+    let (files, config_errors) = collect_repo_trust_files(workspace)?
+    let digest = combined_trust_digest(files)
+    let map = load_trust_map()?
+    let stored = map.get_cloned_str(workspace) ?? ""
+    let status = if files.is_empty() { "none" }
+        else if !stored.is_empty() && stored == digest { "trusted" }
+        else if !stored.is_empty() { "changed" }
+        else { "untrusted" }
+    TrustInspection {
+        workspace: move workspace,
+        status: move status,
+        digest: move digest,
+        stored_digest: move stored,
+        files: move files,
+        config_errors: move config_errors,
+    }
+}
+
+pub fn approve_workspace_trust(base: str) -> TrustInspection
+    needs { std.sys.Env, std.sys.Random, std.os.Libc, SandboxSys }
+    fails { ConfigError, std.sys.IoError, std.Malformed } {
+    let info = inspect_workspace_trust(base)?
+    if !info.config_errors.is_empty() {
+        fail cfg_err("cannot approve workspace with invalid config: ${std.text.join(info.config_errors, "; ")}")
+    }
+    if info.files.is_empty() {
+        fail cfg_err("no repo-local config (.pdxh/config.toml, pdxh.toml) or .pdxh/prompts/*.md files to approve")
+    }
+    let .Some(data_dir) = xdg_data_dir() else {
+        fail cfg_err("unable to resolve XDG_DATA_HOME or HOME for trust.toml")
+    }
+    let map = load_trust_map()?
+    map.insert(info.workspace.clone(), info.digest.clone())
+    let body = serialize_trust_map(map)?
+    host_write_private(data_dir, "trust.toml", body)?
+    inspect_workspace_trust(base)?
+}
+
+pub fn revoke_workspace_trust(base: str) -> bool
+    needs { std.sys.Env, std.sys.Random, std.os.Libc, SandboxSys }
+    fails { ConfigError, std.sys.IoError, std.Malformed } {
+    let workspace = canonical_workspace(base)?
+    let map = load_trust_map()?
+    let removed = map.remove(workspace).is_some()
+    if removed {
+        let .Some(data_dir) = xdg_data_dir() else {
+            fail cfg_err("unable to resolve XDG_DATA_HOME or HOME for trust.toml")
+        }
+        let body = serialize_trust_map(map)?
+        host_write_private(data_dir, "trust.toml", body)?
+    }
+    removed
+}
+
+pub fn load_effective_config(base: str, cli: ConfigLayer) -> EffectiveConfig
+    needs { std.sys.Env, std.os.Libc, std.sys.Random } fails { ConfigError, std.sys.IoError, std.Malformed } {
+    let xdg_layer = ConfigLayer {}
+    if xdg_config_file() is .Some(xdg_path) {
+        if host_read_regular(xdg_path, 65536)? is .Some(bytes) {
+            xdg_layer = parse_config_toml(xdg_path, std.text.from_utf8(bytes)?)?
+        }
+    }
+    let trust = inspect_workspace_trust(base)?
+    let repo_layer = ConfigLayer {}
+    let repo_trusted = trust.status == "trusted"
+    if repo_trusted {
+        for rel in ["pdxh.toml", ".pdxh/config.toml"] {
+            let full = "${trust.workspace}/$rel"
+            if host_read_regular(full, 65536)? is .Some(bytes) {
+                let parsed = parse_config_toml(rel, std.text.from_utf8(bytes)?)?
+                apply_layer(mut repo_layer, parsed)
+            }
+        }
+    }
+    let (env_layer, mask_toolchain) = env_config_layer()?
+    let eff = merge_config(xdg_layer, repo_layer, env_layer, cli, mask_toolchain)
+    eff.repo_trusted = repo_trusted
+    eff.trust_status = trust.status.clone()
+    eff.workspace_realpath = trust.workspace.clone()
+    if trust.status == "changed" {
+        eff.config_notice = "Untrusted repo config/prompts ignored (BLAKE3 digest changed since approval) · run `pdxh trust inspect` and `pdxh trust approve` (or `/trust inspect` + `/trust approve`)"
+    } else if trust.status == "untrusted" {
+        eff.config_notice = "Untrusted repo config/prompts ignored · run `pdxh trust inspect` and `pdxh trust approve` (or `/trust inspect` + `/trust approve`)"
+    }
+    move eff
+}
+
+pub fn load_effective_config_checked(base: str, cli: ConfigLayer) -> EffectiveConfig
+    needs { std.sys.Env, std.os.Libc, std.sys.Random } fails { ConfigError } {
+    try { load_effective_config(base, cli)? } catch {
+        ConfigError { detail } => fail ConfigError { detail },
+        std.sys.IoError { .. } => fail cfg_err("I/O error while reading config or trust ledger"),
+        std.Malformed { .. } => fail cfg_err("invalid UTF-8 in config or trust ledger"),
+    }
+}
+
+pub fn format_trust_status(info: TrustInspection) -> str {
+    let out = "Workspace: ${terminal.sanitize_visible(info.workspace)}\n"
+    out.push("Trust: ${info.status} · ${info.files.len()} repo file(s)")
+    if !info.digest.is_empty() { out.push("\nLive digest: ${info.digest}") }
+    if !info.stored_digest.is_empty() { out.push("\nApproved digest: ${info.stored_digest}") }
+    if !info.config_errors.is_empty() {
+        out.push("\nConfig errors:")
+        for e in info.config_errors { out.push("\n  - ${terminal.sanitize_visible(e)}") }
+    }
+    move out
+}
+
+pub fn format_trust_inspect(info: TrustInspection) -> str {
+    let out = format_trust_status(info)
+    if info.files.is_empty() {
+        out.push("\nNo repo-local config (.pdxh/config.toml, pdxh.toml) or .pdxh/prompts/*.md files found.")
+        return move out
+    }
+    out.push("\nFiles covered by trust digest:")
+    for f in info.files {
+        out.push("\n  ${f.rel_path} (${f.bytes_len} B · ${f.blake3[0..19]})")
+        if !f.preview.is_empty() { out.push("\n    ${f.preview}") }
+    }
+    move out
+}

@@ -1,0 +1,138 @@
+namespace pdxh
+
+pub service EventSink default SilentEvents {
+    fn is_json() -> bool
+    fn now_ns() -> u64
+    fn config_notice(workspace: str, status: str, message: str)
+    fn session_start(session_id: str, mode: str, tier: str, model: str, port: u16, zone0_blake3: str, config_notice: str)
+    fn turn_start(turn: i64, estimated_prompt_tokens: u64, budget_limit: u64)
+    fn thinking_summary(turn: i64, chars: u64, elapsed_ms: u64, text: str)
+    fn tool_call(turn: i64, call_id: str, tool: str, gate_label: str)
+    fn tool_receipt(turn: i64, call_id: str, tool: str, exit_code: i64, stamp_val: str, elapsed_ms: u64)
+    fn compaction(turn: i64, tokens_before: u64, tokens_after: u64, reduction_blake3: str)
+    fn verifier_result(turn: i64, model: str, port: u16, verdict: str, elapsed_ms: u64)
+    fn turn_end(turn: i64, assistant_text: str, prompt_tokens: u64, cached_tokens: u64, completion_tokens: u64, ttft_ms: u64, total_ms: u64)
+    fn run_exit(code: i32, reason: str)
+}
+
+pub layer SilentEvents: EventSink {
+    fn is_json() -> bool { false }
+    fn now_ns() -> u64 { 0 }
+    fn config_notice(workspace: str, status: str, message: str) { let _ = workspace; let _ = status; let _ = message }
+    fn session_start(session_id: str, mode: str, tier: str, model: str, port: u16, zone0_blake3: str, config_notice: str) {
+        let _ = session_id; let _ = mode; let _ = tier; let _ = model; let _ = port; let _ = zone0_blake3; let _ = config_notice
+    }
+    fn turn_start(turn: i64, estimated_prompt_tokens: u64, budget_limit: u64) {
+        let _ = turn; let _ = estimated_prompt_tokens; let _ = budget_limit
+    }
+    fn thinking_summary(turn: i64, chars: u64, elapsed_ms: u64, text: str) {
+        let _ = turn; let _ = chars; let _ = elapsed_ms; let _ = text
+    }
+    fn tool_call(turn: i64, call_id: str, tool: str, gate_label: str) {
+        let _ = turn; let _ = call_id; let _ = tool; let _ = gate_label
+    }
+    fn tool_receipt(turn: i64, call_id: str, tool: str, exit_code: i64, stamp_val: str, elapsed_ms: u64) {
+        let _ = turn; let _ = call_id; let _ = tool; let _ = exit_code; let _ = stamp_val; let _ = elapsed_ms
+    }
+    fn compaction(turn: i64, tokens_before: u64, tokens_after: u64, reduction_blake3: str) {
+        let _ = turn; let _ = tokens_before; let _ = tokens_after; let _ = reduction_blake3
+    }
+    fn verifier_result(turn: i64, model: str, port: u16, verdict: str, elapsed_ms: u64) {
+        let _ = turn; let _ = model; let _ = port; let _ = verdict; let _ = elapsed_ms
+    }
+    fn turn_end(turn: i64, assistant_text: str, prompt_tokens: u64, cached_tokens: u64, completion_tokens: u64, ttft_ms: u64, total_ms: u64) {
+        let _ = turn; let _ = assistant_text; let _ = prompt_tokens; let _ = cached_tokens; let _ = completion_tokens; let _ = ttft_ms; let _ = total_ms
+    }
+    fn run_exit(code: i32, reason: str) { let _ = code; let _ = reason }
+}
+
+priv fn json_clean_text(text: str) -> str {
+    if text.is_empty() { return "" }
+    let s = scrub(text)
+    if !text.ends_with("\n") && s.ends_with("\n") {
+        s = s[0..s.len() - 1].clone()
+    }
+    terminal.sanitize(s)
+}
+
+priv fn json_clean_line(text: str) -> str {
+    terminal.sanitize_visible(json_clean_text(text)).trim()
+}
+
+priv fn emit_ndjson(line: str) needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out("$line\n")).is_err() {
+        std.sys.Stdio.eprintln("error: failed to write NDJSON event to stdout")
+    }
+}
+
+pub fn tier_name(tier: gate.Tier) -> str {
+    match tier {
+        .Tier0_PureSim => "Tier0_PureSim",
+        .Tier1_ReadOnly => "Tier1_ReadOnly",
+        .Tier2_WorkspaceWrite => "Tier2_WorkspaceWrite",
+        .Tier3_HostPrivileged => "Tier3_HostPrivileged",
+    }
+}
+
+pub fn zone0_hash(c: Context) -> str {
+    "b3-${frozen_digest(c)}"
+}
+
+pub fn extract_receipt_stamp(output: str) -> str {
+    let end = output.find_from("\n", 0) ?? output.len()
+    let first = output[0..end]
+    if first.starts_with("stamp: b3-") && first.len() == 34 {
+        return first[7..34].clone()
+    }
+    ""
+}
+
+pub layer JsonEventSink(verbose_thinking: bool): EventSink needs { std.sys.Stdio, std.sys.Clock } {
+    fn is_json() -> bool { true }
+    fn now_ns() -> u64 { std.sys.Clock.now() }
+
+    fn config_notice(workspace: str, status: str, message: str) {
+        emit_ndjson("{\"event\":\"config_notice\",\"workspace\":${std.json.encode(json_clean_line(workspace))},\"status\":${std.json.encode(json_clean_line(status))},\"message\":${std.json.encode(json_clean_line(message))}}")
+    }
+
+    fn session_start(session_id: str, mode: str, tier: str, model: str, port: u16, zone0_blake3: str, config_notice: str) {
+        let extra = if config_notice.is_empty() { "" }
+            else { ",\"config_notice\":${std.json.encode(json_clean_line(config_notice))}" }
+        emit_ndjson("{\"event\":\"session_start\",\"session_id\":${std.json.encode(json_clean_line(session_id))},\"mode\":${std.json.encode(json_clean_line(mode))},\"tier\":${std.json.encode(json_clean_line(tier))},\"model\":${std.json.encode(json_clean_line(model))},\"port\":$port,\"zone0_blake3\":${std.json.encode(json_clean_line(zone0_blake3))}$extra}")
+    }
+
+    fn turn_start(turn: i64, estimated_prompt_tokens: u64, budget_limit: u64) {
+        emit_ndjson("{\"event\":\"turn_start\",\"turn\":$turn,\"estimated_prompt_tokens\":$estimated_prompt_tokens,\"budget_limit\":$budget_limit}")
+    }
+
+    fn thinking_summary(turn: i64, chars: u64, elapsed_ms: u64, text: str) {
+        let extra = if verbose_thinking {
+            ",\"thinking_text\":${std.json.encode(json_clean_text(text))}"
+        } else { "" }
+        emit_ndjson("{\"event\":\"thinking_summary\",\"turn\":$turn,\"chars\":$chars,\"elapsed_ms\":$elapsed_ms$extra}")
+    }
+
+    fn tool_call(turn: i64, call_id: str, tool: str, gate_label: str) {
+        emit_ndjson("{\"event\":\"tool_call\",\"turn\":$turn,\"call_id\":${std.json.encode(json_clean_line(call_id))},\"tool\":${std.json.encode(json_clean_line(tool))},\"gate\":${std.json.encode(json_clean_line(gate_label))}}")
+    }
+
+    fn tool_receipt(turn: i64, call_id: str, tool: str, exit_code: i64, stamp_val: str, elapsed_ms: u64) {
+        emit_ndjson("{\"event\":\"tool_receipt\",\"turn\":$turn,\"call_id\":${std.json.encode(json_clean_line(call_id))},\"tool\":${std.json.encode(json_clean_line(tool))},\"exit_code\":$exit_code,\"stamp\":${std.json.encode(json_clean_line(stamp_val))},\"elapsed_ms\":$elapsed_ms}")
+    }
+
+    fn compaction(turn: i64, tokens_before: u64, tokens_after: u64, reduction_blake3: str) {
+        emit_ndjson("{\"event\":\"compaction\",\"turn\":$turn,\"tokens_before\":$tokens_before,\"tokens_after\":$tokens_after,\"reduction_blake3\":${std.json.encode(json_clean_line(reduction_blake3))}}")
+    }
+
+    fn verifier_result(turn: i64, model: str, port: u16, verdict: str, elapsed_ms: u64) {
+        emit_ndjson("{\"event\":\"verifier_result\",\"turn\":$turn,\"model\":${std.json.encode(json_clean_line(model))},\"port\":$port,\"verdict\":${std.json.encode(json_clean_line(verdict))},\"elapsed_ms\":$elapsed_ms}")
+    }
+
+    fn turn_end(turn: i64, assistant_text: str, prompt_tokens: u64, cached_tokens: u64, completion_tokens: u64, ttft_ms: u64, total_ms: u64) {
+        emit_ndjson("{\"event\":\"turn_end\",\"turn\":$turn,\"assistant_text\":${std.json.encode(json_clean_text(assistant_text))},\"prompt_tokens\":$prompt_tokens,\"cached_tokens\":$cached_tokens,\"completion_tokens\":$completion_tokens,\"ttft_ms\":$ttft_ms,\"total_ms\":$total_ms}")
+    }
+
+    fn run_exit(code: i32, reason: str) {
+        emit_ndjson("{\"event\":\"run_exit\",\"code\":$code,\"reason\":${std.json.encode(json_clean_line(reason))}}")
+    }
+}

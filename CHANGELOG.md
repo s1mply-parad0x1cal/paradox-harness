@@ -2,9 +2,25 @@
 
 All notable changes to `paradox-harness` (`pdxh`) are documented in this file.
 
-## [v0.9.0-rc1] — Unreleased (Gate 14A: Blood `0.0.22`, Release Packaging & Public Readiness)
+## [v0.9.0] — 2026-12-25 (Gate 14A + Gate 14B: Blood `0.0.22`, XDG Config & Trust Gate, Prompt Templates & `--json` Stream)
 
-### Changed
+### Added (Gate 14B)
+- **Strict XDG Configuration & BLAKE3 Workspace Trust Gate (`src/workspace/config.blood`):**
+  - Precedence: `CLI flags` > `PDXH_* env vars` > `trusted <workspace>/.pdxh/config.toml` (or `<workspace>/pdxh.toml`) > `${XDG_CONFIG_HOME:-$HOME/.config}/pdxh/config.toml` > compiled defaults.
+  - Strict TOML validation via Blood's first-party `toml` package accepting only the 9 safe keys (`default_model`, `engine_port`, `verifier_port`, `verifier_model`, `sandbox_profile`, `sandbox_fs`, `build_cache`, `cache_max_mib`, `context_cap`), failing closed with file/key diagnostics on unknown, out-of-range, or security-weakening keys.
+  - `pdxh trust [status|inspect|approve|revoke]` and TUI/`--plain` `/trust` commands backed by `${XDG_DATA_HOME:-$HOME/.local/share}/pdxh/trust.toml` (dir `0700`, file `0600`) mapping canonical workspace `realpath` -> combined BLAKE3 digest of repo-local config and `.pdxh/prompts/*.md`. Any byte change invalidates trust automatically; untrusted repo config/prompts are ignored with concise notices (and `config_notice` event/field under `--json`).
+- **Zero-Zone-0 Markdown Prompt Templates (`src/control/prompts.blood`, `templates/prompts/`):**
+  - Discovers `*.md` templates across user XDG config, installed `${XDG_DATA_HOME:-~/.local/share}/pdxh/templates/prompts/`, and trusted `<workspace>/.pdxh/prompts/` without adding any tokens to Zone 0.
+  - Built-in slash commands cannot be shadowed by template filenames (`undo.md` cannot override `/undo`).
+  - `/prompts` lists discovered templates with scope and first-line summary; `/<template> [args...]` and `/prompt <template> [args...]` perform single-pass `$ARGUMENTS` and `$1`..`$9` expansion, `scrub()`, and preflight `output_budget()` validation before submitting a normal Zone 1 user turn.
+  - Bundled 3 starter templates under `templates/prompts/`: `review.md`, `commit-msg.md`, and `audit.md`.
+- **Structured Headless Automation (`--json` NDJSON Stream, `--max-turns` & Deterministic Exit Codes):**
+  - `--json` across `run`, `read`, `headless`, `dry`, and `replay` plus `--max-turns <1..64>`, `--verbose-thinking`, and `--verify`.
+  - Emits scrubbed, ANSI-free single-line NDJSON events (`config_notice`, `session_start`, `turn_start`, `thinking_summary`, `tool_call`, `tool_receipt`, `compaction`, `verifier_result`, `turn_end`, `run_exit`) on `stdout` with raw `<think>` omitted unless `--verbose-thinking` is passed.
+  - Deterministic exit codes: `0` (clean/`Pass`), `1` (usage/config/lock/init), `2` (approval/permission rejected), `3` (verifier `Hold`), `4` (context budget exhausted or `--max-turns` reached), `5` (engine transport/HTTP/stream error).
+- Deterministic offline native test suite `src/tools/gate14_tests.blood` (`137/137` passing, `0` `Clock.sleep`, `0` lint findings).
+
+### Changed (Gate 14A)
 - Upgraded pinned toolchain and lockfile from Blood `0.0.19` to **Blood `0.0.22`** (`CACHE_FORMAT`
   34, `b2.sig.v16`), reconciling `sql.sqlite.Memory` `std.sys.Clock` wiring and `is`-pattern cursor
   semantics across all modules and test suites.

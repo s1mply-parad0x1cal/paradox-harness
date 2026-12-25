@@ -57,9 +57,10 @@ pub fn decode_call(d: engine.Delta) -> Call fails { std.json.Bad, Problem } {
     move c
 }
 
-pub fn exchange(mut run: Run, model: str) -> Option<str>
-    needs { Changes, engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db }
+pub fn exchange_ev(mut run: Run, model: str) -> Option<str>
+    needs { Changes, engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db, EventSink }
     fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
+    let ev_t = if run.event_turn > 0 { run.event_turn } else { run.turn }
     let body = request(run.context, model)
     if body.is_empty() { fail engine.Error.Limit }
     let reply = engine.EngineTransport.chat(body)?
@@ -69,8 +70,20 @@ pub fn exchange(mut run: Run, model: str) -> Option<str>
     run.context.metrics.messages = run.context.messages.len()
     run.context.metrics.reductions = run.context.reductions.len()
     run.context.metrics.policy = run.context.thinking.clone()
+    if reply.thinking_chars > 0 {
+        let think_ms = if reply.thinking_end_ns > reply.thinking_start_ns {
+            (reply.thinking_end_ns - reply.thinking_start_ns) / 1000000
+        } else { 0u64 }
+        EventSink.thinking_summary(ev_t, reply.thinking_chars, think_ms, reply.thinking_text)
+    }
+    let prompt_tok = if reply.metrics.usage is .Some(u) { u.prompt } else { 0u64 }
+    let cached_tok = if reply.metrics.usage is .Some(u) { u.cached ?? 0u64 } else { 0u64 }
+    let comp_tok = if reply.metrics.usage is .Some(u) { u.generated } else { 0u64 }
+    let ttft_ms = reply.metrics.first_ns / 1000000
+    let total_ms = reply.metrics.elapsed_ns / 1000000
     if reply.calls.is_empty() {
         run.context.messages.push(message("assistant", reply.answer))
+        EventSink.turn_end(ev_t, reply.answer, prompt_tok, cached_tok, comp_tok, ttft_ms, total_ms)
         return .Some(reply.answer.clone())
     }
     let calls: Vec<str> = []
@@ -97,29 +110,53 @@ pub fn exchange(mut run: Run, model: str) -> Option<str>
     run.context.messages.push("{\"role\":\"assistant\",\"content\":${std.json.encode(reply.answer)},\"tool_calls\":[$payload]}")
     for d in reply.calls {
         let call = decode_call(d)?
-        let r = execute(mut run, call)?
+        let r = if EventSink.is_json() { execute_ev(mut run, call)? } else { execute(mut run, call)? }
         let answer = std.json.encode(r.output)
         let id = std.json.encode(d.id)
         run.context.messages.push("{\"role\":\"tool\",\"tool_call_id\":$id,\"content\":$answer}")
         if (call.tool == "fs_edit" || call.tool == "fs_write") && r.status == 0 &&
             ledger.check_claim(r)? != .Pass { fail .Conflict }
     }
+    EventSink.turn_end(ev_t, reply.answer, prompt_tok, cached_tok, comp_tok, ttft_ms, total_ms)
     .None
 }
 
-pub fn replay_run(tape: str) -> str needs { Changes, std.sys.Fs, sql.Db, gate.ApprovalGate, Shell, Verifier, engine.Monitor }
+pub fn exchange(mut run: Run, model: str) -> Option<str>
+    needs { Changes, engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db }
+    fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
+    provide { SilentEvents } { exchange_ev(mut run, model)? }
+}
+
+pub fn replay_run_with(tape: str, max_turns: u64, cfg: EffectiveConfig) -> str
+    needs { Changes, std.sys.Fs, sql.Db, gate.ApprovalGate, Shell, Verifier, engine.Monitor, EventSink }
     fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
     ledger.init()?
-    let run = Run { session: "replay", turn: 1, tier: .Tier0_PureSim, fs: overlay(), context: freeze() }
+    let run = Run { session: "replay", turn: 1, tier: .Tier0_PureSim, config: cfg.clone(), max_turns, fs: overlay(), context: freeze() }
+    if cfg.context_cap > 0 {
+        run.context.budget.requested = cfg.context_cap
+        run.context.limit = effective_limit(run.context.budget)
+    }
     ledger.begin("replay", 1)?
     run.prompts.push(0)
     run.context.messages.push(message("user", "Replay the recorded task."))
+    if !cfg.config_notice.is_empty() {
+        EventSink.config_notice(cfg.workspace_realpath, cfg.trust_status, cfg.config_notice)
+    }
+    EventSink.session_start(run.session, "replay", tier_name(run.tier), "replay", 0, zone0_hash(run.context), cfg.config_notice)
     let answer: Option<str> = .None
+    let step = 0i64
     for part in tape.replace("\r\n", "\n").split("\n---\n") {
         if answer.is_some() { fail Problem.Invalid }
+        if step.to_u64() >= max_turns { fail engine.Error.Limit }
+        step += 1
+        run.event_turn = step
         let chunk = "$part\n\n"
-        let _ = auto_compact(mut run)?
-        provide { engine.Tape(chunk) } { answer = exchange(mut run, "replay")? }
+        if auto_compact(mut run)? {
+            let cut = run.context.reductions[run.context.reductions.len() - 1]
+            EventSink.compaction(step, cut.before, cut.after, cut.checksum)
+        }
+        EventSink.turn_start(step, estimate(run.context), run.context.limit)
+        provide { engine.Tape(chunk) } { answer = exchange_ev(mut run, "replay")? }
         std.sys.write_text("replay.checkpoint", std.text.join(run.context.messages, "\n"))?
     }
     let .Some(text) = answer else { fail engine.Error.Incomplete }
@@ -127,16 +164,26 @@ pub fn replay_run(tape: str) -> str needs { Changes, std.sys.Fs, sql.Db, gate.Ap
     "replay: $n messages\n$text\n"
 }
 
-pub fn simulate(tape: str, fault: bool) -> str needs { sql.Db }
+pub fn replay_run(tape: str) -> str needs { Changes, std.sys.Fs, sql.Db, gate.ApprovalGate, Shell, Verifier, engine.Monitor }
+    fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
+    provide { SilentEvents } { replay_run_with(tape, 64, EffectiveConfig {})? }
+}
+
+pub fn simulate_with(tape: str, fault: bool, max_turns: u64, cfg: EffectiveConfig) -> str needs { sql.Db, EventSink }
     fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
     provide { gate.HeadlessFailClosedGate, NoChanges, NoShell, DisabledVerifier, engine.Silent } {
         if fault {
             provide { std.sim.SimDisk(), std.sys.SimFs } {
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1, space: 65536 })
-                replay_run(tape)?
+                replay_run_with(tape, max_turns, cfg)?
             }
         } else {
-            provide { std.sys.MemFs } { replay_run(tape)? }
+            provide { std.sys.MemFs } { replay_run_with(tape, max_turns, cfg)? }
         }
     }
+}
+
+pub fn simulate(tape: str, fault: bool) -> str needs { sql.Db }
+    fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
+    provide { SilentEvents } { simulate_with(tape, fault, 64, EffectiveConfig {})? }
 }

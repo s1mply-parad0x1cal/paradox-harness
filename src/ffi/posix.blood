@@ -1400,6 +1400,131 @@ pub fn archive_worktree(id: str) needs { std.os.Libc, LinuxFs } fails { std.sys.
     sync_pair(tree, results)?
 }
 
+pub fn host_resolve(path: str) -> str needs { std.os.Libc } fails { std.sys.IoError } {
+    let dir = try { std.os.DirFd.open_dir(path)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let proc_dir = try { std.os.DirFd.open_dir("/proc/self/fd")? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "/proc/self/fd"),
+    }
+    defer std.os.DirFd.close_quiet(move proc_dir)
+    let buf: Vec<u8> = std.Vec.filled(4096, 0u8)
+    let n = try { std.os.readlinkat(proc_dir, "${dir.raw_fd()}", mut buf)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    if n == 0 || n >= 4096 { fail std.sys.io(.Invalid, path) }
+    let .Ok(resolved) = try std.text.from_utf8_slice(buf[0..n]) else { fail std.sys.io(.Invalid, path) }
+    move resolved
+}
+
+pub fn host_lstat(path: str) -> std.sys.Stat needs { std.os.Libc } fails { std.sys.IoError } {
+    let st = try { std.os.lstat(path)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    std.sys.stat_meta(st)
+}
+
+pub fn host_read_regular_bytes(path: str, max_bytes: u64) -> Option<Vec<u8>>
+    needs { std.os.Libc } fails { std.sys.IoError } {
+    let fd = try { std.os.open(path, std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC, 0)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            if code == std.os.ELOOP { fail std.sys.io(.Denied, path) }
+            fail std.sys.io_of(code, path)
+        },
+    }
+    defer std.os.close_quiet(move fd)
+    let st = try { fd.borrow().fstat()? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    let meta = std.sys.stat_meta(st)
+    if meta.kind != .File { fail std.sys.io(.Denied, path) }
+    if meta.len > max_bytes { fail std.sys.io(.Invalid, path) }
+    let out = std.bytes.Bytes.new()
+    let offset = 0u64
+    let scratch: Vec<u8> = std.Vec.filled(4096, 0u8)
+    while offset < max_bytes + 1 {
+        let got = try { fd.borrow().pread(mut scratch, offset)? } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path),
+        }
+        if got == 0 { break }
+        out.push_bytes(scratch[0..got])
+        offset += got
+        if out.len() > max_bytes { fail std.sys.io(.Invalid, path) }
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn host_list_dir(dir_path: str) -> Vec<std.sys.DirEntry> needs { std.os.Libc } fails { std.sys.IoError } {
+    let dir = try { std.os.DirFd.open_dir_nofollow(dir_path)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, dir_path),
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    try { dir.list_dir()? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, dir_path),
+    }
+}
+
+priv fn host_mkdir_parents(path: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    if !path.starts_with("/") { fail std.sys.io(.Invalid, path) }
+    let built = ""
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        built.push("/$part")
+        if (try std.os.lstat(built)).is_ok() { continue }
+        try { std.os.mkdir(built, 493)? } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EEXIST { fail std.sys.io_of(code, built) }
+            },
+        }
+    }
+}
+
+pub fn host_write_private(dir_path: str, file_name: str, content: str)
+    needs { std.os.Libc, SandboxSys, std.sys.Random } fails { std.sys.IoError } {
+    if (try std.os.lstat(dir_path)) is .Err(e) {
+        if e.code != std.os.ENOENT { fail std.sys.io_of(e.code, dir_path) }
+        if (try std.path.parent(dir_path)) is .Ok(parent) {
+            if !parent.is_empty() && (try std.os.lstat(parent)).is_err() {
+                host_mkdir_parents(parent)?
+            }
+        }
+        try { std.os.mkdir(dir_path, 448)? } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EEXIST { fail std.sys.io_of(code, dir_path) }
+            },
+        }
+    }
+    let st = try { std.os.lstat(dir_path)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, dir_path) }
+    if std.sys.stat_meta(st).kind != .Dir { fail std.sys.io(.Denied, dir_path) }
+    if std.os.current_euid() != .Some(std.sys.stat_uid(st)) { fail std.sys.io(.Denied, dir_path) }
+    if (std.sys.stat_mode(st) & 63) != 0 {
+        provide { std.mem.Arena } {
+            let cpath = try { kernel_string(dir_path)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, dir_path) }
+            let _ = try { SandboxSys.mode(cpath, 448)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, dir_path) }
+        }
+    }
+    let target = "$dir_path/$file_name"
+    if (try std.os.lstat(target)) is .Ok(tst) {
+        if std.sys.stat_meta(tst).kind != .File { fail std.sys.io(.Denied, target) }
+    }
+    let nonce = std.sys.Random.bytes(8) ?? []
+    let tag = ""
+    std.enc.push_hex(mut tag, nonce, 8)
+    let tmp = "$dir_path/.$file_name.tmp.$tag"
+    errdefer { std.os.unlink_quiet(tmp) }
+    {
+        let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+        let fd = try { std.os.open(tmp, flags, 384)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, tmp) }
+        defer std.os.close_quiet(move fd)
+        try { std.os.fchmod(fd.borrow().raw_fd(), 384)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, tmp) }
+        try { std.os.write_all(fd, std.bytes.of_str(content))? } catch { std.os.Errno { code } => fail std.sys.io_of(code, tmp) }
+        try { std.os.sync(fd)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, tmp) }
+    }
+    try { std.os.rename(tmp, target)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, target) }
+}
+
 // Linux little-endian pollfd pairs. The secondary descriptor belongs to
 // the current HTTP request, approval listener, connected peer or child.
 pub fn poll_console(fd: i32, writing: bool, delay: i32) -> i32 needs { SandboxSys } {

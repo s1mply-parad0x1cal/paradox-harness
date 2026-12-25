@@ -35,10 +35,38 @@ pub layer SmokeApproval: gate.ApprovalGate {
     }
 }
 
+priv fn handle_trust_subcommand(mut run: Run, arg: str) -> str
+    needs { std.sys.Env, std.sys.Random, std.os.Libc, SandboxSys }
+    fails { ConfigError, std.sys.IoError, std.Malformed, Problem } {
+    let sub = if arg.is_empty() { "status" } else { arg.trim() }
+    if sub == "status" {
+        return format_trust_status(inspect_workspace_trust(".")?)
+    }
+    if sub == "inspect" {
+        return format_trust_inspect(inspect_workspace_trust(".")?)
+    }
+    if sub == "approve" {
+        let info = approve_workspace_trust(".")?
+        let reloaded = load_effective_config(".", ConfigLayer {})?
+        run.config = reloaded.clone()
+        configure_budget_with(mut run.context, run.config)?
+        return "Approved workspace trust (${info.digest[0..19]}) · repo config and .pdxh/prompts/ active"
+    }
+    if sub == "revoke" {
+        let removed = revoke_workspace_trust(".")?
+        let reloaded = load_effective_config(".", ConfigLayer {})?
+        run.config = reloaded.clone()
+        configure_budget_with(mut run.context, run.config)?
+        return if removed { "Revoked workspace trust · repo config and .pdxh/prompts/ disabled" }
+            else { "Workspace had no stored trust entry" }
+    }
+    fail Problem.Invalid
+}
+
 priv fn handle_plain_command(mut run: Run, mut active: Model, input: str) -> bool
     needs { Changes, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
-        http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
-    fails { std.sys.IoError, std.json.Bad, Problem, sql.Error } {
+        std.sys.Random, std.os.Libc, SandboxSys, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, std.json.Bad, Problem, sql.Error, ConfigError, std.Malformed } {
     if input.starts_with("!") {
         let out = run_escape(mut run, input)?
         std.sys.Stdio.write_out("$out\n")?
@@ -131,56 +159,114 @@ priv fn handle_plain_command(mut run: Run, mut active: Model, input: str) -> boo
         std.sys.Stdio.write_out("${terminal.sanitize(engine.stats(run.context.metrics))}\n")?
         return true
     }
+    if cmd == "/trust" {
+        let out = handle_trust_subcommand(mut run, arg)?
+        std.sys.Stdio.write_out("$out\n")?
+        return true
+    }
+    if cmd == "/prompts" {
+        if !arg.is_empty() { fail .Invalid }
+        let list = discover_prompts(".", run.config.repo_trusted)
+        std.sys.Stdio.write_out("${format_prompts_list(list)}\n")?
+        return true
+    }
     false
 }
 
 pub fn live(model: str, prompt: str, mode: str)
     needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
-        http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
+        std.sys.Random, std.os.Libc, SandboxSys, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
+    let port = engine_port(std.sys.Env.var("PDXH_ENGINE_PORT"))?
+    let cfg = EffectiveConfig { engine_port: port, engine_port_set: std.sys.Env.var("PDXH_ENGINE_PORT").is_some() }
+    provide { SilentEvents } {
+        let _ = live_with(model, prompt, mode, cfg, 12, false)?
+    }
+}
+
+pub fn live_with(model: str, prompt: str, mode: str, cfg: EffectiveConfig, max_turns: u64, run_verify: bool) -> i32
+    needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
+        std.sys.Random, std.os.Libc, SandboxSys, EventSink, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
     fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
     let smoke = mode == "smoke"
     let tier = if mode == "read" { gate.Tier.Tier1_ReadOnly }
         else if mode == "host" { gate.Tier.Tier3_HostPrivileged } else { gate.Tier.Tier2_WorkspaceWrite }
     let session = std.sys.Env.var("PDXH_WORKTREE_SESSION") ?? "s${std.sys.Clock.now()}"
-    let run = Run { session: session.clone(), turn: 0, tier, dry: mode == "dry", smoke, fs: overlay(), context: freeze() }
-    configure_budget(mut run.context)?
-    let port = engine_port(std.sys.Env.var("PDXH_ENGINE_PORT"))?
-    let active = Model { id: model.clone(), port }
-    live_session(mut run, mut active, prompt, mode)?
+    let run = Run { session: session.clone(), turn: 0, tier, dry: mode == "dry", smoke,
+        config: cfg.clone(), max_turns, fs: overlay(), context: freeze() }
+    configure_budget_with(mut run.context, cfg)?
+    let active = Model { id: model.clone(), port: cfg.engine_port }
+    live_session(mut run, mut active, prompt, mode, run_verify)?
 }
 
 pub fn live_resumed(saved: ChatSnapshot, prompt: str)
     needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
-        http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
+        std.sys.Random, std.os.Libc, SandboxSys, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
+    provide { SilentEvents } {
+        live_resumed_with(saved, prompt, EffectiveConfig { engine_port: saved.port })?
+    }
+}
+
+pub fn live_resumed_with(saved: ChatSnapshot, prompt: str, cfg: EffectiveConfig)
+    needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
+        std.sys.Random, std.os.Libc, SandboxSys, EventSink, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
     fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
     let run = Run {
         session: saved.session.clone(), turn: saved.turn, title: saved.title.clone(),
         prompts: saved.prompts.clone(), parent_session: saved.parent_session.clone(),
         fork_turn: saved.fork_turn,
         tier: if saved.read_only { gate.Tier.Tier1_ReadOnly } else { gate.Tier.Tier2_WorkspaceWrite },
-        dry: saved.dry, fs: overlay(), context: saved.context.clone(), interrupted: saved.interrupted,
+        dry: saved.dry, config: cfg.clone(), fs: overlay(), context: saved.context.clone(), interrupted: saved.interrupted,
     }
-    configure_budget(mut run.context)?
+    configure_budget_with(mut run.context, cfg)?
     let active = Model { id: saved.model.clone(), port: saved.port }
-    live_session(mut run, mut active, prompt, "chat")?
+    let _ = live_session(mut run, mut active, prompt, "chat", false)?
 }
 
-priv fn live_session(mut run: Run, mut active: Model, prompt: str, mode: str)
+priv fn live_session(mut run: Run, mut active: Model, prompt: str, mode: str, run_verify: bool) -> i32
     needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
-        http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
+        std.sys.Random, std.os.Libc, SandboxSys, EventSink, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
     fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
     let persist_chat = mode == "chat"
-    std.sys.Stdio.eprintln("session ${terminal.sanitize_visible(run.session)}")
+    if !run.config.config_notice.is_empty() {
+        std.sys.Stdio.eprintln("notice: ${run.config.config_notice}")
+        EventSink.config_notice(run.config.workspace_realpath, run.config.trust_status, run.config.config_notice)
+    }
+    if !EventSink.is_json() {
+        std.sys.Stdio.eprintln("session ${terminal.sanitize_visible(run.session)}")
+    }
+    EventSink.session_start(run.session, mode, tier_name(run.tier), active.id, active.port, zone0_hash(run.context), run.config.config_notice)
     let input = prompt.clone()
     loop {
         if !input.is_empty() || mode != "chat" {
             let handled = if mode == "chat" && (input.starts_with("!") || input.starts_with("/")) {
-                try { handle_plain_command(mut run, mut active, input)? } catch {
-                    Problem.Missing => { std.sys.Stdio.eprintln("No matching item"); true },
-                    Problem.Stale | Problem.Conflict => { std.sys.Stdio.eprintln("Workspace conflict"); true },
-                    Problem.Denied => { std.sys.Stdio.eprintln("Rejected"); true },
-                    Problem.Invalid => { std.sys.Stdio.eprintln("Invalid command"); true },
+                let tmpl_err = false
+                let tmpl_res: Option<str> = try {
+                    if resolve_prompt_invocation(".", run.config.repo_trusted, input)? is .Some((tmpl, raw_args)) {
+                        .Some(prepare_prompt_turn(run.context, tmpl, raw_args)?)
+                    } else { .None }
+                } catch {
+                    Problem.Missing => { std.sys.Stdio.eprintln("Prompt template not found"); tmpl_err = true; .None },
+                    Problem.Denied => { std.sys.Stdio.eprintln("Built-in slash commands cannot be shadowed"); tmpl_err = true; .None },
+                    Problem.TooLarge => { std.sys.Stdio.eprintln("Prompt template exceeds context budget"); tmpl_err = true; .None },
+                    Problem.Invalid => { std.sys.Stdio.eprintln("Invalid prompt template invocation"); tmpl_err = true; .None },
                     _ => ?
+                }
+                if tmpl_err {
+                    true
+                } else if tmpl_res is .Some(expanded) {
+                    input = expanded
+                    false
+                } else {
+                    try { handle_plain_command(mut run, mut active, input)? } catch {
+                        ConfigError { detail } => { std.sys.Stdio.eprintln("config error: $detail"); true },
+                        Problem.Missing => { std.sys.Stdio.eprintln("No matching item"); true },
+                        Problem.Stale | Problem.Conflict => { std.sys.Stdio.eprintln("Workspace conflict"); true },
+                        Problem.Denied => { std.sys.Stdio.eprintln("Rejected"); true },
+                        Problem.Invalid => { std.sys.Stdio.eprintln("Invalid command"); true },
+                        _ => ?
+                    }
                 }
             } else { false }
             if !handled {
@@ -201,10 +287,10 @@ priv fn live_session(mut run: Run, mut active: Model, prompt: str, mode: str)
                 } else {
                     ledger.begin(run.session, run.turn)?
                 }
-                run_turn(mut run, active.id, mode)?
+                let code = run_turn_ev(mut run, active.id, mode, run_verify)?
                 run.interrupted = false
                 if persist_chat { ledger.checkpoint(run, active, false)? }
-                if mode != "chat" { return }
+                if mode != "chat" { return code }
             }
         }
         loop {
@@ -218,8 +304,24 @@ priv fn live_session(mut run: Run, mut active: Model, prompt: str, mode: str)
             }
             if buf.len() > 8192 { fail Problem.TooLarge }
             input = buf.to_str()?.trim()
-            if input.is_empty() || input == "/quit" { return }
+            if input.is_empty() || input == "/quit" { return 0 }
+            let tmpl_hit: Option<str> = try {
+                if resolve_prompt_invocation(".", run.config.repo_trusted, input)? is .Some((tmpl, raw_args)) {
+                    .Some(prepare_prompt_turn(run.context, tmpl, raw_args)?)
+                } else { .None }
+            } catch {
+                Problem.Missing => { std.sys.Stdio.eprintln("Prompt template not found"); continue },
+                Problem.Denied => { std.sys.Stdio.eprintln("Built-in slash commands cannot be shadowed"); continue },
+                Problem.TooLarge => { std.sys.Stdio.eprintln("Prompt template exceeds context budget"); continue },
+                Problem.Invalid => { std.sys.Stdio.eprintln("Invalid prompt template invocation"); continue },
+                _ => ?
+            }
+            if tmpl_hit is .Some(expanded) {
+                input = expanded
+                break
+            }
             let done = try { handle_plain_command(mut run, mut active, input)? } catch {
+                ConfigError { detail } => { std.sys.Stdio.eprintln("config error: $detail"); true },
                 Problem.Missing => { std.sys.Stdio.eprintln("No matching edit"); true },
                 Problem.Stale | Problem.Conflict => { std.sys.Stdio.eprintln("Workspace conflict"); true },
                 Problem.Denied => { std.sys.Stdio.eprintln("Rejected"); true },
@@ -234,15 +336,34 @@ priv fn live_session(mut run: Run, mut active: Model, prompt: str, mode: str)
 priv fn run_turn(mut run: Run, model: str, mode: str)
     needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
+    provide { SilentEvents } {
+        let _ = run_turn_ev(mut run, model, mode, false)?
+    }
+}
+
+priv fn run_turn_ev(mut run: Run, model: str, mode: str, run_verify: bool) -> i32
+    needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, EventSink }
+    fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
     let smoke = run.smoke
     let session = run.session.clone()
-    for _ in 0..12 {
-        let _ = auto_compact(mut run)?
-        if output_budget(run.context, estimate(run.context)) == 0 {
-            std.sys.Stdio.eprintln("Context exhausted. Reduce input or start a new session.")
+    let limit_rounds = if run.max_turns == 0 { 12u64 } else { run.max_turns }
+    for round in 0..limit_rounds {
+        let step = (round + 1).to_i64()
+        run.event_turn = step
+        if auto_compact(mut run)? {
+            let cut = run.context.reductions[run.context.reductions.len() - 1]
+            EventSink.compaction(step, cut.before, cut.after, cut.checksum)
+        }
+        let est = estimate(run.context)
+        if output_budget(run.context, est) == 0 {
+            if !EventSink.is_json() {
+                std.sys.Stdio.eprintln("Context exhausted. Reduce input or start a new session.")
+            }
+            if EventSink.is_json() || mode == "headless" { return 4 }
             fail engine.Error.Limit
         }
-        let response = try { exchange(mut run, model)? } catch {
+        EventSink.turn_start(step, est, run.context.limit)
+        let response = try { exchange_ev(mut run, model)? } catch {
             engine.Error.Cancelled => {
                 if mode != "chat" || control_file(".pdxh/cancel") { fail engine.Error.Cancelled }
                 let update = consume_steer()?
@@ -250,6 +371,9 @@ priv fn run_turn(mut run: Run, model: str, mode: str)
                 continue
             },
             _ => ?
+        }
+        if run.gate_denied && (mode == "headless" || EventSink.is_json()) {
+            return 2
         }
         if response is .Some(text) {
             if smoke && run.phase < 3 {
@@ -259,7 +383,27 @@ priv fn run_turn(mut run: Run, model: str, mode: str)
                 run.context.messages.push(message("user", hint))
                 continue
             }
-            std.sys.Stdio.write_out("${terminal.sanitize(text)}\n")?
+            if !EventSink.is_json() {
+                std.sys.Stdio.write_out("${terminal.sanitize(text)}\n")?
+            }
+            if run_verify {
+                let v = record_operator_verify(mut run, "Verify the completed task against the tool evidence.")?
+                run.verifier_ran = true
+                let vm = run.context.metrics.verifier
+                let v_model = if vm is .Some(m) { m.model.clone() } else { model.clone() }
+                let v_port = if vm is .Some(m) { m.port } else { run.config.engine_port }
+                let v_ms = if vm is .Some(m) { m.elapsed_ns / 1000000 } else { 0u64 }
+                match v {
+                    .Pass => {
+                        run.verifier_hold = false
+                        EventSink.verifier_result(step, v_model, v_port, "Pass", v_ms)
+                    },
+                    .Hold(_) => {
+                        run.verifier_hold = true
+                        EventSink.verifier_result(step, v_model, v_port, "Hold", v_ms)
+                    },
+                }
+            }
             if smoke {
                 if run.phase != 3 || std.sys.Fs.read_text("value.txt")? != "green\n" { fail .Conflict }
                 let state = std.sys.Fs.read_text("value.txt")?
@@ -275,10 +419,20 @@ priv fn run_turn(mut run: Run, model: str, mode: str)
                 if std.sys.Fs.read_text("value.txt")? != "red\n" { fail .Conflict }
                 std.sys.Stdio.write_out("undo: restored red\n")?
             }
-            if run.dry && !run.fs.changed.is_empty() { flush(mut run)? }
-            return
+            if run.dry && !run.fs.changed.is_empty() {
+                try { flush(mut run)? } catch {
+                    Problem.Denied => {
+                        if EventSink.is_json() || mode == "headless" { return 2 }
+                        fail Problem.Denied
+                    },
+                    _ => ?
+                }
+            }
+            if run.verifier_hold { return 3 }
+            return 0
         }
     }
+    if EventSink.is_json() || mode == "headless" { return 4 }
     fail engine.Error.Limit
 }
 

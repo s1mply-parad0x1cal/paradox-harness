@@ -66,7 +66,7 @@ priv fn probe_ledger_and_cache(opts: DoctorOptions, mut checks: Vec<DoctorCheck>
         }
     }
 
-    let cfg_res = try sandbox_config()
+    let cfg_res: Result<SandboxConfig, Problem> = if opts.config is .Some(eff) { .Ok(effective_sandbox_config(eff)) } else { try sandbox_config() }
     let .Ok(cfg) = cfg_res else {
         checks.push(DoctorCheck { id: "cache.build", status: "FAIL", detail: "invalid sandbox/cache environment configuration", hint: "check PDXH_SANDBOX_FS, PDXH_SANDBOX_PROFILE, PDXH_BUILD_CACHE, PDXH_CACHE_MAX_MIB and PDXH_MASK_TOOLCHAIN" })
         return
@@ -90,7 +90,10 @@ priv fn probe_ledger_and_cache(opts: DoctorOptions, mut checks: Vec<DoctorCheck>
 priv fn probe_engine(opts: DoctorOptions, mut checks: Vec<DoctorCheck>)
     needs { std.sys.Env, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let env_port = std.sys.Env.var("PDXH_ENGINE_PORT")
-    let port_res: Result<u16, Problem> = if env_port.is_none() && opts.port_override != 0 {
+    let port_res: Result<u16, Problem> = if opts.config is .Some(eff) {
+        if opts.port_override != 0 && !eff.engine_port_set { .Ok(opts.port_override) }
+        else { .Ok(eff.engine_port) }
+    } else if env_port.is_none() && opts.port_override != 0 {
         .Ok(opts.port_override)
     } else {
         try engine_port(env_port)
@@ -116,7 +119,9 @@ priv fn probe_engine(opts: DoctorOptions, mut checks: Vec<DoctorCheck>)
         checks.push(DoctorCheck { id: "engine.endpoint", status, detail: "127.0.0.1:$port/v1/models offline", hint: "start local paradox-engine worker or set PDXH_ENGINE_PORT" })
     }
 
-    let vcfg_res = try resolve_verifier(port, "primary")
+    let vcfg_res: Result<VerifierConfig, Problem> = if opts.config is .Some(eff) {
+        .Ok(effective_verifier_config(eff, port, "primary"))
+    } else { try resolve_verifier(port, "primary") }
     let .Ok(vcfg) = vcfg_res else {
         checks.push(DoctorCheck { id: "verifier.endpoint", status: "FAIL", detail: "invalid PDXH_VERIFIER_PORT or PDXH_VERIFIER_MODEL", hint: "set PDXH_VERIFIER_PORT in 1..65535 and a single-line PDXH_VERIFIER_MODEL" })
         return
@@ -151,6 +156,7 @@ priv fn probe_engine(opts: DoctorOptions, mut checks: Vec<DoctorCheck>)
 pub struct DoctorOptions {
     pub binary: str, pub base: str, pub has_db: bool, pub db_open_failed: bool = false,
     pub require_engine: bool, pub port_override: u16 = 0,
+    pub config: Option<EffectiveConfig> = .None,
 }
 
 pub fn run_doctor(opts: DoctorOptions) -> DoctorReport
@@ -158,7 +164,13 @@ pub fn run_doctor(opts: DoctorOptions) -> DoctorReport
         http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll } {
     let start = std.sys.Clock.now()
     let checks: Vec<DoctorCheck> = []
-    let cfg = sandbox_config() ?? SandboxConfig { fs: "overlay", profile: "build", cache: true, max_mib: 2048, mask_toolchain: false }
+    let cfg = if opts.config is .Some(eff) { effective_sandbox_config(eff) }
+        else { sandbox_config() ?? SandboxConfig { fs: "overlay", profile: "build", cache: true, max_mib: 2048, mask_toolchain: false } }
+    if opts.config is .Some(eff) {
+        if !eff.config_notice.is_empty() {
+            checks.push(DoctorCheck { id: "workspace.trust", status: "WARN", detail: eff.config_notice.clone(), hint: "run `pdxh trust inspect` then `pdxh trust approve`" })
+        }
+    }
     doctor_host_checks(opts.base, cfg, mut checks)
     probe_sandbox(opts.binary, opts.base, cfg.profile, mut checks)
     probe_ledger_and_cache(opts, mut checks)

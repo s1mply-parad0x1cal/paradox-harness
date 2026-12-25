@@ -40,6 +40,15 @@ pub layer PosixShell: Shell needs { std.sys.Process, std.sys.Env, std.os.Libc, L
     }
 }
 
+pub layer PosixShellConfig(cfg: SandboxConfig): Shell needs { std.sys.Process, std.os.Libc, LinuxFs } {
+    fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError } {
+        shell_exec_with("/proc/self/exe", ".", command, timeout_ms, background, cfg)?
+    }
+    fn git(args: Vec<str>) -> ShellResult fails { std.sys.IoError } {
+        git_exec_at("/proc/self/exe", "", args)?
+    }
+}
+
 pub layer PosixShellAt(binary: str, cwd: str): Shell needs { std.sys.Process, std.sys.Env, std.os.Libc, LinuxFs } {
     fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError } {
         shell_exec_at(binary, cwd, command, timeout_ms, background)?
@@ -67,12 +76,17 @@ pub fn shell_exec(command: str, timeout_ms: u64, background: bool) -> ShellResul
     shell_exec_at("/proc/self/exe", ".", command, timeout_ms, background)?
 }
 
-pub fn shell_exec_at(binary: str, cwd: str, command: str, timeout_ms: u64, background: bool) -> ShellResult
-    needs { std.sys.Process, std.sys.Env, std.os.Libc, LinuxFs } fails { std.sys.IoError } {
-    let .Ok(cfg) = try sandbox_config() else { fail std.sys.io(.Invalid, "sandbox config") }
+pub fn shell_exec_with(binary: str, cwd: str, command: str, timeout_ms: u64, background: bool, cfg: SandboxConfig) -> ShellResult
+    needs { std.sys.Process, std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     let base = if cwd.is_empty() { "." } else { cwd.clone() }
     if prepare_shell_cache(base, cfg)? is .Some(quota_err) { return move quota_err }
     launch_with(binary, cwd, command, timeout_ms, background, cfg.fs, cfg.profile, cfg.cache, cfg.mask_toolchain)?
+}
+
+pub fn shell_exec_at(binary: str, cwd: str, command: str, timeout_ms: u64, background: bool) -> ShellResult
+    needs { std.sys.Process, std.sys.Env, std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let .Ok(cfg) = try sandbox_config() else { fail std.sys.io(.Invalid, "sandbox config") }
+    shell_exec_with(binary, cwd, command, timeout_ms, background, cfg)?
 }
 
 priv fn sandbox_command(binary: str, cwd: str, command: str, timeout_ms: u64, mode: str,
@@ -133,48 +147,62 @@ priv fn launch_with(binary: str, cwd: str, command: str, timeout_ms: u64, backgr
     ShellResult { status, output: "exit: $status\n$stdout$stderr" }
 }
 
+priv fn run_interactive_shell(command: str, timeout_ms: u64, background: bool, cfg: SandboxConfig) -> ShellResult
+    needs { std.sys.Process, std.sys.Clock, Console, std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    if background { return shell_exec_with("/proc/self/exe", ".", command, timeout_ms, true, cfg)? }
+    if prepare_shell_cache(".", cfg)? is .Some(quota_err) { return move quota_err }
+    let cmd = sandbox_command("/proc/self/exe", ".", command, timeout_ms, cfg.fs, cfg.profile, cfg.cache, cfg.mask_toolchain)?
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout,
+        own_group: true, reset_sigpipe: true }
+    let start = std.sys.Clock.now()
+    let child = std.sys.spawn_io(cmd, opts)?
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let _ = Console.pump(-1, false, 0)
+        if Console.interrupted() {
+            std.sys.IoChild.abort(move child)
+            return ShellResult { status: 130, output: "cancelled" }
+        }
+        if std.sys.Clock.now()-start > (timeout_ms + 2000)*1000000 {
+            std.sys.IoChild.abort(move child)
+            return ShellResult { status: 124, output: "timeout" }
+        }
+        let read = try child.read_stdout_within(mut bytes, 30000000)
+        if read is .Err(err) {
+            if err.kind == .TimedOut { continue }
+            std.sys.IoChild.abort(move child)
+            fail err.clone()
+        }
+        if bytes.len() > 1048576 {
+            std.sys.IoChild.abort(move child)
+            return ShellResult { status: 125, output: "output limit exceeded" }
+        }
+        if read is .Ok(n) { if n == 0 { break } }
+    }
+    let status = match std.sys.IoChild.wait(move child)? {
+        .Code(code) => code.to_i64(),
+        .Signal(number) => 128 + number.to_i64(),
+        .Unknown => 125,
+    }
+    let text = bytes.to_str() ?? "[binary output]"
+    ShellResult { status, output: "exit: $status\n$text" }
+}
+
 pub layer InteractiveShell: Shell needs { std.sys.Process, std.sys.Env, std.sys.Clock, Console, std.os.Libc, LinuxFs } {
     fn git(args: Vec<str>) -> ShellResult fails { std.sys.IoError } {
         git_exec_at("/proc/self/exe", "", args)?
     }
     fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError } {
-        if background { return shell_exec(command, timeout_ms, true)? }
         let .Ok(cfg) = try sandbox_config() else { fail std.sys.io(.Invalid, "sandbox config") }
-        if prepare_shell_cache(".", cfg)? is .Some(quota_err) { return move quota_err }
-        let cmd = sandbox_command("/proc/self/exe", ".", command, timeout_ms, cfg.fs, cfg.profile, cfg.cache, cfg.mask_toolchain)?
-        let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout,
-            own_group: true, reset_sigpipe: true }
-        let start = std.sys.Clock.now()
-        let child = std.sys.spawn_io(cmd, opts)?
-        let bytes = std.bytes.Bytes.new()
-        loop {
-            let _ = Console.pump(-1, false, 0)
-            if Console.interrupted() {
-                std.sys.IoChild.abort(move child)
-                return ShellResult { status: 130, output: "cancelled" }
-            }
-            if std.sys.Clock.now()-start > (timeout_ms + 2000)*1000000 {
-                std.sys.IoChild.abort(move child)
-                return ShellResult { status: 124, output: "timeout" }
-            }
-            let read = try child.read_stdout_within(mut bytes, 30000000)
-            if read is .Err(err) {
-                if err.kind == .TimedOut { continue }
-                std.sys.IoChild.abort(move child)
-                fail err.clone()
-            }
-            if bytes.len() > 1048576 {
-                std.sys.IoChild.abort(move child)
-                return ShellResult { status: 125, output: "output limit exceeded" }
-            }
-            if read is .Ok(n) { if n == 0 { break } }
-        }
-        let status = match std.sys.IoChild.wait(move child)? {
-            .Code(code) => code.to_i64(),
-            .Signal(number) => 128 + number.to_i64(),
-            .Unknown => 125,
-        }
-        let text = bytes.to_str() ?? "[binary output]"
-        ShellResult { status, output: "exit: $status\n$text" }
+        run_interactive_shell(command, timeout_ms, background, cfg)?
+    }
+}
+
+pub layer InteractiveShellConfig(cfg: SandboxConfig): Shell needs { std.sys.Process, std.sys.Clock, Console, std.os.Libc, LinuxFs } {
+    fn git(args: Vec<str>) -> ShellResult fails { std.sys.IoError } {
+        git_exec_at("/proc/self/exe", "", args)?
+    }
+    fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError } {
+        run_interactive_shell(command, timeout_ms, background, cfg)?
     }
 }
