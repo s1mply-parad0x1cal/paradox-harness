@@ -778,6 +778,21 @@ priv fn mount_workspace(source: std.os.DirFd, mode: str, scratch_opts: str, keep
     mounted
 }
 
+priv fn mount_alternatives() needs { SandboxSys, std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    // Debian/Ubuntu/Fedora manage /usr/bin/{awk,cc,...} via /etc/alternatives symlinks;
+    // expose only that read-only directory while keeping the rest of /etc unmounted.
+    let alt = try { std.os.DirFd.open_dir_nofollow("/etc/alternatives")? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ELOOP || code == 20 { return }
+            fail std.os.Errno { code }
+        },
+    }
+    defer std.os.DirFd.close_quiet(move alt)
+    std.sys.Fs.create_dir("/tmp/root/etc")?
+    std.sys.Fs.create_dir("/tmp/root/etc/alternatives")?
+    readonly_bind("/proc/self/fd/${alt.raw_fd()}", "/tmp/root/etc/alternatives")?
+}
+
 priv fn rootfs(mode: str, strict: bool, cache_on: bool, mask_tc: bool) -> (bool, bool, bool)
     needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs }
     fails { std.os.Errno, std.sys.IoError } {
@@ -798,6 +813,7 @@ priv fn rootfs(mode: str, strict: bool, cache_on: bool, mask_tc: bool) -> (bool,
     mount_fs("tmpfs", "/tmp/root", "tmpfs", 6, "size=4m,mode=0755")?
     for name in ["usr","work","dev","tmp","proc"] { std.sys.Fs.create_dir("/tmp/root/$name")? }
     readonly_bind("/usr", "/tmp/root/usr")?
+    mount_alternatives()?
     std.sys.Fs.symlink("usr/bin", "/tmp/root/bin")?
     std.sys.Fs.symlink("usr/lib", "/tmp/root/lib")?
     std.sys.Fs.symlink("usr/lib64", "/tmp/root/lib64")?
@@ -1017,6 +1033,7 @@ priv fn git_child(args: Vec<str>, supervisor: i32) needs { SandboxSys, LinuxFs, 
     mount_fs("tmpfs", "/tmp/root", "tmpfs", 6, "size=4m,mode=0755")?
     for name in ["usr","work","dev","tmp","proc"] { std.sys.Fs.create_dir("/tmp/root/$name")? }
     readonly_bind("/usr", "/tmp/root/usr")?
+    mount_alternatives()?
     std.sys.Fs.symlink("usr/bin", "/tmp/root/bin")?
     std.sys.Fs.symlink("usr/lib", "/tmp/root/lib")?
     std.sys.Fs.symlink("usr/lib64", "/tmp/root/lib64")?

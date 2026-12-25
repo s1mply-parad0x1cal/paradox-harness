@@ -31,7 +31,7 @@ test "operator !cmd and !!cmd run sandboxed preserve !!cmd context scrub secrets
 
             // 2. !cmd runs sandboxed, scrubs, middle-truncates >8 KiB to .pdxh/scratch/, records receipt, stages in /pending.
             let staged_big = run_escape(mut run, "! awk 'BEGIN { for (i=0; i<450; i++) printf \"row %04d padding text for truncation check\\n\", i; printf \"ghp_secretpat999\\n\" }'")?
-            assert staged_big.starts_with("! ") && staged_big.contains("staged (+1)")
+            assert staged_big.starts_with("! ") && staged_big.contains("exit 0") && staged_big.contains("staged (+1)")
             assert staged_big.contains("[middle omitted]") && staged_big.contains("[log: .pdxh/scratch/")
             assert staged_big.contains("[redacted]") && !staged_big.contains("ghp_secretpat999")
             assert run.escapes.len() == 1
