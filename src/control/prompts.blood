@@ -81,6 +81,7 @@ priv fn scan_prompt_dir(dir: str, scope: str, mut found: Vec<PromptTemplate>) ne
 
 pub fn discover_prompts(base: str, repo_trusted: bool) -> Vec<PromptTemplate> needs { std.sys.Env, std.os.Libc } {
     let found: Vec<PromptTemplate> = []
+    for dir in xdg_system_prompts_dirs() { scan_prompt_dir(dir, "system", mut found) }
     if xdg_installed_prompts_dir() is .Some(dir) { scan_prompt_dir(dir, "installed", mut found) }
     if xdg_config_prompts_dir() is .Some(dir) { scan_prompt_dir(dir, "user", mut found) }
     if repo_trusted {
@@ -201,7 +202,7 @@ pub fn prepare_prompt_turn(c: Context, tmpl: PromptTemplate, raw_args: str) -> s
 
 pub fn format_prompts_list(templates: Vec<PromptTemplate>) -> str {
     if templates.is_empty() {
-        return "No prompt templates discovered (checked XDG config, installed templates, and trusted .pdxh/prompts/)"
+        return "No prompt templates discovered (checked XDG config, XDG data, system /usr/share/pdxh, and trusted .pdxh/prompts/)"
     }
     let out = "Prompt templates (${templates.len()} · zero Zone 0 cost):\n"
     for t in templates {

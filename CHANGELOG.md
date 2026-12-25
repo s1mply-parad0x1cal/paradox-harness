@@ -2,6 +2,26 @@
 
 All notable changes to `paradox-harness` (`pdxh`) are documented in this file.
 
+## [v0.9.1] — Unreleased (Gate 15: Architecture & TUI Visuals, GitHub CI/Release Workflows & Arch Packaging)
+
+### Added
+- `docs/assets/architecture.svg`: Deterministic vector architecture diagram illustrating the 3-Zone
+  KV-prefix pipeline & loopback SSE transport, transactional pinned VFS & SQLite WAL ledger, and
+  native `__sandbox_init` namespace + BPF `seccomp` isolation.
+- `docs/assets/tui-preview.svg` and `scripts/gen-tui-svg.sh`: Reproducible terminal preview SVG
+  driven from offline `pdxh replay --json` and `pdxh doctor --json` receipts.
+- `.github/workflows/ci.yml`: Ubuntu 24.04 CI workflow with unprivileged user-namespace enablement,
+  pinned Blood `0.0.22` caching/bootstrap, check/build/native test/lint gates, and
+  `package-release.sh --version ci-smoke` + `install.sh` smoke verification.
+- `.github/workflows/release.yml`: Tag-triggered (`v*.*.*`) release packaging and GitHub Release
+  asset upload (`pdxh-<tag>-linux-x86_64.tar.gz` + `SHA256SUMS.txt`).
+- `.github/ISSUE_TEMPLATE/bug_report.yml`: Structured bug report issue form.
+- `packaging/arch/PKGBUILD`: Arch Linux package definition (`depends=('glibc')`) installing
+  `/usr/bin/pdxh`, `/usr/share/pdxh/templates/...`, and MIT license.
+- `pdxh --version` / `-V` flag and `ci-*` version support in `scripts/package-release.sh`.
+
+---
+
 ## [v0.9.0] — 2026-12-25 (Gate 14A + Gate 14B: Blood `0.0.22`, XDG Config & Trust Gate, Prompt Templates & `--json` Stream)
 
 ### Added (Gate 14B)

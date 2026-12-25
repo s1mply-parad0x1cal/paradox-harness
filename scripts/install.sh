@@ -8,7 +8,7 @@ CUSTOM_PREFIX=0
 DATA_DIR=""
 FROM_DIST=""
 UNINSTALL=0
-REPO="${PDXH_GITHUB_REPO:-paradox-engine/paradox-harness}"
+REPO="${PDXH_GITHUB_REPO:-s1mply-parad0x1cal/paradox-harness}"
 
 usage() {
     cat <<'EOF'

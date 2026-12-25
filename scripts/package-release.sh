@@ -49,13 +49,13 @@ done
 cd "$ROOT_DIR"
 
 if [[ -z "$VERSION" ]]; then
-    VERSION="$(git describe --tags --exact-match 2>/dev/null || printf 'v0.9.0-rc1')"
+    VERSION="$(git describe --tags --exact-match 2>/dev/null || printf 'v0.9.1')"
 fi
-if [[ ! "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._]+)?$ ]]; then
+if [[ ! "$VERSION" =~ ^(v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._]+)?|ci-[A-Za-z0-9._-]+)$ ]]; then
     echo "error: invalid release version '$VERSION'" >&2
     exit 2
 fi
-if [[ "$VERSION" != v* ]]; then
+if [[ "$VERSION" != v* && "$VERSION" != ci-* ]]; then
     VERSION="v${VERSION}"
 fi
 
@@ -78,6 +78,28 @@ BLOOD_CPU=generic blood check
 
 echo "==> Building portable binary (BLOOD_CPU=generic)..."
 BLOOD_CPU=generic blood build -o ./pdxh
+
+if [[ "$VERSION" != ci-* ]]; then
+    EXPECTED_VER="${VERSION#v}"
+    ACTUAL_VER="$("./pdxh" --version | tr -d '\r\n')"
+    echo "==> Verifying version synchronization (${VERSION})..."
+    if [[ "$ACTUAL_VER" != "pdxh ${EXPECTED_VER} ("* ]]; then
+        echo "error: ./pdxh --version mismatch for release ${VERSION}: got '${ACTUAL_VER}', expected prefix 'pdxh ${EXPECTED_VER} ('" >&2
+        exit 1
+    fi
+    if [[ -f "${ROOT_DIR}/packaging/arch/PKGBUILD" ]]; then
+        BASE_VER="${EXPECTED_VER%%-*}"
+        PKGVER="$(awk -F= '/^pkgver=/ { print $2; exit }' "${ROOT_DIR}/packaging/arch/PKGBUILD")"
+        if [[ "$PKGVER" != "$BASE_VER" ]]; then
+            echo "error: packaging/arch/PKGBUILD pkgver='${PKGVER}' does not match release version '${BASE_VER}'" >&2
+            exit 1
+        fi
+    fi
+    if [[ -f "${ROOT_DIR}/CHANGELOG.md" ]] && ! grep -Fq "## [${VERSION}]" "${ROOT_DIR}/CHANGELOG.md"; then
+        echo "error: CHANGELOG.md is missing heading '## [${VERSION}]'" >&2
+        exit 1
+    fi
+fi
 
 echo "==> Running native test suite..."
 blood test --engine native

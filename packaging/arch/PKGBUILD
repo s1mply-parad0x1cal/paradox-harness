@@ -1,0 +1,57 @@
+# Maintainer: paradox-harness contributors
+pkgname=pdxh
+pkgver=0.9.1
+pkgrel=1
+pkgdesc="Local-first, kernel-sandboxed coding agent harness written in Blood"
+arch=('x86_64')
+url="https://github.com/s1mply-parad0x1cal/paradox-harness"
+license=('MIT')
+depends=('glibc')
+makedepends=('clang' 'lld' 'curl' 'tar')
+optdepends=(
+    'git: git_inspect and --worktree support'
+    'clang: source builds and C/Blood compilation tasks'
+)
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+    cd "${srcdir}/paradox-harness-${pkgver}"
+    ./scripts/bootstrap-toolchain.sh --version 0.0.22 --dest "${srcdir}/.toolchain"
+}
+
+build() {
+    cd "${srcdir}/paradox-harness-${pkgver}"
+    export PATH="${srcdir}/.toolchain:${PATH}"
+    export BLOOD_CC="$(command -v clang)"
+    export XDG_CACHE_HOME="${srcdir}/.blood-cache"
+    export BLOOD_CPU=generic
+
+    blood pkg fetch
+    BLOOD_CPU=generic blood check
+    BLOOD_CPU=generic blood build -o ./pdxh
+}
+
+check() {
+    cd "${srcdir}/paradox-harness-${pkgver}"
+    export PATH="${srcdir}/.toolchain:${PATH}"
+    export BLOOD_CC="$(command -v clang)"
+    export XDG_CACHE_HOME="${srcdir}/.blood-cache"
+    export BLOOD_CPU=generic
+
+    blood test --engine native
+    blood lint src tests
+}
+
+package() {
+    cd "${srcdir}/paradox-harness-${pkgver}"
+    install -Dm755 ./pdxh "${pkgdir}/usr/bin/pdxh"
+    install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+    install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+    install -Dm644 THIRD-PARTY-NOTICES.md "${pkgdir}/usr/share/doc/${pkgname}/THIRD-PARTY-NOTICES.md"
+
+    install -dm755 "${pkgdir}/usr/share/${pkgname}"
+    cp -R templates "${pkgdir}/usr/share/${pkgname}/templates"
+    find "${pkgdir}/usr/share/${pkgname}/templates" -type d -exec chmod 755 {} +
+    find "${pkgdir}/usr/share/${pkgname}/templates" -type f -exec chmod 644 {} +
+}

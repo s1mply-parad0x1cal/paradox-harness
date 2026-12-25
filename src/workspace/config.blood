@@ -91,6 +91,34 @@ pub fn xdg_installed_prompts_dir() -> Option<str> needs { std.sys.Env } {
     .Some("$dir/templates/prompts")
 }
 
+// Returns system prompt directories in ascending precedence order (lowest first)
+// per XDG Base Directory Specification ($XDG_DATA_DIRS, default /usr/local/share:/usr/share).
+pub fn xdg_system_prompts_dirs() -> Vec<str> needs { std.sys.Env } {
+    let raw = std.sys.Env.var("XDG_DATA_DIRS") ?? ""
+    let bases: Vec<str> = []
+    if !raw.trim().is_empty() {
+        for part in raw.split(":") {
+            let trimmed = part.trim()
+            if trimmed.is_empty() || !trimmed.starts_with("/") || trimmed.contains("\0") ||
+                trimmed.contains("\n") || trimmed.contains("\r") { continue }
+            let clean = if trimmed.len() > 1 && trimmed.ends_with("/") {
+                trimmed[0..trimmed.len() - 1].clone()
+            } else { trimmed }
+            if !bases.contains(clean) { bases.push(move clean) }
+        }
+    }
+    if bases.is_empty() {
+        bases.push("/usr/local/share")
+        bases.push("/usr/share")
+    }
+    bases.reverse()
+    let dirs: Vec<str> = []
+    for base in bases {
+        dirs.push("$base/pdxh/templates/prompts")
+    }
+    move dirs
+}
+
 pub fn trust_ledger_path() -> Option<str> needs { std.sys.Env } {
     let .Some(dir) = xdg_data_dir() else { return .None }
     .Some("$dir/trust.toml")

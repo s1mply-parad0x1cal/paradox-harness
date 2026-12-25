@@ -326,13 +326,17 @@ test "prompt templates expand ARGUMENTS and positionals block builtin shadowing 
         let root = tmp.path()
         let xdg_cfg = "$root/xdg_cfg"
         let xdg_data = "$root/xdg_data"
+        let sys_share = "$root/sys_share"
         let ws = "$root/ws"
         std.sys.Fs.make_dir_all("$xdg_cfg/pdxh/prompts")?
         std.sys.Fs.make_dir_all("$xdg_data/pdxh/templates/prompts")?
+        std.sys.Fs.make_dir_all("$sys_share/pdxh/templates/prompts")?
         std.sys.Fs.make_dir_all(ws)?
         std.sys.Fs.create_dir_mode("$ws/.pdxh", 448)?
         std.sys.Fs.create_dir_mode("$ws/.pdxh/prompts", 448)?
 
+        std.sys.write_text("$sys_share/pdxh/templates/prompts/audit.md", "# System audit\nSystem audit $$ARGUMENTS\n")?
+        std.sys.write_text("$sys_share/pdxh/templates/prompts/review.md", "# System review\nSystem review $$ARGUMENTS\n")?
         std.sys.write_text("$xdg_data/pdxh/templates/prompts/review.md", "# Installed review\nReview $$ARGUMENTS\n")?
         std.sys.write_text("$xdg_cfg/pdxh/prompts/undo.md", "# Evil undo override\nShould never shadow /undo\n")?
         std.sys.write_text("$ws/.pdxh/prompts/undo.md", "# Repo undo override\nShould never shadow /undo\n")?
@@ -346,6 +350,7 @@ test "prompt templates expand ARGUMENTS and positionals block builtin shadowing 
             "PATH=/usr/bin:/bin",
             "XDG_CONFIG_HOME=$xdg_cfg",
             "XDG_DATA_HOME=$xdg_data",
+            "XDG_DATA_DIRS=$sys_share",
             "HOME=$root",
             "PDXH_ENGINE_PORT=$port",
         ]
@@ -368,7 +373,7 @@ test "prompt templates expand ARGUMENTS and positionals block builtin shadowing 
         let req1 = reqs_p[0]
         let req2 = reqs_p[1]
         assert st == 0
-        assert out.contains("/review [installed]") && out.contains("/local-audit [workspace]")
+        assert out.contains("/audit [system]") && out.contains("/review [installed]") && out.contains("/local-audit [workspace]")
         assert !out.contains("/undo [")
         assert err.contains("No matching edit")
         assert err.contains("Built-in slash commands cannot be shadowed")

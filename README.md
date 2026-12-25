@@ -10,6 +10,10 @@ and `libm.so.6`—embedding its own SQLite WAL engine (`bsqlite`), terminal UI, 
 Pinned `openat2` VFS, and unprivileged Linux namespace + BPF `seccomp` sandbox without external
 container runtimes, Python wrappers, or `libseccomp`.
 
+<p align="center">
+  <img src="docs/assets/tui-preview.svg" alt="pdxh interactive TUI preview showing collapsible reasoning, BLAKE3 unified diff approval gate, verified receipts, and telemetry status bar" width="960" />
+</p>
+
 ---
 
 ## 1. Install, Upgrade & Kernel Verification
@@ -63,10 +67,21 @@ To build a distributable release tarball (`dist/pdxh-<version>-linux-x86_64.tar.
 `dist/SHA256SUMS.txt`) after running all verification gates and ELF `NEEDED` checks:
 
 ```sh
-./scripts/package-release.sh --version v0.9.0
+./scripts/package-release.sh --version v0.9.1
 ```
 
-### C. Kernel Prerequisites & `pdxh doctor`
+### C. Arch Linux Local Package (`PKGBUILD`)
+
+On Arch Linux, build and install `pdxh` cleanly via [packaging/arch/PKGBUILD](packaging/arch/PKGBUILD)
+(installs `/usr/bin/pdxh`, `/usr/share/pdxh/templates/...`, and `/usr/share/licenses/pdxh/LICENSE`
+with `depends=('glibc')` only):
+
+```sh
+cd packaging/arch
+makepkg -si
+```
+
+### D. Kernel Prerequisites & `pdxh doctor`
 
 Run `./pdxh doctor [--json] [--require-engine]` (or `/doctor` in chat) to verify host readiness in
 under 50 ms:
@@ -85,6 +100,10 @@ under 50 ms:
 ---
 
 ## 2. Architecture & Safety Guarantees
+
+<p align="center">
+  <img src="docs/assets/architecture.svg" alt="pdxh three-pillar architecture diagram: 3-Zone KV Prefix Pipeline, Transactional Workspace VFS, and Native Kernel Sandbox Isolation" width="100%" />
+</p>
 
 ### Three-Zone KV-Prefix Context Layout
 - **Zone 0 (Frozen Prefix):** Assembled once per session from the built-in runtime prompt, optional
@@ -308,10 +327,12 @@ workspace `realpath` -> combined BLAKE3 manifest digest; any byte modification a
 invalidates trust until re-approved.
 
 ### Prompt Templates (`templates/prompts/*.md`)
-Reusable Markdown templates are discovered from `${XDG_CONFIG_HOME:-$HOME/.config}/pdxh/prompts/`,
-`${XDG_DATA_HOME:-$HOME/.local/share}/pdxh/templates/prompts/` (installed starter set: `review.md`,
-`commit-msg.md`, `audit.md`), and trusted `<workspace>/.pdxh/prompts/`. Built-in slash commands
-always retain priority and cannot be shadowed by template filenames.
+Reusable Markdown templates are discovered in precedence order from trusted `<workspace>/.pdxh/prompts/`
+(`workspace`), `${XDG_CONFIG_HOME:-$HOME/.config}/pdxh/prompts/` (`user`),
+`${XDG_DATA_HOME:-$HOME/.local/share}/pdxh/templates/prompts/` (`installed`), and read-only system
+`${XDG_DATA_DIRS:-/usr/local/share:/usr/share}/pdxh/templates/prompts/` (`system`, e.g. Arch `PKGBUILD`
+installs under `/usr/share/pdxh/templates/prompts/`). Starter templates: `review.md`, `commit-msg.md`,
+and `audit.md`. Built-in slash commands always retain priority and cannot be shadowed by template filenames.
 
 ### Environment Variables
 

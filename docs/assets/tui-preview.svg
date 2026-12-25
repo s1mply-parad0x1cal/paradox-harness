@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 610" width="960" height="610" role="img" aria-label="pdxh interactive TUI preview showing collapsible reasoning, BLAKE3 unified diff approval gate, verified receipts, and telemetry status bar">
+  <defs>
+    <style>
+      .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; font-size: 13px; }
+      .title { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12.5px; font-weight: 600; fill: #8b949e; }
+      .bar { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; font-size: 12.5px; font-weight: 700; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="610" rx="12" fill="#0d1117"/>
+  <rect x="1" y="1" width="958" height="608" rx="11" fill="none" stroke="#30363d" stroke-width="2"/>
+  <!-- Terminal Titlebar -->
+  <path d="M 2 12 Q 2 2 12 2 L 948 2 Q 958 2 958 12 L 958 38 L 2 38 Z" fill="#161b22"/>
+  <line x1="2" y1="38" x2="958" y2="38" stroke="#30363d" stroke-width="1"/>
+  <circle cx="22" cy="20" r="5.5" fill="#ff5f56"/>
+  <circle cx="40" cy="20" r="5.5" fill="#ffbd2e"/>
+  <circle cx="58" cy="20" r="5.5" fill="#27c93f"/>
+  <text x="480" y="24" text-anchor="middle" class="title">pdxh — workspace/demo (Linux x86-64 · Blood 0.0.22)</text>
+  <text x="24" y="66" class="mono" fill="#8b949e" xml:space="preserve">pdxh · s091 · /sessions · /model · /prompts · /trust</text>
+  <text x="24" y="88" class="mono" fill="#79c0ff" xml:space="preserve">› Fix engine port range validation in src/config.blood and run unit tests</text>
+  <text x="24" y="110" class="mono" fill="#6e7681" xml:space="preserve">- think · 0.8s · ~48 tok  ^O</text>
+  <text x="24" y="132" class="mono" fill="#6e7681" xml:space="preserve">  Checking port bounds 1..65535 and verifying zero-copy stamp before patching...</text>
+  <text x="24" y="154" class="mono" fill="#e6edf3" xml:space="preserve">• c1  fs_read src/config.blood · b3-ea8f163db38682925e4491c5</text>
+  <text x="24" y="176" class="mono" fill="#e3b341" xml:space="preserve">BLAKE3 b3-ea8f163db38682925e4491c5</text>
+  <text x="24" y="198" class="mono" fill="#e3b341" xml:space="preserve">--- src/config.blood</text>
+  <text x="24" y="220" class="mono" fill="#e3b341" xml:space="preserve">+++ src/config.blood</text>
+  <text x="24" y="242" class="mono" fill="#e3b341" xml:space="preserve">@@ -11,4 +11,5 @@</text>
+  <text x="24" y="264" class="mono" fill="#e3b341" xml:space="preserve"> pub fn engine_port(value: Option&lt;str&gt;) -&gt; u16 fails { Problem } {</text>
+  <rect x="18" y="271" width="924" height="20" rx="3" fill="#2d1619"/>
+  <text x="24" y="286" class="mono" fill="#ff7b72" xml:space="preserve">-12     let port = std.num.parse_u64(raw) ?? 0</text>
+  <rect x="18" y="293" width="924" height="20" rx="3" fill="#12261e"/>
+  <text x="24" y="308" class="mono" fill="#56d364" xml:space="preserve">+12     let trimmed = raw.trim()</text>
+  <rect x="18" y="315" width="924" height="20" rx="3" fill="#12261e"/>
+  <text x="24" y="330" class="mono" fill="#56d364" xml:space="preserve">+13     let port = std.num.parse_u64(trimmed) ?? 0</text>
+  <text x="24" y="352" class="mono" fill="#e3b341" xml:space="preserve">     if port == 0 || port &gt; 65535 || &quot;$port&quot; != trimmed { fail .Invalid }</text>
+  <text x="24" y="374" class="mono" fill="#8b949e" xml:space="preserve">After b3-9c41f7e2a0b8412d6f10e3a9 · existed=true  ·  &quot;fs_edit src/config.blood&quot;</text>
+  <text x="24" y="396" class="mono" fill="#e6edf3" xml:space="preserve">• c2  fs_edit src/config.blood · committed (WAL pre-image saved for /undo)</text>
+  <text x="24" y="418" class="mono" fill="#e6edf3" xml:space="preserve">• c3  shell_exec blood test --engine native · exit 0 · 137/137 passed</text>
+  <text x="24" y="440" class="mono" fill="#56d364" xml:space="preserve">• verify  Pass · verifier 127.0.0.1:18080 · 143 ms (tool-free receipts)</text>
+  <text x="24" y="462" class="mono" fill="#e6edf3" xml:space="preserve">Updated port trimming in src/config.blood; all 137 native tests pass.</text>
+  <rect x="18" y="496" width="924" height="30" rx="5" fill="#2b210e" stroke="#d29922" stroke-width="1"/>
+  <text x="28" y="516" class="bar" fill="#f2cc60" xml:space="preserve">Approve?  y once   s scope   n reject   N note   · 30s   (.pdxh/approve.sock ready)</text>
+  <rect x="18" y="538" width="924" height="32" rx="5" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="28" y="559" class="mono" fill="#79c0ff" xml:space="preserve">› ▏</text>
+  <text x="932" y="559" text-anchor="end" class="mono" fill="#6e7681">@ files · ^J newline · /prompts · /help</text>
+  <rect x="18" y="582" width="924" height="28" rx="5" fill="#e6edf3"/>
+  <text x="28" y="601" class="bar" fill="#0d1117" xml:space="preserve">local-coder:18080 chat/ovl:build</text>
+  <text x="932" y="601" text-anchor="end" class="bar" fill="#0d1117" xml:space="preserve">~1265/32768 3% (92% KV) Z0#ec9f9ee8 T1 OK3</text>
+</svg>

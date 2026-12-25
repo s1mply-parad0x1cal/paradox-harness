@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      BLOOD_VERSION: "0.0.22"
+      BLOOD_CPU: generic
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native toolchain prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld binutils
+
+      - name: Enable unprivileged user namespaces on Ubuntu 24.04
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if [ -e /proc/sys/kernel/unprivileged_userns_clone ]; then
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
+
+      - name: Cache Blood toolchain and package store
+        uses: actions/cache@v4
+        id: blood-cache
+        with:
+          path: |
+            .toolchain
+            .blood/cache
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('scripts/bootstrap-toolchain.sh', 'package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Bootstrap pinned Blood toolchain
+        run: |
+          if [ ! -x ".toolchain/blood" ] || ! .toolchain/blood --version | grep -q "${BLOOD_VERSION}"; then
+            ./scripts/bootstrap-toolchain.sh --version "${BLOOD_VERSION}"
+          fi
+          echo "$PWD/.toolchain" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=$(command -v clang)" >> "$GITHUB_ENV"
+          echo "XDG_CACHE_HOME=$PWD/.blood/cache" >> "$GITHUB_ENV"
+
+      - name: Fetch Blood dependencies
+        run: blood pkg fetch
+
+      - name: Type-check, build, test, and lint
+        run: |
+          BLOOD_CPU=generic blood check
+          BLOOD_CPU=generic blood build -o ./pdxh
+          blood test --engine native
+          blood lint src tests
+
+      - name: Smoke-test release packaging and installer
+        run: |
+          ./scripts/package-release.sh --version ci-smoke
+          ./scripts/install.sh --from-dist dist --prefix /tmp/pdxh-ci/bin
+          /tmp/pdxh-ci/bin/pdxh --version
+          /tmp/pdxh-ci/bin/pdxh doctor
+          test -f /tmp/pdxh-ci/share/pdxh/templates/prompts/review.md
+          test -f /tmp/pdxh-ci/share/pdxh/templates/prompts/commit-msg.md
+          test -f /tmp/pdxh-ci/share/pdxh/templates/prompts/audit.md
+          rm -rf dist /tmp/pdxh-ci

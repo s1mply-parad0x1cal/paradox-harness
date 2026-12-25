@@ -1,0 +1,80 @@
+name: Bug Report
+description: Report a bug in pdxh (sandbox, VFS, TUI, config/trust gate, or streaming transport)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please strip any credentials, tokens, or private repository paths before submitting.
+        For security vulnerabilities, follow `SECURITY.md` instead of opening a public issue.
+
+  - type: input
+    id: version
+    attributes:
+      label: pdxh version
+      description: Output of `pdxh --version` (or commit SHA if built from source)
+      placeholder: "pdxh 0.9.1 (Blood 0.0.22)"
+    validations:
+      required: true
+
+  - type: input
+    id: os_kernel
+    attributes:
+      label: Linux distribution and kernel
+      description: Output of `uname -sr` and distro name/version
+      placeholder: "Arch Linux / Ubuntu 24.04 — Linux 6.12.x"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: inference_server
+    attributes:
+      label: Local inference server
+      options:
+        - paradox-engine
+        - llama-server / llama-swap
+        - vLLM
+        - SGLang
+        - Ollama
+        - Offline / replay only
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Execution mode
+      options:
+        - chat (TUI)
+        - chat (--plain)
+        - run
+        - headless
+        - read
+        - dry
+        - socket
+        - host
+        - replay
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`./pdxh doctor --json` output"
+      description: Paste sanitized JSON output from `./pdxh doctor --json`
+      render: json
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps and optional `./pdxh replay` fixture
+      description: Exact command, config/env flags, expected vs actual behavior, and minimal sanitized SSE replay fixture if applicable.
+      placeholder: |
+        1. Run `...`
+        2. Observe `...`
+    validations:
+      required: true
