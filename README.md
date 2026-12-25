@@ -68,13 +68,21 @@ With redirected input or output, bare `pdxh` prints the banner and exits.
 
 Start a local worker or router separately. The router port defaults to
 18080. Set `PDXH_ENGINE_PORT` to a direct worker's decimal port for both
-the agent and verifier. An invalid override stops the run. Use an exact
-model ID from that listener's `/v1/models` response. GPU selection belongs
-to the worker. Verify its placement before using these inference examples.
+the agent and verifier. To route `/verify` and `harness_ctl(verify_subagent)`
+to a separate worker without evicting the primary model's KV cache slot, set
+`PDXH_VERIFIER_PORT` (`1..65535`) and optional `PDXH_VERIFIER_MODEL` (exact
+model ID on that listener); invalid overrides fail closed at startup and in
+`pdxh doctor`. Use an exact model ID from that listener's `/v1/models`
+response. GPU selection belongs to the worker. Verify its placement before
+using these inference examples.
 
 ```sh
 ./pdxh read Qwen3.5-9B-pdx "Find the permission model and summarize its checks."
 ./pdxh chat Qwen3.5-9B-pdx
+./pdxh -c                                  # Continue most recent workspace chat
+./pdxh chat -c Qwen3.5-9B-pdx              # Continue most recent chat with model override
+./pdxh -r [SESSION_PREFIX]                 # Interactive session picker (or prefix resume / --plain table)
+./pdxh export [SESSION] --format md|jsonl  # Atomic 0600 transcript & telemetry export
 ./pdxh --plain chat Qwen3.5-9B-pdx "Inspect the failing test and propose a fix."
 ./pdxh dry Qwen3.5-9B-pdx "Stage a fix for the typo in README.md."
 ```
@@ -150,21 +158,24 @@ still works. An unanswered prompt rejects after 30 seconds.
 
 | Command | Action |
 | --- | --- |
-| `/sessions`, `/history` or `/resume` | Browse and filter saved conversations in this workspace |
-| `/resume ID` | Continue a saved chat by its exact session ID |
-| `/rename [title]` | Rename the current saved chat. Omit the title to open the editor |
+| `/sessions`, `/history` or `/resume [prefix]` | Browse and filter saved conversations or resume by unique session ID prefix |
+| `/rename [title]` or `/title <text>` | Override the auto-derived 64-character session title |
 | `/fork [title]` | Start an independent branch at the current checkpoint |
-| `/export [md\|json]` | Save a private transcript, Markdown by default |
+| `/rewind <turn> [--note "..."]` | Reverse post-`<turn>` committed WAL edits, fork at `<turn>`, and append a scrubbed Zone 1 rewind summary |
+| `/export [md\|jsonl\|json] [path]` | Atomically write (`0600`) a scrubbed Markdown report or NDJSON event log with diffs, stamps and telemetry |
 | `/delete` | Confirm deletion of the active chat, then start an empty chat |
 | `/new` | Start an empty chat with the same model and a newly assembled prefix |
-| `/model` | Reopen the picker and change the workspace default. Esc returns to the current session |
+| `/model [id\|list]` | Open the picker (or list advertised context windows in `--plain`), or switch models live in-session while keeping Zone 0 byte-identical |
+| `!!<command>` | Run `<command>` immediately inside `__sandbox_init` and show exit code, elapsed ms and scrubbed output without touching `messages` or KV cache |
+| `!<command>` | Run `<command>` inside `__sandbox_init`, scrub/truncate via `post_execute`, record an operator receipt, and stage for the next user prompt |
+| `/pending [clear]` | Inspect or clear staged `!<command>` blocks (`[+N staged !cmd]` appears in the status bar while staged) |
 | `/undo [turn]` | Reverse the specified turn or the current turn after checking the committed bytes |
 | `/diff` | Show net committed changes and, in dry mode, a separate staged diff. Approve or reject only the staged edits |
 | `/discard` | Drop remaining dry-mode edits without changing already published files |
 | `/tier read\|dry\|chat\|host` | Change permissions and clear remembered approvals. Host auto-approves writes and sandboxed commands |
 | `/think on\|off\|verifier` | Request reasoning for all calls, no calls or just the verifier |
 | `/skill NAME` | Append a discovered skill body without rebuilding the prefix |
-| `/verify [TASK]` | Send one isolated tool-free request with scrubbed evidence and display Pass or Hold |
+| `/verify [TASK]` | Send one isolated tool-free request via `PDXH_VERIFIER_PORT`/`PDXH_VERIFIER_MODEL` without overwriting the primary `u.prompt` anchor |
 | `/context` | Inspect the prompt estimate by category, the reserve and total savings |
 | `/context history` | List compaction checkpoints and the first changed message |
 | `/compact preview` | List eligible tool results and estimated savings without applying changes |
@@ -255,10 +266,31 @@ line-oriented sessions stay out of the picker. Existing ledgers are
 upgraded on open. Older receipt-only sessions retain their undo data.
 
 ```sh
-./pdxh sessions           # List recent sessions without terminal controls
-./pdxh resume             # Open the history picker without model discovery
-./pdxh resume SESSION_ID  # Open one saved chat directly
+./pdxh -c                                        # Continue most recent non-archived chat
+./pdxh chat -c [MODEL]                           # Continue most recent chat (with optional model override)
+./pdxh -r [SESSION_PREFIX]                       # Open TUI selector on TTY, or --plain table / prefix resume
+./pdxh sessions                                  # List recent sessions, parent fork tags, token estimates and titles
+./pdxh resume [SESSION_PREFIX]                   # Open history picker or one saved chat in a terminal
+./pdxh export [SESSION] [--format md|jsonl] [--out PATH]
 ```
+
+First prompts automatically derive a scrubbed, ANSI-stripped single-line
+title of up to 64 characters (overridable via `/title <text>` or `/rename`).
+Existing `v0.5.2`–`v0.7.0` SQLite ledgers upgrade additively inside an atomic
+`BEGIN IMMEDIATE` transaction on open.
+
+`/rewind <turn> [--note "..."]` validates the full reverse chain of committed
+file edits in turns `> <turn>` against current disk bytes before touching any
+file. If an external edit altered a post-`<turn>` target, rewind aborts
+without mutating disk or branching. Otherwise it reverses those mutations via
+the WAL undo engine, creates a verified fork anchored at `<turn>`, and appends
+a deterministic Zone 1 `[rewind summary from turns M..N]` listing reverted
+paths, failed/rejected calls and any scrubbed `--note`.
+
+Exports default to `.pdxh/exports/<session>.<ext>` (`0600`, atomic create-only
+publication) in Markdown (`md`) or NDJSON (`jsonl`), including session/fork
+metadata, scrubbed messages, unified edit diffs, BLAKE3 receipt stamps,
+compaction/rewind markers, and primary + split-verifier token/latency stats.
 
 The picker shows up to 500 conversations, newest first, with UTC time,
 turn count and a title from the first prompt. Type to filter by title,

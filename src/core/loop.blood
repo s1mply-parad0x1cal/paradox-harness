@@ -63,7 +63,9 @@ pub fn exchange(mut run: Run, model: str) -> Option<str>
     let body = request(run.context, model)
     if body.is_empty() { fail engine.Error.Limit }
     let reply = engine.EngineTransport.chat(body)?
+    let prev_verifier = run.context.metrics.verifier.clone()
     run.context.metrics = reply.metrics.clone()
+    run.context.metrics.verifier = move prev_verifier
     run.context.metrics.messages = run.context.messages.len()
     run.context.metrics.reductions = run.context.reductions.len()
     run.context.metrics.policy = run.context.thinking.clone()

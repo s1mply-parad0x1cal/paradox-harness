@@ -10,43 +10,234 @@ priv struct Transcript {
     messages: Vec<TranscriptLine> = [],
 }
 
+@derive(std.Json)
+priv struct ExportSessionEvent {
+    r#type: str, session: str, parent_session: str, fork_turn: i64,
+    title: str, model: str, port: u16, turn: i64, interrupted: bool,
+    estimated_tokens: u64, context_limit: u64,
+}
+
+@derive(std.Json)
+priv struct ExportMessageEvent {
+    r#type: str, index: u64, role: str, marker: str, content: str,
+}
+
+@derive(std.Json)
+priv struct ExportReceiptEvent {
+    r#type: str, turn: i64, call_id: str, tool: str, target: str,
+    status: i64, stamp: str, diff: str,
+}
+
+@derive(std.Json)
+priv struct ExportCompactionEvent {
+    r#type: str, turn: i64, mode: str, omitted: u64, before: u64, after: u64,
+}
+
+@derive(std.Json)
+priv struct ExportMetricsEvent {
+    r#type: str, prompt_tokens: Option<u64>, generated_tokens: Option<u64>,
+    cached_tokens: Option<u64>, reasoning_tokens: Option<u64>,
+    first_ms: u64, elapsed_ms: u64,
+    verifier_model: str, verifier_port: u16, verifier_verdict: str, verifier_ms: u64,
+}
+
 priv fn export_text(text: str) -> str {
     let clean = scrub(terminal.sanitize(text))
     if clean.ends_with("\n") { return clean[0..clean.len()-1].clone() }
     move clean
 }
 
-priv fn transcript(data: ChatSnapshot, format: str) -> str fails { Problem, std.json.Bad } {
+priv fn receipt_stamp(output: str) -> str {
+    if output.starts_with("stamp: ") {
+        let nl = output.find_from("\n", 7) ?? output.len()
+        return export_text(output[7..nl])
+    }
+    ""
+}
+
+priv fn blob_diff(blobs: Vec<ledger.TurnBlob>, turn: i64, call_id: str, path: str) -> (str, str) {
+    for b in blobs {
+        if b.turn == turn && b.call_id == call_id && b.path == path {
+            let before = scrub(terminal.sanitize(std.text.from_utf8_slice(b.original) ?? ""))
+            let after = scrub(terminal.sanitize(std.text.from_utf8_slice(b.expected) ?? ""))
+            let src = if b.existed { export_text(b.path) } else { "/dev/null" }
+            let dst = export_text(b.path)
+            let unified = diff.format_unified(before, after, src, dst, 3).to_str() ?? ""
+            return ("b3-${ledger.digest(b.expected)[0..16]}", export_text(unified))
+        }
+    }
+    ("", "")
+}
+
+priv fn format_transcript_with(data: ChatSnapshot, format: str, receipts: Vec<gate.ToolReceipt>, blobs: Vec<ledger.TurnBlob>)
+    -> str fails { Problem, std.json.Bad } {
     let doc = Transcript { session: export_text(data.session), title: export_text(data.title),
         model: export_text(data.model), turn: data.turn, interrupted: data.interrupted }
-    for entry in data.context.messages {
+    let raw_messages: Vec<(u64, str, str)> = []
+    for idx in 0..data.context.messages.len() {
+        let entry = data.context.messages[idx]
         let msg = std.json.Cursor.new(entry)
         let role = msg.str_or("role", "")?
         if role != "user" && role != "assistant" && role != "tool" { continue }
         let content = export_text(msg.str_or("content", "")?)
-        if !content.is_empty() { doc.messages.push(TranscriptLine { role: move role, content: move content }) }
+        if !content.is_empty() {
+            raw_messages.push((idx, role.clone(), content.clone()))
+            doc.messages.push(TranscriptLine { role: move role, content: move content })
+        }
     }
     if format == "json" { return std.json.encode(doc) }
+    if format == "jsonl" {
+        let lines: Vec<str> = []
+        lines.push(std.json.encode(ExportSessionEvent {
+            r#type: "session", session: doc.session.clone(),
+            parent_session: export_text(data.parent_session), fork_turn: data.fork_turn,
+            title: doc.title.clone(), model: doc.model.clone(), port: data.port,
+            turn: doc.turn, interrupted: doc.interrupted,
+            estimated_tokens: estimate(data.context), context_limit: data.context.limit,
+        }))
+        for (idx, role, content) in raw_messages {
+            let marker = if content.starts_with("[rewind summary from turns ") { "rewind" }
+                else if content.starts_with("[staged operator shell checks]") { "operator_shell" }
+                else if content == "[pruned]" { "compacted" } else { "" }
+            lines.push(std.json.encode(ExportMessageEvent {
+                r#type: "message", index: idx, role: role.clone(), marker, content: content.clone(),
+            }))
+        }
+        for r in receipts {
+            let (bstamp, bdiff) = blob_diff(blobs, r.turn, r.call_id, r.target)
+            let ostamp = receipt_stamp(r.output)
+            let st = if !ostamp.is_empty() { ostamp } else { bstamp }
+            lines.push(std.json.encode(ExportReceiptEvent {
+                r#type: "receipt", turn: r.turn, call_id: export_text(r.call_id),
+                tool: export_text(r.tool), target: export_text(r.target),
+                status: r.status, stamp: st, diff: bdiff,
+            }))
+        }
+        for cut in data.context.reductions {
+            lines.push(std.json.encode(ExportCompactionEvent {
+                r#type: "compaction", turn: cut.turn, mode: export_text(cut.mode),
+                omitted: cut.omitted.len(), before: cut.before, after: cut.after,
+            }))
+        }
+        let m = data.context.metrics
+        let (pt, gt, ct, rt): (Option<u64>, Option<u64>, Option<u64>, Option<u64>) = if m.usage is .Some(u) {
+            (.Some(u.prompt), .Some(u.generated), u.cached, u.reasoning)
+        } else { (.None, .None, .None, .None) }
+        let (vm, vp, vv, vms) = if m.verifier is .Some(v) {
+            (export_text(v.model), v.port, export_text(v.verdict), v.elapsed_ns / 1000000)
+        } else { ("", 0u16, "", 0u64) }
+        lines.push(std.json.encode(ExportMetricsEvent {
+            r#type: "metrics", prompt_tokens: pt, generated_tokens: gt,
+            cached_tokens: ct, reasoning_tokens: rt,
+            first_ms: m.first_ns / 1000000, elapsed_ms: m.elapsed_ns / 1000000,
+            verifier_model: vm, verifier_port: vp, verifier_verdict: vv, verifier_ms: vms,
+        }))
+        return "${std.text.join(lines, "\n")}\n"
+    }
     if format != "md" { fail .Invalid }
     // Indent every untrusted line as literal Markdown, including the title.
     let state = if doc.interrupted { " (interrupted)" } else { "" }
     let text = "# pdxh chat · turn ${doc.turn}$state\n\n"
     for line in [doc.title, doc.session, doc.model] { text.push("    ${line.replace("\n", "\n    ")}\n") }
+    if !data.parent_session.is_empty() {
+        let p = export_text(data.parent_session).replace("\n", " ")
+        text.push("    fork: $p @ T${data.fork_turn}\n")
+    }
     for item in doc.messages {
         text.push("\n## ${item.role}\n\n    ${item.content.replace("\n", "\n    ")}\n")
     }
+    if !receipts.is_empty() {
+        text.push("\n## receipts\n\n")
+        for r in receipts {
+            let (bstamp, bdiff) = blob_diff(blobs, r.turn, r.call_id, r.target)
+            let ostamp = receipt_stamp(r.output)
+            let st = if !ostamp.is_empty() { " · $ostamp" } else if !bstamp.is_empty() { " · $bstamp" } else { "" }
+            let hdr = "T${r.turn} ${export_text(r.call_id)} ${export_text(r.tool)} ${export_text(r.target)} · status ${r.status}$st"
+            text.push("    ${hdr.replace("\n", " ")}\n")
+            if !bdiff.is_empty() {
+                text.push("    ${bdiff.replace("\n", "\n    ")}\n")
+            }
+        }
+    }
+    if !data.context.reductions.is_empty() {
+        text.push("\n## compactions\n\n")
+        for cut in data.context.reductions {
+            let line = "T${cut.turn} ${export_text(cut.mode)} · omitted ${cut.omitted.len()} · ~${cut.before} -> ${cut.after}"
+            text.push("    ${line.replace("\n", " ")}\n")
+        }
+    }
+    let m = data.context.metrics
+    if m.usage.is_some() || m.elapsed_ns > 0 || m.verifier.is_some() {
+        let stat_block = export_text(engine.stats(m))
+        text.push("\n## telemetry\n\n    ${stat_block.replace("\n", "\n    ")}\n")
+    }
     move text
+}
+
+priv fn transcript(data: ChatSnapshot, format: str) -> str fails { Problem, std.json.Bad } {
+    format_transcript_with(data, format, [], [])?
+}
+
+pub fn transcript_from_db(data: ChatSnapshot, format: str) -> str
+    needs { sql.Db } fails { Problem, std.json.Bad, sql.Error } {
+    let receipts = ledger.session_receipts(data.session)?
+    let blobs = ledger.session_blobs(data.session)?
+    format_transcript_with(data, format, receipts, blobs)?
+}
+
+priv fn ensure_export_dirs() needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    for dir in [".pdxh", ".pdxh/stage", ".pdxh/exports"] {
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 448)? }
+        let info = std.sys.Fs.lstat(dir)?
+        if info.kind != .Dir || (info.mode & 63) != 0 { fail .Outside }
+    }
+}
+
+priv fn valid_export_target(path: str) -> bool {
+    if path.starts_with(".pdxh/exports/") {
+        let leaf = path[14..path.len()]
+        return relative(leaf) && !leaf.contains("/")
+    }
+    relative(path)
+}
+
+pub fn export_session(data: ChatSnapshot, format: str, out_path: str) -> str
+    needs { sql.Db, std.sys.Fs, std.sys.Clock }
+    fails { Problem, std.json.Bad, std.sys.IoError, sql.Error } {
+    if format != "md" && format != "jsonl" && format != "json" { fail .Invalid }
+    let body = transcript_from_db(data, format)?
+    ensure_export_dirs()?
+    let path = if out_path.is_empty() {
+        let safe_id = if valid_id(data.session) { data.session.clone() }
+            else { ledger.digest(std.bytes.of_str(data.session))[0..12].clone() }
+        let primary = ".pdxh/exports/$safe_id.$format"
+        if !std.sys.Fs.exists(primary)? { primary }
+        else { ".pdxh/exports/$safe_id-${std.sys.Clock.wall().ns}.$format" }
+    } else {
+        if !valid_export_target(out_path) { fail .Outside }
+        if std.sys.Fs.exists(out_path)? { fail .Conflict }
+        if !out_path.starts_with(".pdxh/exports/") {
+            if (try std.path.parent(out_path)) is .Ok(parent) {
+                if !parent.is_empty() && parent != "." && !std.sys.Fs.exists(parent)? {
+                    fail .Missing
+                }
+            }
+        }
+        out_path.clone()
+    }
+    std.sys.write_text(path, body)?
+    move path
 }
 
 priv fn export_chat(data: ChatSnapshot, format: str) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { Problem, std.json.Bad, std.sys.IoError } {
     let body = transcript(data, format)?
-    let dir = ".pdxh/exports"
-    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 448)? }
-    let info = std.sys.Fs.lstat(dir)?
-    if info.kind != .Dir || (info.mode & 63) != 0 { fail .Outside }
-    let tag = ledger.digest(std.bytes.of_str(data.session))
-    let path = "$dir/${tag[0..12]}-${std.sys.Clock.wall().ns}.$format"
+    ensure_export_dirs()?
+    let safe_id = if valid_id(data.session) { data.session.clone() }
+        else { ledger.digest(std.bytes.of_str(data.session))[0..12].clone() }
+    let primary = ".pdxh/exports/$safe_id.$format"
+    let path = if !std.sys.Fs.exists(primary)? { primary }
+        else { ".pdxh/exports/$safe_id-${std.sys.Clock.wall().ns}.$format" }
     if std.sys.Fs.exists(path)? { fail .Conflict }
     std.sys.write_text(path, body)?
     move path

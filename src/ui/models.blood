@@ -7,7 +7,7 @@ pub struct ModelMenu {
     active: bool = false, switching: bool = false, ports: Vec<u16> = [],
     history: bool = false, sessions: Vec<ChatSummary> = [],
     notice: str = "", question: str = "",
-    items: Vec<Model> = [], saved: Option<Model> = .None, available: bool = false,
+    items: Vec<Model> = [], capacities: Vec<u64> = [], saved: Option<Model> = .None, available: bool = false,
     filter: tui.TextInputState = tui.TextInputState.single_line(),
     visible: Vec<u64> = [], cursor: u64 = 0, result: Selection = .Waiting,
 }
@@ -126,7 +126,8 @@ priv fn menu_frame(menu: ModelMenu, width: u64, height: u64) -> str {
         } else {
             let item = menu.items[k]
             let marker = if menu.saved == .Some(item.clone()) { "★" } else { " " }
-            "$prefix $marker :${item.port}  ${item.id}"
+            let cap = if k < menu.capacities.len() && menu.capacities[k] > 0 { "  ${format_capacity(menu.capacities[k])}" } else { "" }
+            "$prefix $marker :${item.port}  ${item.id}$cap"
         }
         if i == menu.cursor { out.push("\x1b[7;96m") }
         out.push(ui.tokens.fit(terminal.sanitize_visible(line), width, if menu.history { .Right } else { .Middle }))
@@ -135,7 +136,9 @@ priv fn menu_frame(menu: ModelMenu, width: u64, height: u64) -> str {
     if detail {
         let row = menu.sessions[menu.visible[menu.cursor]]
         let state = if row.interrupted { " · interrupted" } else { "" }
-        let info = terminal.sanitize_visible("${row.session}  ${row.model}:${row.port}$state")
+        let fork = if !row.parent_session.is_empty() { " · fork ${row.parent_session}@T${row.fork_turn}" } else { "" }
+        let tok = if row.last_tokens > 0 { " · ~${row.last_tokens}t" } else { "" }
+        let info = terminal.sanitize_visible("${row.session}  ${row.model}:${row.port}$tok$fork$state")
         out.push("\x1b[96m${ui.tokens.fit(info, width, .Right)}\x1b[0m\r\n")
     }
     if menu.visible.is_empty() && space > 0 {

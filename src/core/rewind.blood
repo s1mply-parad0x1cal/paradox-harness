@@ -1,0 +1,182 @@
+namespace pdxh
+
+priv struct RewindStep {
+    turn: i64, image: ledger.Image,
+}
+
+pub fn parse_rewind_args(arg: str) -> (i64, str) fails { Problem } {
+    let trimmed = arg.trim()
+    if trimmed.is_empty() { fail .Invalid }
+    let sp = trimmed.find_from(" ", 0) ?? trimmed.len()
+    let turn_raw = trimmed[0..sp].trim()
+    let turn = std.num.parse_i64(turn_raw) ?? 0
+    if turn <= 0 || "$turn" != turn_raw { fail .Invalid }
+    let rest = trimmed[sp..trimmed.len()].trim()
+    if rest.is_empty() { return (turn, "") }
+    if !rest.starts_with("--note") { fail .Invalid }
+    let after = rest[6..rest.len()]
+    if !after.starts_with(" ") && !after.starts_with("=") { fail .Invalid }
+    let raw_note = after[1..after.len()].trim()
+    if raw_note.is_empty() || raw_note.len() > 1024 { fail .Invalid }
+    let note = if raw_note.starts_with("\"") {
+        if raw_note.len() < 2 || !raw_note.ends_with("\"") { fail .Invalid }
+        let inner = raw_note[1..raw_note.len()-1]
+        let out = ""
+        let escaped = false
+        for i in 0..inner.len() {
+            let b = inner.byte(i)
+            if escaped {
+                if b == 34 || b == 92 { out.push(inner[i..i+1]) }
+                else if b == 110 { out.push(" ") }
+                else { out.push(inner[i..i+1]) }
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                fail .Invalid
+            } else {
+                out.push(inner[i..i+1])
+            }
+        }
+        if escaped { fail .Invalid }
+        move out
+    } else {
+        raw_note.clone()
+    }
+    if note.contains("\0") { fail .Invalid }
+    let clean = terminal.sanitize_visible(scrub(note)).trim().replace("\n", " ").replace("\r", " ")
+    (turn, move clean)
+}
+
+priv fn build_rewind_summary(session: str, from_turn: i64, to_turn: i64, reverted_paths: Vec<str>, note: str) -> str
+    needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<gate.ToolReceipt>(
+        "SELECT * FROM tool_receipts WHERE session=? AND turn>=? AND turn<=? ORDER BY turn ASC, rowid ASC",
+        [sql.text(session), sql.int(from_turn), sql.int(to_turn)])?
+    let paths: Vec<str> = reverted_paths.clone()
+    let failures: Vec<str> = []
+    for row in rows {
+        if (row.tool == "fs_edit" || row.tool == "fs_write") && (row.status == 0 || row.status == 101) {
+            let p = terminal.sanitize_visible(scrub(row.target).trim())
+            if !p.is_empty() && !paths.contains(p) { paths.push(move p) }
+        } else if row.status != 0 && row.status != 100 && row.status != 101 {
+            let tgt = terminal.sanitize_visible(scrub(row.target).trim())
+            let cid = terminal.sanitize_visible(row.call_id)
+            let entry = if tgt.is_empty() { "T${row.turn} [$cid] ${row.tool} (status ${row.status})" }
+                else { "T${row.turn} [$cid] ${row.tool} $tgt (status ${row.status})" }
+            if failures.len() < 12 && !failures.contains(entry) { failures.push(move entry) }
+        }
+    }
+    let summary = "[rewind summary from turns $from_turn..$to_turn]\n"
+    if paths.is_empty() { summary.push("reverted paths: none\n") }
+    else { summary.push("reverted paths: ${std.text.join(paths, ", ")}\n") }
+    if failures.is_empty() { summary.push("failed/rejected calls: none") }
+    else { summary.push("failed/rejected calls: ${std.text.join(failures, "; ")}") }
+    if !note.is_empty() { summary.push("\nnote: $note") }
+    move summary
+}
+
+priv fn next_fork_id() -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let base = std.sys.Clock.wall().ns
+    for offset in 0i64..16i64 {
+        let candidate = "s${base + offset}"
+        if sql.scalar<i64>("SELECT count(*) FROM sessions WHERE session=?", [sql.text(candidate)])? == 0 {
+            return move candidate
+        }
+    }
+    "s$base-r"
+}
+
+pub fn rewind_session(mut run: Run, target: Model, target_turn: i64, note: str) -> str
+    needs { Changes, sql.Db, std.sys.Fs, std.sys.Clock }
+    fails { Problem, sql.Error, std.sys.IoError } {
+    if run.dry || run.tier == .Tier1_ReadOnly { fail .Denied }
+    if !run.fs.changed.is_empty() || ledger.unresolved()?.is_some() { fail .Conflict }
+    if target_turn < 1 || target_turn >= run.turn { fail .Invalid }
+    if target_turn.to_u64() >= run.prompts.len() { fail .Invalid }
+
+    // 1. Collect all remaining committed mutations in turns > target_turn in reverse commit order.
+    let chain: Vec<RewindStep> = []
+    let span = (run.turn - target_turn).to_u64()
+    for step in 0..span {
+        let t = run.turn - step.to_i64()
+        for row in ledger.committed(run.session, t)? {
+            chain.push(RewindStep { turn: t, image: row.clone() })
+        }
+    }
+
+    // 2. Validate the entire multi-turn reverse chain against live disk bytes BEFORE mutating disk or branching.
+    for i in 0..chain.len() {
+        let row = chain[i].image
+        let later = for k in 0..i {
+            let j = i - 1 - k
+            if chain[j].image.path == row.path {
+                if !chain[j].image.existed || chain[j].image.original != row.expected { fail .Conflict }
+                break true
+            }
+        } else { false }
+        if !later && (!inspect(row.path)? || std.sys.Fs.read(row.path)? != row.expected) {
+            fail .Stale
+        }
+    }
+
+    // 3. Gather rewind telemetry before reversal, then reverse committed mutations via WAL engine.
+    let reverted_paths: Vec<str> = []
+    for item in chain {
+        if !reverted_paths.contains(item.image.path) { reverted_paths.push(item.image.path.clone()) }
+    }
+    let summary_text = build_rewind_summary(run.session, target_turn + 1, run.turn, reverted_paths, note)?
+    for item in chain {
+        commit_image(run.session, item.turn, item.image, true)?
+    }
+
+    // 4. Slice trajectory back to target_turn (excluding any staged !cmd attachments on turn target_turn + 1).
+    let cut = run.prompts[target_turn.to_u64()]
+    let prev_prompt = run.prompts[(target_turn - 1).to_u64()]
+    while cut > prev_prompt + 1 {
+        let m = std.json.Cursor.new(run.context.messages[cut - 1])
+        let role = m.str_or("role", "") ?? ""
+        let text = m.str_or("content", "") ?? ""
+        if role == "user" && text.starts_with("[staged operator shell checks]\n") { cut -= 1 }
+        else { break }
+    }
+
+    let child_ctx = run.context.clone()
+    child_ctx.messages.truncate(cut)
+    let kept_reductions: Vec<Reduction> = []
+    for red in run.context.reductions {
+        if red.turn <= target_turn {
+            let ok = for om in red.omitted {
+                if om.index >= cut { break false }
+            } else { true }
+            if ok { kept_reductions.push(red.clone()) }
+        }
+    }
+    child_ctx.reductions = move kept_reductions
+    let prev_ver = child_ctx.metrics.verifier.clone()
+    child_ctx.metrics = engine.Metrics { verifier: move prev_ver }
+    child_ctx.messages.push(message("user", summary_text))
+
+    let child_prompts: Vec<u64> = []
+    for idx in 0..target_turn.to_u64() { child_prompts.push(run.prompts[idx]) }
+
+    let child_id = next_fork_id()?
+    let base_title = if run.title.is_empty() { "session" } else { run.title.clone() }
+    let child_title = derive_session_title("Rewind T$target_turn · $base_title")
+    let snap = ChatSnapshot {
+        version: 2, session: child_id.clone(), model: target.id.clone(), port: target.port,
+        turn: target_turn, title: move child_title, context: move child_ctx, prompts: move child_prompts,
+        read_only: false, dry: false, staged: false, interrupted: false,
+        mutation: 0, parent_session: run.session.clone(), fork_turn: target_turn,
+    }
+    let write = ledger.snapshot_write_meta(snap, estimate(snap.context).to_i64())
+    let parent_id = run.session.clone()
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"INSERT INTO sessions(session) VALUES(${child_id})")?
+        let _ = tx.exec(sql"INSERT INTO turns(session,turn) SELECT ${child_id},turn FROM turns WHERE session=${parent_id} AND turn>0 AND turn<=${target_turn}")?
+        let _ = tx.exec(write)?
+    })?
+    let _ = ledger.verified(child_id)?
+    run.escapes.clear()
+    move child_id
+}

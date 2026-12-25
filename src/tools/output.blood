@@ -57,7 +57,7 @@ pub fn post_execute(mut r: gate.ToolReceipt, raw: str, estimate: u64, limit: u64
     r.output.push(rules)
     if spill && (raw.len() > budget || clean.len() > budget) {
         if !valid_id(r.call_id) { fail .Invalid }
-        for dir in [".pdxh", ".pdxh/scratch"] {
+        for dir in [".pdxh", ".pdxh/stage", ".pdxh/scratch"] {
             if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 448)? }
             if std.sys.Fs.lstat(dir)?.kind != .Dir { fail .Outside }
         }

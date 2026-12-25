@@ -16,6 +16,8 @@ pub service Console {
     fn confirm(text: str)
     fn decision() -> Option<gate.Reply>
     fn policy(value: str) -> str
+    fn retarget(model: str, port: u16, limit: u64)
+    fn staged(count: u64)
 }
 
 priv fn tick(mut p: Panel, mut host: terminal.Host, fd: i32, writing: bool, delay: i32) -> bool
@@ -99,6 +101,8 @@ pub layer Dashboard(initial: Panel): Console needs {
     fn confirm(text: str) { screen_confirm(screen, text) }
     fn decision() -> Option<gate.Reply> { screen_decision(screen) }
     fn policy(value: str) -> str { screen_policy(screen, value) }
+    fn retarget(model: str, port: u16, limit: u64) { screen_retarget(screen, model, port, limit) }
+    fn staged(count: u64) { screen_staged(screen, count) }
 }
 
 priv fn screen_pump(screen: std.sync.Mutex<Screen>, fd: i32, writing: bool, delay: i32) -> bool needs { std.sys.Clock, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, SandboxSys } {
@@ -193,6 +197,22 @@ priv fn screen_policy(screen: std.sync.Mutex<Screen>, value: str) -> str {
     screen.with { mut pane =>
         if !value.is_empty() { pane.thinking = value.clone() }
         pane.thinking.clone()
+    }
+}
+
+priv fn screen_retarget(screen: std.sync.Mutex<Screen>, model: str, port: u16, limit: u64) {
+    screen.with { mut pane =>
+        pane.panel.model = model.clone()
+        pane.panel.port = port
+        pane.panel.limit = limit
+        pane.panel.dirty = true
+    }
+}
+
+priv fn screen_staged(screen: std.sync.Mutex<Screen>, count: u64) {
+    screen.with { mut pane =>
+        pane.panel.staged_cmds = count
+        pane.panel.dirty = true
     }
 }
 

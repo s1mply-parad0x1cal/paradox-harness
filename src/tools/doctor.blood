@@ -115,6 +115,37 @@ priv fn probe_engine(opts: DoctorOptions, mut checks: Vec<DoctorCheck>)
         let status = if opts.require_engine { "FAIL" } else { "WARN" }
         checks.push(DoctorCheck { id: "engine.endpoint", status, detail: "127.0.0.1:$port/v1/models offline", hint: "start local paradox-engine worker or set PDXH_ENGINE_PORT" })
     }
+
+    let vcfg_res = try resolve_verifier(port, "primary")
+    let .Ok(vcfg) = vcfg_res else {
+        checks.push(DoctorCheck { id: "verifier.endpoint", status: "FAIL", detail: "invalid PDXH_VERIFIER_PORT or PDXH_VERIFIER_MODEL", hint: "set PDXH_VERIFIER_PORT in 1..65535 and a single-line PDXH_VERIFIER_MODEL" })
+        return
+    }
+    if vcfg.custom_port && vcfg.port != port {
+        let vreq = http.ClientRequest.get("http://127.0.0.1:${vcfg.port}/v1/models")
+        vreq.timeout = http.ClientTimeout { connect_ms: 80, headers_ms: 170, idle_ms: 150, total_ms: 240 }
+        let vonline: Option<Vec<Model>> = try {
+            let stream = http.HttpStream.open(vreq, config)?
+            defer http.HttpStream.close(move stream)
+            if stream.status() != 200 { fail Problem.Missing }
+            catalog(stream.read_all_text()?, vcfg.port)?
+        }
+        if vonline is .Some(models) {
+            if vcfg.custom_model {
+                let matched = for m in models { if m.id == vcfg.model { break true } } else { false }
+                if matched {
+                    checks.push(DoctorCheck { id: "verifier.endpoint", status: "PASS", detail: "127.0.0.1:${vcfg.port}/v1/models reachable (${vcfg.model} ready)" })
+                } else {
+                    checks.push(DoctorCheck { id: "verifier.endpoint", status: "WARN", detail: "127.0.0.1:${vcfg.port} reachable; ${vcfg.model} not listed", hint: "check PDXH_VERIFIER_MODEL against verifier /v1/models" })
+                }
+            } else {
+                checks.push(DoctorCheck { id: "verifier.endpoint", status: "PASS", detail: "127.0.0.1:${vcfg.port}/v1/models reachable (${models.len()} chat model(s))" })
+            }
+        } else {
+            let status = if opts.require_engine { "FAIL" } else { "WARN" }
+            checks.push(DoctorCheck { id: "verifier.endpoint", status, detail: "127.0.0.1:${vcfg.port}/v1/models offline", hint: "start split verifier worker or unset PDXH_VERIFIER_PORT" })
+        }
+    }
 }
 
 pub struct DoctorOptions {

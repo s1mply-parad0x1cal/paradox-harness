@@ -122,6 +122,8 @@ priv layer EvidenceVerifier: Verifier {
         assert !evidence.contains("not-for-verifier") && !evidence.contains("pruned")
         .Pass
     }
+    fn last_metrics() -> Option<engine.VerifierMetrics> { .None }
+    fn set_primary(port: u16, model: str) { let _ = port; let _ = model }
 }
 
 test "model verifier requires consent and durable successful current-turn evidence" {
@@ -137,7 +139,7 @@ test "model verifier requires consent and durable successful current-turn eviden
         let verified = execute(mut run, check)?
         assert verified.status == 0 && !verified.target.contains("hidden") && !verified.target.contains("spoof")
         let _ = execute(mut run, Call { tool: "fs_read", id: "missing", path: "no-file" })?
-        assert verify_receipts(run, "ignored")? is .Hold(_)
+        assert verify_receipts(mut run, "ignored")? is .Hold(_)
         check.id = "rejected"
         provide { gate.HeadlessFailClosedGate } {
             assert execute(mut run, check)?.output.contains("rejected")
@@ -151,7 +153,7 @@ test "model verifier requires consent and durable successful current-turn eviden
         let _ = execute(mut tight, Call { tool: "fs_read", path: "a", id: "ok" })?
         let expanding = ""
         for _ in 0..450 { expanding.push("sk-\n") }
-        match verify_receipts(tight, expanding)? {
+        match verify_receipts(mut tight, expanding)? {
             .Hold(reason) => assert reason.contains("verifier context budget"),
             .Pass => assert false,
         }

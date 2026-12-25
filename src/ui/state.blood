@@ -3,6 +3,7 @@ namespace pdxh
 pub struct Panel {
     model: str, port: u16, prefix: str, fs: str, worktree: bool = false,
     tier: str = "chat", turn: i64 = 0, receipts: i64 = 0, tokens: u64 = 0, limit: u64 = 32768,
+    staged_cmds: u64 = 0,
     editor: tui.TextInputState = tui.TextInputState.multiline(),
     history: Vec<str> = [], position: u64 = 0, draft: str = "", queue: Vec<str> = [],
     paths: Vec<str> = [], choices: Vec<str> = [], pick: u64 = 0, at: Option<u64> = .None,

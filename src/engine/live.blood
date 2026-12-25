@@ -35,6 +35,105 @@ pub layer SmokeApproval: gate.ApprovalGate {
     }
 }
 
+priv fn handle_plain_command(mut run: Run, mut active: Model, input: str) -> bool
+    needs { Changes, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
+        http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, std.json.Bad, Problem, sql.Error } {
+    if input.starts_with("!") {
+        let out = run_escape(mut run, input)?
+        std.sys.Stdio.write_out("$out\n")?
+        return true
+    }
+    if !input.starts_with("/") { return false }
+    let n = input.find_from(" ", 0) ?? input.len()
+    let cmd = input[0..n]
+    let arg = input[n..input.len()].trim()
+    if cmd == "/undo" {
+        if run.dry || run.tier == .Tier1_ReadOnly { fail .Denied }
+        let target_turn = if arg.is_empty() { run.turn } else {
+            let parsed = std.num.parse_i64(arg) ?? 0
+            if parsed < 1 || parsed > run.turn { fail .Invalid }
+            parsed
+        }
+        undo_turn(run.session, target_turn)?
+        std.sys.Stdio.write_out("undo: restored\n")?
+        run.context.messages.push(message("user", "Turn $target_turn was rolled back. Read fresh stamps before editing."))
+        if run.turn > 0 { ledger.checkpoint(run, active, false)? }
+        return true
+    }
+    if cmd == "/pending" {
+        std.sys.Stdio.write_out("${pending_command(mut run, arg)?}\n")?
+        return true
+    }
+    if cmd == "/model" {
+        if arg.is_empty() || arg == "list" {
+            std.sys.Stdio.write_out("${list_models_text(active)?}\n")?
+        } else {
+            let msg = switch_session_model(mut run, mut active, arg)?
+            std.sys.Stdio.write_out("${terminal.sanitize_visible(msg)}\n")?
+        }
+        return true
+    }
+    if cmd == "/title" || cmd == "/rename" {
+        if arg.is_empty() { fail .Invalid }
+        if run.turn == 0 {
+            run.title = ledger.clean_title(arg)?
+            std.sys.Stdio.write_out("Renamed · ${terminal.sanitize_visible(run.title)}\n")?
+        } else {
+            let updated = ledger.rename_chat(run.session, arg)?
+            run.title = updated.clone()
+            std.sys.Stdio.write_out("Renamed · ${terminal.sanitize_visible(updated)}\n")?
+        }
+        return true
+    }
+    if cmd == "/sessions" {
+        if !arg.is_empty() { fail .Invalid }
+        for row in ledger.history()? {
+            std.sys.Stdio.write_out("${summary_line(row)}\n")?
+        }
+        return true
+    }
+    if cmd == "/rewind" {
+        let (target_turn, note) = parse_rewind_args(arg)?
+        let child_id = rewind_session(mut run, active, target_turn, note)?
+        let saved = ledger.restore(child_id)?
+        run = Run {
+            session: saved.session.clone(), turn: saved.turn, title: saved.title.clone(),
+            prompts: saved.prompts.clone(), parent_session: saved.parent_session.clone(),
+            fork_turn: saved.fork_turn,
+            tier: if saved.read_only { gate.Tier.Tier1_ReadOnly } else { run.tier },
+            dry: run.dry || saved.dry, fs: overlay(), context: saved.context.clone(),
+            interrupted: saved.interrupted,
+        }
+        configure_budget(mut run.context)?
+        std.sys.Stdio.write_out("rewound: ${terminal.sanitize_visible(run.session)} · turn ${run.turn}\n")?
+        return true
+    }
+    if cmd == "/export" {
+        if run.turn == 0 { fail .Missing }
+        let sp = arg.find_from(" ", 0) ?? arg.len()
+        let fmt = if arg.is_empty() { "md" } else { arg[0..sp].trim() }
+        let out_path = if sp < arg.len() { arg[sp..arg.len()].trim() } else { "" }
+        let path = export_session(ledger.verified(run.session)?, fmt, out_path)?
+        std.sys.Stdio.write_out("Exported ${terminal.sanitize_visible(path)}\n")?
+        return true
+    }
+    if cmd == "/verify" {
+        let task = if arg.is_empty() { "Verify the most recent task against the tool evidence." } else { arg.clone() }
+        match record_operator_verify(mut run, task)? {
+            .Pass => std.sys.Stdio.write_out("Pass\n")?,
+            .Hold(reason) => std.sys.Stdio.write_out("Hold · ${terminal.sanitize_visible(reason)}\n")?,
+        }
+        return true
+    }
+    if cmd == "/stats" {
+        if !arg.is_empty() { fail .Invalid }
+        std.sys.Stdio.write_out("${terminal.sanitize(engine.stats(run.context.metrics))}\n")?
+        return true
+    }
+    false
+}
+
 pub fn live(model: str, prompt: str, mode: str)
     needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
         http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
@@ -46,19 +145,67 @@ pub fn live(model: str, prompt: str, mode: str)
     let run = Run { session: session.clone(), turn: 0, tier, dry: mode == "dry", smoke, fs: overlay(), context: freeze() }
     configure_budget(mut run.context)?
     let port = engine_port(std.sys.Env.var("PDXH_ENGINE_PORT"))?
-    std.sys.Stdio.eprintln("session ${terminal.sanitize_visible(session)}")
+    let active = Model { id: model.clone(), port }
+    live_session(mut run, mut active, prompt, mode)?
+}
+
+pub fn live_resumed(saved: ChatSnapshot, prompt: str)
+    needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
+        http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
+    let run = Run {
+        session: saved.session.clone(), turn: saved.turn, title: saved.title.clone(),
+        prompts: saved.prompts.clone(), parent_session: saved.parent_session.clone(),
+        fork_turn: saved.fork_turn,
+        tier: if saved.read_only { gate.Tier.Tier1_ReadOnly } else { gate.Tier.Tier2_WorkspaceWrite },
+        dry: saved.dry, fs: overlay(), context: saved.context.clone(), interrupted: saved.interrupted,
+    }
+    configure_budget(mut run.context)?
+    let active = Model { id: saved.model.clone(), port: saved.port }
+    live_session(mut run, mut active, prompt, "chat")?
+}
+
+priv fn live_session(mut run: Run, mut active: Model, prompt: str, mode: str)
+    needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
+        http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
+    let persist_chat = mode == "chat"
+    std.sys.Stdio.eprintln("session ${terminal.sanitize_visible(run.session)}")
     let input = prompt.clone()
     loop {
         if !input.is_empty() || mode != "chat" {
-            probe_budget(mut run, Model { id: model.clone(), port })
-            run.prompts.push(run.context.messages.len())
-            run.turn += 1
-            run.interrupted = true
-            ledger.begin(session, run.turn)?
-            run.context.messages.push(message("user", input))
-            run_turn(mut run, model, mode)?
-            run.interrupted = false
-            if mode != "chat" { return }
+            let handled = if mode == "chat" && (input.starts_with("!") || input.starts_with("/")) {
+                try { handle_plain_command(mut run, mut active, input)? } catch {
+                    Problem.Missing => { std.sys.Stdio.eprintln("No matching item"); true },
+                    Problem.Stale | Problem.Conflict => { std.sys.Stdio.eprintln("Workspace conflict"); true },
+                    Problem.Denied => { std.sys.Stdio.eprintln("Rejected"); true },
+                    Problem.Invalid => { std.sys.Stdio.eprintln("Invalid command"); true },
+                    _ => ?
+                }
+            } else { false }
+            if !handled {
+                probe_budget(mut run, active)
+                if !run.escapes.is_empty() {
+                    run.context.messages.push(message("user", format_staged_escapes(run.escapes)))
+                    run.escapes.clear()
+                }
+                run.prompts.push(run.context.messages.len())
+                run.context.messages.push(message("user", input))
+                run.turn += 1
+                run.interrupted = true
+                if run.turn == 1 && run.title.is_empty() {
+                    run.title = derive_session_title(input)
+                }
+                if persist_chat {
+                    ledger.checkpoint(run, active, true)?
+                } else {
+                    ledger.begin(run.session, run.turn)?
+                }
+                run_turn(mut run, active.id, mode)?
+                run.interrupted = false
+                if persist_chat { ledger.checkpoint(run, active, false)? }
+                if mode != "chat" { return }
+            }
         }
         loop {
             std.sys.Stdio.eprintln("pdxh> ")
@@ -72,23 +219,14 @@ pub fn live(model: str, prompt: str, mode: str)
             if buf.len() > 8192 { fail Problem.TooLarge }
             input = buf.to_str()?.trim()
             if input.is_empty() || input == "/quit" { return }
-            if input != "/undo" && !input.starts_with("/undo ") { break }
-            let arg = input[5..input.len()].trim()
-            let target_turn = if arg.is_empty() { run.turn } else {
-                let parsed = std.num.parse_i64(arg) ?? 0
-                if parsed < 1 || parsed > run.turn {
-                    std.sys.Stdio.eprintln("Invalid turn")
-                    continue
-                }
-                parsed
-            }
-            try { undo_turn(session, target_turn)? } catch {
-                Problem.Missing => { std.sys.Stdio.eprintln("No matching edit"); continue },
-                Problem.Stale | Problem.Conflict => { std.sys.Stdio.eprintln("Workspace conflict"); continue },
+            let done = try { handle_plain_command(mut run, mut active, input)? } catch {
+                Problem.Missing => { std.sys.Stdio.eprintln("No matching edit"); true },
+                Problem.Stale | Problem.Conflict => { std.sys.Stdio.eprintln("Workspace conflict"); true },
+                Problem.Denied => { std.sys.Stdio.eprintln("Rejected"); true },
+                Problem.Invalid => { std.sys.Stdio.eprintln("Invalid turn or command"); true },
                 _ => ?
             }
-            std.sys.Stdio.write_out("undo: restored\n")?
-            run.context.messages.push(message("user", "Turn $target_turn was rolled back. Read fresh stamps before editing."))
+            if !done { break }
         }
     }
 }
@@ -98,7 +236,7 @@ priv fn run_turn(mut run: Run, model: str, mode: str)
     fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
     let smoke = run.smoke
     let session = run.session.clone()
-    for i in 0..12 {
+    for _ in 0..12 {
         let _ = auto_compact(mut run)?
         if output_budget(run.context, estimate(run.context)) == 0 {
             std.sys.Stdio.eprintln("Context exhausted. Reduce input or start a new session.")

@@ -4,6 +4,7 @@ priv fn update_bar(run: Run) needs { Console, sql.Db } fails { sql.Error } {
     let tier = if run.dry { "dry" } else if run.tier == .Tier1_ReadOnly { "read" }
         else if run.tier == .Tier3_HostPrivileged { "host" } else { "chat" }
     let count = sql.scalar<i64>("SELECT count(*) FROM tool_receipts WHERE session=? AND status=0", [sql.text(run.session)])?
+    Console.staged(run.escapes.len())
     Console.status(tier, run.turn, estimate(run.context), run.context.limit, count)
 }
 
@@ -101,6 +102,8 @@ priv fn slash(mut run: Run, active_port: u16, input: str)
         }
     } else if cmd == "/compact" || cmd == "/context" || cmd == "/stats" || cmd == "/budget" {
         context_command(mut run, cmd, arg)?
+    } else if cmd == "/pending" {
+        Console.say(pending_command(mut run, arg)?)
     } else if cmd == "/cache" {
         if arg.is_empty() || arg == "status" { Console.say(cache_status_at(".")?) }
         else if arg == "clean" {
@@ -114,12 +117,12 @@ priv fn slash(mut run: Run, active_port: u16, input: str)
         Console.say(format_doctor(report).trim())
     } else if cmd == "/verify" {
         let task = if arg.is_empty() { "Verify the most recent task against the tool evidence." } else { arg.clone() }
-        match verify_receipts(run, task)? {
+        match record_operator_verify(mut run, task)? {
             .Pass => Console.say("Pass"),
             .Hold(reason) => Console.say("Hold · $reason"),
         }
     } else {
-        Console.say("/sessions   /resume [id]   /new   /model\n/rename [title]   /fork [title]   /export [md|json]   /delete\n/undo [turn]   /diff   /discard   /tier read|dry|chat|host   /think on|off|verifier\n/skill name   /verify [task]   /cache [status|clean]   /doctor   /clear   /quit\n/context [history]   /compact [preview]   /budget   /stats")
+        Console.say("/sessions   /resume [id]   /new   /model [id|list]\n/rename [title]   /title <text>   /fork [title]   /rewind <turn> [--note \"...\"]\n/export [md|jsonl|json]   /delete   /pending [clear]   !<cmd>   !!<cmd>\n/undo [turn]   /diff   /discard   /tier read|dry|chat|host   /think on|off|verifier\n/skill name   /verify [task]   /cache [status|clean]   /doctor   /clear   /quit\n/context [history]   /compact [preview]   /budget   /stats")
     }
 }
 
@@ -146,15 +149,19 @@ priv fn conversation(mut run: Run, target: Model, input: str)
     probe_budget(mut run, target)
     let prior_interrupted = run.interrupted
     let prior_cuts = run.context.reductions.len()
+    let prior_msgs = run.context.messages.len()
     run.turn += 1
     run.interrupted = true
+    if !run.escapes.is_empty() {
+        run.context.messages.push(message("user", format_staged_escapes(run.escapes)))
+    }
     run.prompts.push(run.context.messages.len())
     run.context.messages.push(message("user", input))
     for round in 0..12 {
         let changed = auto_compact(mut run)?
         let used = estimate(run.context)
         if output_budget(run.context, used) == 0 && round == 0 {
-            let _ = run.context.messages.try_pop()
+            run.context.messages.truncate(prior_msgs)
             let _ = run.prompts.try_pop()
             run.turn -= 1
             run.interrupted = prior_interrupted
@@ -162,10 +169,11 @@ priv fn conversation(mut run: Run, target: Model, input: str)
             Console.say("Prompt exceeds context budget · shorten it, /compact or /new")
             return
         }
+        if round == 0 { run.escapes.clear() }
         if changed {
             Console.say("Compacted · ${reduction_text(run.context.reductions[run.context.reductions.len()-1])}")
         }
-        if round == 0 && run.turn == 1 { run.title = automatic_title(input) }
+        if round == 0 && run.turn == 1 && run.title.is_empty() { run.title = derive_session_title(input) }
         ledger.checkpoint(run, target, round == 0)?
         update_bar(run)?
         if output_budget(run.context, used) == 0 {
@@ -197,9 +205,9 @@ priv fn conversation(mut run: Run, target: Model, input: str)
     fail engine.Error.Limit
 }
 
-priv fn chat_loop(mut run: Run, target: Model) -> Selection
-    needs { Console, Changes, engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db, std.sys.Clock,
-        std.sys.Env, std.sys.Process, std.os.Libc, LinuxFs, SandboxSys,
+priv fn chat_loop(mut run: Run, mut target: Model) -> Selection
+    needs { Console, Changes, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db, std.sys.Clock,
+        std.sys.Env, std.sys.Process, std.os.Libc, LinuxFs, SandboxSys, engine.Monitor,
         http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
     fails { sql.Error, Problem } {
     loop {
@@ -218,9 +226,31 @@ priv fn chat_loop(mut run: Run, target: Model) -> Selection
         }
         Console.busy(true)
         Console.say("› $input")
+        let rewound: Option<str> = .None
         try {
-            if input.starts_with("/") { slash(mut run, target.port, input.trim())? }
-            else { conversation(mut run, target, input)? }
+            if cmd.starts_with("!") {
+                Console.say(run_escape(mut run, cmd)?)
+            } else if cmd.starts_with("/model ") {
+                let arg = cmd[7..cmd.len()].trim()
+                if arg.is_empty() || arg == "list" {
+                    Console.say(list_models_text(target)?)
+                } else {
+                    let note = switch_session_model(mut run, mut target, arg)?
+                    Console.retarget(target.id, target.port, run.context.limit)
+                    Console.say(note)
+                }
+            } else if cmd == "/rewind" || cmd.starts_with("/rewind ") {
+                let arg = if cmd.len() > 7 { cmd[7..cmd.len()].trim() } else { "" }
+                let (turn_target, note) = parse_rewind_args(arg)?
+                let child_id = rewind_session(mut run, target, turn_target, note)?
+                rewound = .Some(move child_id)
+            } else if input.starts_with("/") {
+                slash(mut run, target.port, input.trim())?
+            } else {
+                provide { Interactive(target.port) } {
+                    conversation(mut run, target, input)?
+                }
+            }
         } catch {
             engine.Error.Limit => Console.say("Context or round limit reached · /compact"),
             engine.Error.Transport => Console.say("Engine unavailable · check loopback worker"),
@@ -241,6 +271,10 @@ priv fn chat_loop(mut run: Run, target: Model) -> Selection
             _ => ?
         }
         if ledger.unresolved()?.is_some() { fail .Conflict }
+        if rewound is .Some(next_id) {
+            Console.busy(false)
+            return .Resume(move next_id)
+        }
         ledger.checkpoint(run, target, false)?
         Console.busy(false)
     }
@@ -261,7 +295,15 @@ priv fn choose_model(switching: bool) -> Selection
     loop {
         Console.scanning()
         if Console.interrupted() { return .Cancel }
-        let menu = model_menu(ports, discover(ports), saved, switching)
+        let entries = discover_entries(ports)
+        let items: Vec<Model> = []
+        let caps: Vec<u64> = []
+        for entry in entries {
+            items.push(entry.model.clone())
+            caps.push(entry.capacity)
+        }
+        let menu = model_menu(ports, items, saved, switching)
+        menu.capacities = move caps
         match Console.choose(menu) {
             .Chosen(model) => {
                 ledger.remember_model(model)?
@@ -281,7 +323,8 @@ priv fn check_port(port: u16) needs { std.sys.Env } fails { Problem } {
 }
 
 priv fn open_saved(id: str) -> ChatSnapshot needs { sql.Db, std.sys.Env } fails { sql.Error, Problem } {
-    let saved = ledger.restore(id)?
+    let exact = ledger.resolve_session(id)?
+    let saved = ledger.restore(exact)?
     check_port(saved.port)?
     move saved
 }
@@ -384,6 +427,7 @@ pub fn chat_ui(model: str, port: u16, prompt: str, resume: Option<str>)
                     active = Model { id: saved.model.clone(), port: saved.port }
                     run = Run { interactive: true, session: saved.session.clone(), turn: saved.turn, title: saved.title.clone(),
                         prompts: saved.prompts.clone(),
+                        parent_session: saved.parent_session.clone(), fork_turn: saved.fork_turn,
                         tier: if read_only || saved.read_only { gate.Tier.Tier1_ReadOnly } else { gate.Tier.Tier2_WorkspaceWrite },
                         dry: run.dry || saved.dry, fs: overlay(), context: saved.context.clone(), interrupted: saved.interrupted }
                     configure_budget(mut run.context)?
@@ -391,8 +435,10 @@ pub fn chat_ui(model: str, port: u16, prompt: str, resume: Option<str>)
                 }
             }
             if !notice.is_empty() { Console.say(notice) }
-            action = provide { Interactive(active.port), ReadOnlyVerifier(active.id) } {
-                chat_loop(mut run, active)?
+            let init_port = active.port
+            let init_id = active.id.clone()
+            action = provide { InteractiveSplitVerifier(init_port, init_id) } {
+                chat_loop(mut run, mut active)?
             }
             if action is .Cancel { return }
         }

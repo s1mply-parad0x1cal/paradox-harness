@@ -65,11 +65,18 @@ pub fn local_count(c: Context, messages: Vec<str>) -> u64 {
     n
 }
 
-pub fn valid_metrics(m: engine.Metrics) -> bool {
-    let .Some(u) = m.usage else { return true }
+priv fn valid_usage(u: engine.Usage) -> bool {
     if u.prompt == 0 || u.prompt > 262144 || u.generated > 262144 { return false }
     if u.cached is .Some(n) { if n > u.prompt { return false } }
     if u.reasoning is .Some(n) { if n > u.generated { return false } }
+    true
+}
+
+pub fn valid_metrics(m: engine.Metrics) -> bool {
+    if m.usage is .Some(u) { if !valid_usage(u) { return false } }
+    if m.verifier is .Some(v) {
+        if v.usage is .Some(vu) { if !valid_usage(vu) { return false } }
+    }
     true
 }
 

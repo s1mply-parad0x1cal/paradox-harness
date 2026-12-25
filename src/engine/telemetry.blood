@@ -5,12 +5,19 @@ pub struct Usage {
     pub prompt: u64, pub generated: u64, pub cached: Option<u64>, pub reasoning: Option<u64>,
 }
 
+@derive(std.Json)
+pub struct VerifierMetrics {
+    pub model: str = "", pub port: u16 = 0, pub verdict: str = "",
+    pub usage: Option<Usage> = .None, pub elapsed_ns: u64 = 0,
+}
+
 // Counts are authoritative for this request only. Never turn missing details
 // into zero hits or infer server-side timings from the client clock.
 @derive(std.Json)
 pub struct Metrics {
     pub usage: Option<Usage> = .None, pub first_ns: u64 = 0, pub elapsed_ns: u64 = 0,
     pub messages: u64 = 0, pub reductions: u64 = 0, pub policy: str = "",
+    pub verifier: Option<VerifierMetrics> = .None,
 }
 
 priv fn detail(value: std.json.Cursor, key: str, field: str, bound: u64) -> Option<u64> {
@@ -54,5 +61,14 @@ pub fn stats(m: Metrics) -> str {
         } else { out.push("\nDecode rate unknown") }
     } else { out.push("Token usage and cache hits unknown · decode rate unknown") }
     out.push(" · server prefill rate unknown")
+    if m.verifier is .Some(v) {
+        let target = if v.port > 0 { "${v.model}:${v.port}" } else { v.model.clone() }
+        out.push("\nLast verifier · $target · ${v.verdict} · ${v.elapsed_ns/1000000} ms")
+        if v.usage is .Some(vu) {
+            out.push(" · prompt ${vu.prompt} · generated ${vu.generated} · cached ${count_text(vu.cached)}")
+        } else {
+            out.push(" · token usage unknown")
+        }
+    }
     move out
 }

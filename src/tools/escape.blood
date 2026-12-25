@@ -1,0 +1,81 @@
+namespace pdxh
+
+pub struct StagedEscape {
+    pub call_id: str, pub command: str, pub status: i64, pub elapsed_ms: u64, pub output: str,
+}
+
+priv fn strip_exit_header(raw: str, status: i64) -> str {
+    let prefix = "exit: $status\n"
+    if raw.starts_with(prefix) { return raw[prefix.len()..raw.len()].clone() }
+    raw.clone()
+}
+
+pub fn parse_escape(input: str) -> Option<(bool, str)> fails { Problem } {
+    let trimmed = input.trim()
+    if !trimmed.starts_with("!") { return .None }
+    let inspect_only = trimmed.starts_with("!!")
+    let body = if inspect_only { trimmed[2..trimmed.len()].trim() } else { trimmed[1..trimmed.len()].trim() }
+    if body.is_empty() || body.len() > 16384 || body.contains("\0") { fail .Invalid }
+    .Some((inspect_only, body))
+}
+
+pub fn run_escape(mut run: Run, input: str) -> str
+    needs { Shell, sql.Db, std.sys.Fs, std.sys.Clock }
+    fails { Problem, sql.Error, std.sys.IoError } {
+    let .Some((inspect_only, command)) = parse_escape(input)? else { fail .Invalid }
+    if run.dry || run.tier == .Tier0_PureSim || run.tier == .Tier1_ReadOnly { fail .Denied }
+    if !inspect_only && run.escapes.len() >= 32 { fail .TooLarge }
+    let start = std.sys.Clock.now()
+    let out = Shell.run(command, 30000, false)?
+    let now = std.sys.Clock.now()
+    let elapsed_ms = if now > start { (now - start) / 1000000 } else { 0 }
+    let safe_cmd = terminal.sanitize_visible(scrub(command).trim())
+    let body = strip_exit_header(out.output, out.status)
+    if inspect_only {
+        let clean = terminal.sanitize(compact(scrub(body))).trim()
+        if clean.is_empty() { return "!! $safe_cmd · exit ${out.status} · ${elapsed_ms} ms" }
+        return "!! $safe_cmd · exit ${out.status} · ${elapsed_ms} ms\n$clean"
+    }
+    run.escape_seq += 1
+    let turn = run.turn
+    ledger.ensure_turn(run.session, turn)?
+    let call_id = "op-$turn-${run.escape_seq}"
+    let r = gate.ToolReceipt {
+        session: run.session.clone(), turn, call_id: call_id.clone(),
+        tool: "operator_shell", target: safe_cmd.clone(), status: out.status, output: "",
+    }
+    post_execute(mut r, out.output, estimate(run.context), run.context.limit, true, "")?
+    run.escapes.push(StagedEscape {
+        call_id: move call_id, command: safe_cmd.clone(), status: out.status,
+        elapsed_ms, output: r.output.clone(),
+    })
+    let shown = terminal.sanitize(r.output).trim()
+    "! $safe_cmd · exit ${out.status} · ${elapsed_ms} ms · staged (+${run.escapes.len()})\n$shown"
+}
+
+pub fn format_staged_escapes(items: Vec<StagedEscape>) -> str {
+    if items.is_empty() { return "" }
+    let out = "[staged operator shell checks]\n"
+    for i in 0..items.len() {
+        let item = items[i]
+        out.push("[!cmd ${i+1} · ${item.call_id} · exit ${item.status} · ${item.elapsed_ms} ms] ${item.command}\n${item.output}\n")
+    }
+    out.trim()
+}
+
+pub fn pending_command(mut run: Run, arg: str) -> str fails { Problem } {
+    if arg == "clear" {
+        let count = run.escapes.len()
+        run.escapes.clear()
+        return "Cleared $count staged !cmd output(s)"
+    }
+    if !arg.is_empty() { fail .Invalid }
+    if run.escapes.is_empty() { return "No staged !cmd outputs" }
+    let total_tok = token_cost(format_staged_escapes(run.escapes))
+    let out = "Staged !cmd outputs (${run.escapes.len()} · ~$total_tok tokens):\n"
+    for i in 0..run.escapes.len() {
+        let item = run.escapes[i]
+        out.push("${i+1}. [${item.call_id}] exit ${item.status} · ${item.elapsed_ms} ms · ${item.command}\n")
+    }
+    out.trim()
+}

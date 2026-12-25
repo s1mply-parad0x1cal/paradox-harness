@@ -1,35 +1,39 @@
 namespace pdxh.ledger
 
 pub fn init() needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("""
-CREATE TABLE IF NOT EXISTS model_default(slot INTEGER PRIMARY KEY CHECK(slot=1), port INTEGER NOT NULL, id TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS sessions(session TEXT PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS chat_sessions(
- seq INTEGER PRIMARY KEY, session TEXT UNIQUE NOT NULL REFERENCES sessions,
- model TEXT NOT NULL, port INTEGER NOT NULL, turn INTEGER NOT NULL,
- title TEXT NOT NULL, updated TEXT NOT NULL, interrupted INTEGER NOT NULL,
- snapshot TEXT NOT NULL, checksum TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS turns(session TEXT REFERENCES sessions, turn INTEGER,
- PRIMARY KEY(session, turn));
-CREATE TABLE IF NOT EXISTS tool_receipts(session TEXT, turn INTEGER, call_id TEXT,
- tool TEXT NOT NULL, target TEXT NOT NULL, status INTEGER NOT NULL, output TEXT NOT NULL,
- PRIMARY KEY(session, turn, call_id), FOREIGN KEY(session, turn) REFERENCES turns);
-CREATE TABLE IF NOT EXISTS undo_blobs(seq INTEGER PRIMARY KEY, session TEXT, turn INTEGER,
- call_id TEXT, path TEXT NOT NULL, existed INTEGER NOT NULL, original BLOB NOT NULL,
- expected BLOB NOT NULL, UNIQUE(session, turn, call_id, path),
- FOREIGN KEY(session, turn) REFERENCES turns);
-CREATE TABLE IF NOT EXISTS mutation_intents(
- seq INTEGER PRIMARY KEY, session TEXT NOT NULL, turn INTEGER NOT NULL, call_id TEXT NOT NULL,
- target_path TEXT NOT NULL, expected_blake3 TEXT NOT NULL, new_blake3 TEXT NOT NULL,
- preimage_blob BLOB NOT NULL, undo INTEGER NOT NULL, state TEXT NOT NULL,
- FOREIGN KEY(session,turn,call_id) REFERENCES tool_receipts);
-CREATE UNIQUE INDEX IF NOT EXISTS only_pending ON mutation_intents(state) WHERE state='PENDING';
-""")?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS model_default(slot INTEGER PRIMARY KEY CHECK(slot=1), port INTEGER NOT NULL, id TEXT NOT NULL)")?
+        let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS sessions(session TEXT PRIMARY KEY)")?
+        let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS chat_sessions(seq INTEGER PRIMARY KEY, session TEXT UNIQUE NOT NULL REFERENCES sessions, model TEXT NOT NULL, port INTEGER NOT NULL, turn INTEGER NOT NULL, title TEXT NOT NULL, updated TEXT NOT NULL, interrupted INTEGER NOT NULL, snapshot TEXT NOT NULL, checksum TEXT NOT NULL, parent_session TEXT NOT NULL DEFAULT '', fork_turn INTEGER NOT NULL DEFAULT 0, last_tokens INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0)")?
+        let ddl = tx.scalar<str>(sql"SELECT COALESCE(sql,'') FROM sqlite_master WHERE type='table' AND name='chat_sessions'")?
+        if !ddl.contains("parent_session") {
+            let _ = tx.exec(sql"ALTER TABLE chat_sessions ADD COLUMN parent_session TEXT NOT NULL DEFAULT ''")?
+        }
+        if !ddl.contains("fork_turn") {
+            let _ = tx.exec(sql"ALTER TABLE chat_sessions ADD COLUMN fork_turn INTEGER NOT NULL DEFAULT 0")?
+        }
+        if !ddl.contains("last_tokens") {
+            let _ = tx.exec(sql"ALTER TABLE chat_sessions ADD COLUMN last_tokens INTEGER NOT NULL DEFAULT 0")?
+        }
+        if !ddl.contains("archived") {
+            let _ = tx.exec(sql"ALTER TABLE chat_sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")?
+        }
+        let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS turns(session TEXT REFERENCES sessions, turn INTEGER, PRIMARY KEY(session, turn))")?
+        let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS tool_receipts(session TEXT, turn INTEGER, call_id TEXT, tool TEXT NOT NULL, target TEXT NOT NULL, status INTEGER NOT NULL, output TEXT NOT NULL, PRIMARY KEY(session, turn, call_id), FOREIGN KEY(session, turn) REFERENCES turns)")?
+        let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS undo_blobs(seq INTEGER PRIMARY KEY, session TEXT, turn INTEGER, call_id TEXT, path TEXT NOT NULL, existed INTEGER NOT NULL, original BLOB NOT NULL, expected BLOB NOT NULL, UNIQUE(session, turn, call_id, path), FOREIGN KEY(session, turn) REFERENCES turns)")?
+        let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS mutation_intents(seq INTEGER PRIMARY KEY, session TEXT NOT NULL, turn INTEGER NOT NULL, call_id TEXT NOT NULL, target_path TEXT NOT NULL, expected_blake3 TEXT NOT NULL, new_blake3 TEXT NOT NULL, preimage_blob BLOB NOT NULL, undo INTEGER NOT NULL, state TEXT NOT NULL, FOREIGN KEY(session,turn,call_id) REFERENCES tool_receipts)")?
+        let _ = tx.exec(sql"CREATE UNIQUE INDEX IF NOT EXISTS only_pending ON mutation_intents(state) WHERE state='PENDING'")?
+    })?
 }
 
 pub fn begin(session: str, turn: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("INSERT OR IGNORE INTO sessions VALUES(?)", [sql.text(session)])?
     let _ = sql.exec("INSERT INTO turns VALUES(?,?)", [sql.text(session), sql.int(turn)])?
+}
+
+pub fn ensure_turn(session: str, turn: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT OR IGNORE INTO sessions VALUES(?)", [sql.text(session)])?
+    let _ = sql.exec("INSERT OR IGNORE INTO turns VALUES(?,?)", [sql.text(session), sql.int(turn)])?
 }
 
 pub fn record(r: pdxh.gate.ToolReceipt) needs { sql.Db } fails { sql.Error } {
@@ -48,6 +52,11 @@ pub fn check_claim(r: pdxh.gate.ToolReceipt) -> pdxh.gate.Completion needs { sql
 @derive(sql.Row)
 pub struct Image {
     pub call_id: str = "", pub path: str, pub existed: bool, pub original: Vec<u8>, pub expected: Vec<u8>,
+}
+
+@derive(sql.Row)
+pub struct TurnBlob {
+    pub turn: i64, pub call_id: str, pub path: str, pub existed: bool, pub original: Vec<u8>, pub expected: Vec<u8>,
 }
 
 pub fn save(r: pdxh.gate.ToolReceipt, image: Image) needs { sql.Db } fails { sql.Error } {
@@ -74,6 +83,22 @@ pub fn pending(r: pdxh.gate.ToolReceipt) -> bool needs { sql.Db } fails { sql.Er
 pub fn committed(session: str, turn: i64) -> Vec<Image> needs { sql.Db } fails { sql.Error } {
     sql.query_as<Image>("SELECT u.call_id,u.path,u.existed,u.original,u.expected FROM undo_blobs u JOIN tool_receipts r ON r.session=u.session AND r.turn=u.turn AND r.call_id=u.call_id AND r.target=u.path WHERE u.session=? AND u.turn=? AND r.status=0 AND r.tool IN ('fs_edit','fs_write') ORDER BY u.seq DESC",
         [sql.text(session), sql.int(turn)])?
+}
+
+pub fn session_receipts(session: str) -> Vec<pdxh.gate.ToolReceipt> needs { sql.Db } fails { sql.Error } {
+    if sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='tool_receipts'", [])? == 0 {
+        return []
+    }
+    sql.query_as<pdxh.gate.ToolReceipt>("SELECT * FROM tool_receipts WHERE session=? ORDER BY turn ASC, rowid ASC",
+        [sql.text(session)])?
+}
+
+pub fn session_blobs(session: str) -> Vec<TurnBlob> needs { sql.Db } fails { sql.Error } {
+    if sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='undo_blobs'", [])? == 0 {
+        return []
+    }
+    sql.query_as<TurnBlob>("SELECT turn,call_id,path,existed,original,expected FROM undo_blobs WHERE session=? ORDER BY seq ASC",
+        [sql.text(session)])?
 }
 
 pub fn successful_checks(session: str, turn: i64) -> Vec<pdxh.gate.ToolReceipt> needs { sql.Db } fails { sql.Error } {

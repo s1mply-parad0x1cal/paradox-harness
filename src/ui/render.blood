@@ -17,8 +17,9 @@ priv fn wrap(mut rows: Vec<str>, text: str, width: u64, color: str) {
 
 priv fn status_bar(p: Panel) -> str {
     let tree = if p.worktree { " [worktree]" } else { "" }
+    let staged = if p.staged_cmds > 0 { " [+${p.staged_cmds} staged !cmd]" } else { "" }
     let pct = if p.limit == 0 { 0u64 } else { p.tokens*100/p.limit }
-    let tail = ":${p.port} ${p.tier}/${p.fs}$tree ~${p.tokens}/${p.limit} $pct% Z0#${p.prefix} T${p.turn} OK${p.receipts}"
+    let tail = ":${p.port} ${p.tier}/${p.fs}$tree$staged ~${p.tokens}/${p.limit} $pct% Z0#${p.prefix} T${p.turn} OK${p.receipts}"
     let name = ui.tokens.fit(terminal.sanitize_visible(p.model), tail_start(p.width, tail.len()), .Middle)
     ui.tokens.fit("$name$tail", p.width, .Right)
 }

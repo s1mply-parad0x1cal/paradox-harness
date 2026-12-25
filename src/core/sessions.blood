@@ -7,19 +7,62 @@ pub struct ChatSnapshot {
     pub version: u64, pub session: str, pub model: str, pub port: u16,
     pub turn: i64, pub title: str, pub context: Context, pub prompts: Vec<u64>,
     pub read_only: bool, pub dry: bool, pub staged: bool, pub interrupted: bool,
-    pub mutation: i64,
+    pub mutation: i64, pub parent_session: str = "", pub fork_turn: i64 = 0,
 }
 
 @derive(sql.Row)
 pub struct ChatSummary {
     pub session: str, pub model: str, pub port: u16, pub turn: i64,
     pub title: str, pub updated: str, pub interrupted: bool,
+    pub parent_session: str = "", pub fork_turn: i64 = 0,
+    pub last_tokens: i64 = 0, pub archived: bool = false,
 }
 
 pub fn summary_line(row: ChatSummary) -> str {
     let state = if row.interrupted { " · interrupted" } else { "" }
+    let fork = if !row.parent_session.is_empty() { " · fork:${row.parent_session}@T${row.fork_turn}" } else { "" }
+    let tok = if row.last_tokens > 0 { "  ~${row.last_tokens}t" } else { "" }
     let date = row.updated[0..row.updated.floor_char_boundary(std.num.min(row.updated.len(), 16))]
-    terminal.sanitize_visible("$date  ${row.session}  T${row.turn}  ${row.model}:${row.port}$state  ${row.title}")
+    terminal.sanitize_visible("$date  ${row.session}  T${row.turn}$tok  ${row.model}:${row.port}$fork$state  ${row.title}")
+}
+
+priv fn collapse_spaces(raw: str) -> str {
+    let out = ""
+    let space = false
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            if !out.is_empty() { space = true }
+            i += 1
+        } else {
+            let start = i
+            i += 1
+            while i < raw.len() {
+                let nb = raw.byte(i)
+                if nb == 32 || nb == 9 || nb == 10 || nb == 13 { break }
+                i += 1
+            }
+            if space { out.push(" "); space = false }
+            out.push(raw[start..i])
+        }
+    }
+    move out
+}
+
+pub fn derive_session_title(source: str) -> str {
+    let safe = collapse_spaces(scrub(terminal.sanitize_visible(source)).trim())
+    if safe.is_empty() { return "untitled" }
+    let chars = 0u64
+    let end = safe.len()
+    for i in 0..safe.len() {
+        if (safe.byte(i) & 192) != 128 {
+            if chars == 64 || i >= 128 { end = i; break }
+            chars += 1
+        }
+    }
+    let capped = safe[0..safe.floor_char_boundary(std.num.min(end, 128))].trim()
+    if capped.is_empty() { "untitled" } else { capped.clone() }
 }
 
 priv fn automatic_title(source: str) -> str {
@@ -37,15 +80,55 @@ priv fn latest_mutation(session: str) -> i64 needs { sql.Db } fails { sql.Error 
     sql.scalar<i64>("SELECT COALESCE(MAX(seq),0) FROM mutation_intents WHERE session=? AND state='COMMITTED'", [sql.text(session)])?
 }
 
-pub fn history() -> Vec<pdxh.ChatSummary> needs { sql.Db } fails { sql.Error } {
-    sql.query_as<pdxh.ChatSummary>("SELECT session,model,port,turn,title,updated,interrupted FROM chat_sessions ORDER BY seq DESC LIMIT 500", [])?
+priv fn has_v080_columns() -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<str>("SELECT COALESCE(sql,'') FROM sqlite_master WHERE type='table' AND name='chat_sessions'", [])?.contains("parent_session")
 }
 
-priv fn snapshot_write(data: pdxh.ChatSnapshot) -> sql.Query needs { std.sys.Clock } {
+pub fn history() -> Vec<pdxh.ChatSummary> needs { sql.Db } fails { sql.Error } {
+    if sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='chat_sessions'", [])? == 0 {
+        return []
+    }
+    if has_v080_columns()? {
+        return sql.query_as<pdxh.ChatSummary>(
+            "SELECT session,model,port,turn,title,updated,interrupted,parent_session,fork_turn,last_tokens,archived FROM chat_sessions WHERE archived=0 ORDER BY seq DESC LIMIT 500",
+            [])?
+    }
+    sql.query_as<pdxh.ChatSummary>(
+        "SELECT session,model,port,turn,title,updated,interrupted,'' AS parent_session,0 AS fork_turn,0 AS last_tokens,0 AS archived FROM chat_sessions ORDER BY seq DESC LIMIT 500",
+        [])?
+}
+
+pub fn latest_session() -> str needs { sql.Db } fails { sql.Error, pdxh.Problem } {
+    let rows = history()?
+    if rows.is_empty() { fail pdxh.Problem.Missing }
+    rows[0].session.clone()
+}
+
+pub fn resolve_session(prefix: str) -> str needs { sql.Db } fails { sql.Error, pdxh.Problem } {
+    let key = prefix.trim()
+    if key.is_empty() { return latest_session()? }
+    let rows = history()?
+    for row in rows {
+        if row.session == key { return row.session.clone() }
+    }
+    let matched: Vec<str> = []
+    for row in rows {
+        if row.session.starts_with(key) { matched.push(row.session.clone()) }
+    }
+    if matched.is_empty() { fail pdxh.Problem.Missing }
+    if matched.len() > 1 { fail pdxh.Problem.Ambiguous }
+    matched[0].clone()
+}
+
+pub fn snapshot_write_meta(data: pdxh.ChatSnapshot, last_tokens: i64) -> sql.Query needs { std.sys.Clock } {
     let payload = std.json.encode(data)
     let checksum = digest(std.bytes.of_str(payload))
     let now = std.time.format_rfc3339(std.sys.Clock.wall())
-    sql"INSERT OR REPLACE INTO chat_sessions(session,model,port,turn,title,updated,interrupted,snapshot,checksum) VALUES(${data.session},${data.model},${data.port.to_i64()},${data.turn},${data.title},${now},${data.interrupted},${payload},${checksum})"
+    sql"INSERT OR REPLACE INTO chat_sessions(session,model,port,turn,title,updated,interrupted,snapshot,checksum,parent_session,fork_turn,last_tokens,archived) VALUES(${data.session},${data.model},${data.port.to_i64()},${data.turn},${data.title},${now},${data.interrupted},${payload},${checksum},${data.parent_session},${data.fork_turn},${last_tokens},0)"
+}
+
+priv fn snapshot_write(data: pdxh.ChatSnapshot) -> sql.Query needs { std.sys.Clock } {
+    snapshot_write_meta(data, pdxh.estimate(data.context).to_i64())
 }
 
 // The first checkpoint and its turn number must survive together. Later
@@ -55,14 +138,20 @@ pub fn checkpoint(run: pdxh.Run, target: pdxh.Model, begin_turn: bool)
     if run.turn == 0 { return }
     let session = run.session.clone()
     let turn = run.turn
+    let title = if run.title.is_empty() && !run.context.messages.is_empty() {
+        let first_idx = if !run.prompts.is_empty() && run.prompts[0] < run.context.messages.len() { run.prompts[0] } else { 0u64 }
+        let first_msg = std.json.Cursor.new(run.context.messages[first_idx]).str_or("content", "") ?? ""
+        pdxh.derive_session_title(first_msg)
+    } else { run.title.clone() }
     let data = pdxh.ChatSnapshot { version: 2, session: session.clone(), turn, model: target.id.clone(),
-        port: target.port, title: run.title.clone(), context: run.context.clone(), prompts: run.prompts.clone(),
+        port: target.port, title, context: run.context.clone(), prompts: run.prompts.clone(),
         read_only: run.tier == .Tier1_ReadOnly, dry: run.dry, staged: !run.fs.changed.is_empty(),
-        interrupted: run.interrupted, mutation: latest_mutation(session)? }
+        interrupted: run.interrupted, mutation: latest_mutation(session)?,
+        parent_session: run.parent_session.clone(), fork_turn: run.fork_turn }
     let write = snapshot_write(data)
     sql.tx_write(|mut tx: sql.Tx| -> () {
         if begin_turn {
-            if turn == 1 { let _ = tx.exec(sql"INSERT INTO sessions(session) VALUES(${session})")? }
+            if turn == 1 { let _ = tx.exec(sql"INSERT OR IGNORE INTO sessions(session) VALUES(${session})")? }
             let _ = tx.exec(sql"INSERT INTO turns(session,turn) VALUES(${session},${turn})")?
         }
         let _ = tx.exec(write)?
@@ -139,7 +228,7 @@ pub fn restore(session: str) -> pdxh.ChatSnapshot
     move saved
 }
 
-priv fn clean_title(title: str) -> str fails { pdxh.Problem } {
+pub fn clean_title(title: str) -> str fails { pdxh.Problem } {
     if title.trim().is_empty() || title.len() > 128 || title.contains("\n") ||
         title.contains("\r") || terminal.has_term_hazard(title) { fail .Invalid }
     pdxh.scrub(title).trim()
@@ -163,6 +252,8 @@ pub fn fork_chat(parent: pdxh.ChatSnapshot, title: str, current: pdxh.Run) -> st
     let id = "s${std.sys.Clock.wall().ns}"
     data.version = 2
     data.session = id.clone()
+    data.parent_session = parent.session.clone()
+    data.fork_turn = parent.turn
     data.title = if title.is_empty() { pdxh.automatic_title("Fork · ${parent.title}") }
         else { clean_title(title)? }
     data.mutation = 0
@@ -172,7 +263,7 @@ pub fn fork_chat(parent: pdxh.ChatSnapshot, title: str, current: pdxh.Run) -> st
     let write = snapshot_write(data)
     sql.tx_write(|mut tx: sql.Tx| -> () {
         let _ = tx.exec(sql"INSERT INTO sessions(session) VALUES(${id})")?
-        let _ = tx.exec(sql"INSERT INTO turns(session,turn) SELECT ${id},turn FROM turns WHERE session=${parent.session}")?
+        let _ = tx.exec(sql"INSERT INTO turns(session,turn) SELECT ${id},turn FROM turns WHERE session=${parent.session} AND turn>0")?
         let _ = tx.exec(write)?
     })?
     move id

@@ -6,6 +6,11 @@ pub struct Model {
     pub id: str,
 }
 
+pub struct ModelEntry {
+    pub model: Model,
+    pub capacity: u64 = 0,
+}
+
 // Only explicit loopback targets. A single worker pin overrides even a
 // previously saved choice, including when the pinned worker is offline.
 pub fn discovery_ports(pin: Option<str>, list: Option<str>) -> Vec<u16> fails { Problem } {
@@ -33,19 +38,39 @@ priv fn chat_model(item: std.json.Cursor) -> bool {
     false
 }
 
-pub fn catalog(text: str, port: u16) -> Vec<Model> fails { std.json.Bad } {
+priv fn item_capacity(item: std.json.Cursor) -> u64 {
+    let found = 0u64
+    for key in ["context_length", "max_model_len"] {
+        let n = item.u64_or(key, 0) ?? 0
+        if n > 0 && (found == 0 || n < found) { found = std.num.min(n, 262144) }
+    }
+    found
+}
+
+pub fn catalog_entries(text: str, port: u16) -> Vec<ModelEntry> fails { std.json.Bad } {
     let root = std.json.Cursor.new(text)
     let _ = root.raw()?
     let data = root.field("data")?
-    let models: Vec<Model> = []
+    let entries: Vec<ModelEntry> = []
+    let seen: Vec<Model> = []
     while data.next_elem()? is .Some(item) {
         let id = item.str_or("id", "") ?? ""
         if id.is_empty() || id.len() > 256 || id.trim() != id || terminal.has_term_hazard(id) ||
             id.contains("\n") || id.contains("\r") || !chat_model(item) { continue }
+        let cap = item_capacity(item)
         let option = Model { port, id: move id }
-        if !models.contains(option) { models.push(move option) }
-        if models.len() == 128 { break }
+        if !seen.contains(option) {
+            seen.push(option.clone())
+            entries.push(ModelEntry { model: move option, capacity: cap })
+        }
+        if entries.len() == 128 { break }
     }
+    move entries
+}
+
+pub fn catalog(text: str, port: u16) -> Vec<Model> fails { std.json.Bad } {
+    let models: Vec<Model> = []
+    for entry in catalog_entries(text, port)? { models.push(entry.model.clone()) }
     move models
 }
 
@@ -63,15 +88,10 @@ priv fn model_list(port: u16) -> str
 }
 
 pub fn worker_capacity(text: str, model: str) -> u64 fails { std.json.Bad } {
-    let root = std.json.Cursor.new(text)
-    let _ = root.raw()?
-    let data = root.field("data")?
     let found = 0u64
-    while data.next_elem()? is .Some(item) {
-        if item.str_or("id", "")? != model || !chat_model(item) { continue }
-        for key in ["context_length", "max_model_len"] {
-            let n = item.u64_or(key, 0) ?? 0
-            if n > 0 && (found == 0 || n < found) { found = std.num.min(n, 262144) }
+    for entry in catalog_entries(text, 0)? {
+        if entry.model.id == model && entry.capacity > 0 && (found == 0 || entry.capacity < found) {
+            found = entry.capacity
         }
     }
     found
@@ -93,16 +113,116 @@ priv fn probe_budget(mut run: Run, target: Model)
     run.context.limit = effective_limit(run.context.budget)
 }
 
-pub fn discover(ports: Vec<u16>) -> Vec<Model>
+pub fn discover_entries(ports: Vec<u16>) -> Vec<ModelEntry>
     needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let models: Vec<Model> = []
+    let entries: Vec<ModelEntry> = []
     for port in ports {
         let result = try model_list(port)
         if result is .Ok(text) {
-            if (try catalog(text, port)) is .Ok(items) { models.append_cloned(items) }
+            if (try catalog_entries(text, port)) is .Ok(items) { entries.append_cloned(items) }
         }
     }
+    move entries
+}
+
+pub fn discover(ports: Vec<u16>) -> Vec<Model>
+    needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let models: Vec<Model> = []
+    for entry in discover_entries(ports) { models.push(entry.model.clone()) }
     move models
+}
+
+pub fn format_capacity(cap: u64) -> str {
+    if cap == 0 { return "unadvertised" }
+    if cap >= 1024 && cap % 1024 == 0 { return "${cap / 1024}K ctx" }
+    "$cap tok ctx"
+}
+
+pub fn list_models_text(active: Model) -> str
+    needs { std.sys.Env, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Problem } {
+    let pin = std.sys.Env.var("PDXH_ENGINE_PORT")
+    let list = std.sys.Env.var("PDXH_ENGINE_PORTS")
+    let ports = discovery_ports(pin, list)?
+    let scan: Vec<u16> = []
+    if pin.is_none() && list.is_none() && active.port > 0 && !ports.contains(active.port) {
+        scan.push(active.port)
+    }
+    scan.append_cloned(ports)
+    let entries = discover_entries(scan)
+    if entries.is_empty() {
+        return "No online chat models on 127.0.0.1 · active ${active.id}:${active.port}"
+    }
+    let out = "Available chat models:\n"
+    for entry in entries {
+        let mark = if entry.model == active { "* " } else { "  " }
+        let tag = if entry.model == active { " [active]" } else { "" }
+        out.push("$mark${entry.model.id} (:${entry.model.port} · ${format_capacity(entry.capacity)})$tag\n")
+    }
+    out.trim()
+}
+
+// Switch active model in-session without mutating Zone 0 (prefix or tools).
+// Clears stale worker u.prompt anchors and updates worker capacity & ledger.
+pub fn switch_session_model(mut run: Run, mut active: Model, raw_id: str) -> str
+    needs { std.sys.Env, sql.Db, std.sys.Clock, Verifier,
+        http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
+    fails { Problem, sql.Error } {
+    let id = raw_id.trim()
+    if !valid_model_name(id) { fail .Invalid }
+    let online = false
+    let matched: Option<ModelEntry> = .None
+    if (try model_list(active.port)) is .Ok(text) {
+        if !text.is_empty() {
+            if (try catalog_entries(text, active.port)) is .Ok(items) {
+                online = true
+                for item in items {
+                    if item.model.id == id { matched = .Some(item.clone()); break }
+                }
+            }
+        }
+    }
+    if matched.is_none() {
+        let pin = std.sys.Env.var("PDXH_ENGINE_PORT")
+        let list = std.sys.Env.var("PDXH_ENGINE_PORTS")
+        if pin.is_none() {
+            for port in discovery_ports(pin, list)? {
+                if port == active.port { continue }
+                if (try model_list(port)) is .Ok(text) {
+                    if !text.is_empty() {
+                        if (try catalog_entries(text, port)) is .Ok(items) {
+                            online = true
+                            for item in items {
+                                if item.model.id == id { matched = .Some(item.clone()); break }
+                            }
+                            if matched.is_some() { break }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let note = if matched is .Some(found) {
+        active = found.model.clone()
+        run.probed = true
+        run.context.budget.worker = found.capacity
+        run.context.limit = effective_limit(run.context.budget)
+        "Switched model to ${active.id}:${active.port} · limit ${run.context.limit} (${format_capacity(found.capacity)})"
+    } else if online {
+        fail .Missing
+    } else {
+        active.id = id.clone()
+        run.probed = false
+        run.context.budget.worker = 0
+        run.context.limit = effective_limit(run.context.budget)
+        "Switched model to ${active.id}:${active.port} (warning: endpoint offline · capacity unprobed, limit ${run.context.limit})"
+    }
+    let prev_ver = run.context.metrics.verifier.clone()
+    run.context.metrics = engine.Metrics { verifier: move prev_ver }
+    Verifier.set_primary(active.port, active.id)
+    ledger.remember_model(active)?
+    if run.turn > 0 { ledger.checkpoint(run, active, false)? }
+    move note
 }
 
 namespace pdxh.ledger

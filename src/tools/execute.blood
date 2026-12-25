@@ -11,6 +11,8 @@ pub struct Call {
 pub struct Run {
     pub probed: bool = false,
     pub title: str = "", pub prompts: Vec<u64> = [], pub interrupted: bool = false,
+    pub parent_session: str = "", pub fork_turn: i64 = 0,
+    pub escapes: Vec<StagedEscape> = [], pub escape_seq: u64 = 0, pub verify_seq: u64 = 0,
     pub session: str, pub turn: i64, pub tier: gate.Tier = .Tier2_WorkspaceWrite,
     pub interactive: bool = false, pub dry: bool = false, pub scopes: Vec<str> = [], pub smoke: bool = false, pub phase: u8 = 0, pub fs: OverlayFs, pub context: Context,
 }
@@ -93,9 +95,9 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
     }
     if ctl && call.action == "verify_subagent" {
         if outcome != .Commit { fail .Denied }
-        match verify_receipts(run, call.name)? {
-            .Pass => return "Pass",
-            .Hold(reason) => { r.status = 1; return "Hold: $reason" },
+        match verify_receipts(mut run, call.name)? {
+            .Pass => return verifier_note("Pass", run.context.metrics.verifier),
+            .Hold(reason) => { r.status = 1; return verifier_note("Hold: $reason", run.context.metrics.verifier) },
         }
     }
     if ctl && call.action == "prune_subtask" {

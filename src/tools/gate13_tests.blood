@@ -1,0 +1,376 @@
+namespace pdxh
+
+test "operator !cmd and !!cmd run sandboxed preserve !!cmd context scrub secrets stage /pending and refuse disabled modes" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.create_dir_mode("$root/.pdxh", 448)?
+        std.sys.write_text("$root/note.txt", "sandbox-visible\n")?
+
+        provide { WorkspaceFs(root), WorkspaceChanges(root), sql.sqlite.Memory,
+            PosixShellAt(bin, root), DisabledVerifier, gate.HeadlessFailClosedGate } {
+            ledger.init()?
+            let run = Run { session: "esc1", turn: 1, fs: overlay(), context: freeze() }
+            ledger.begin("esc1", 1)?
+            let z0_prefix = run.context.prefix.clone()
+            let z0_tools = run.context.tools.clone()
+            run.context.metrics = engine.Metrics {
+                messages: 0, reductions: 0, policy: "default",
+                usage: .Some(engine.Usage { prompt: 777, generated: 12, cached: .Some(500), reasoning: .None }),
+            }
+
+            // 1. !!cmd runs inside __sandbox_init (/work/.pdxh masked), scrubs secrets, zero context/KV mutation.
+            let inspect_out = run_escape(mut run, "!! set -eu; test ! -r /work/.pdxh; cat note.txt; printf 'API_KEY=topsecret123\\n'")?
+            assert inspect_out.starts_with("!! ") && inspect_out.contains("exit 0")
+            assert inspect_out.contains("sandbox-visible") && inspect_out.contains("[redacted]") && !inspect_out.contains("topsecret123")
+            assert run.context.messages.is_empty() && run.escapes.is_empty()
+            assert (run.context.metrics.usage ?? engine.Usage { prompt: 0, generated: 0, cached: .None, reasoning: .None }).prompt == 777
+            assert sql.scalar<i64>("SELECT count(*) FROM tool_receipts", [])? == 0
+
+            // 2. !cmd runs sandboxed, scrubs, middle-truncates >8 KiB to .pdxh/scratch/, records receipt, stages in /pending.
+            let staged_big = run_escape(mut run, "! awk 'BEGIN { for (i=0; i<450; i++) printf \"row %04d padding text for truncation check\\n\", i; printf \"ghp_secretpat999\\n\" }'")?
+            assert staged_big.starts_with("! ") && staged_big.contains("staged (+1)")
+            assert staged_big.contains("[middle omitted]") && staged_big.contains("[log: .pdxh/scratch/")
+            assert staged_big.contains("[redacted]") && !staged_big.contains("ghp_secretpat999")
+            assert run.escapes.len() == 1
+            assert sql.scalar<i64>("SELECT count(*) FROM tool_receipts WHERE tool='operator_shell'", [])? == 1
+            assert pending_command(mut run, "")?.contains("op-1-1")
+
+            // 3. /pending clear drops staged attachment buffer cleanly.
+            assert pending_command(mut run, "clear")?.contains("Cleared 1")
+            assert run.escapes.is_empty()
+            assert pending_command(mut run, "")? == "No staged !cmd outputs"
+
+            // 4. Re-stage !cmd and verify wire_messages() coalesces onto next Zone 1 user prompt without mutating Zone 0.
+            let _ = run_escape(mut run, "! printf 'check_ok\\n'")?
+            assert run.escapes.len() == 1
+            run.context.messages.push(message("user", format_staged_escapes(run.escapes)))
+            run.escapes.clear()
+            run.prompts.push(run.context.messages.len())
+            run.context.messages.push(message("user", "Fix the issue using the staged check."))
+            assert run.context.prefix == z0_prefix && run.context.tools == z0_tools
+            let wire = request(run.context, "q")
+            let msgs = std.json.Cursor.new(wire).field("messages")?
+            assert msgs.index(0)?.str_or("role", "")? == "system"
+            let coalesced = msgs.index(1)?.str_or("content", "")?
+            assert coalesced.contains("[staged operator shell checks]") && coalesced.contains("check_ok")
+            assert coalesced.contains("\n\nFix the issue using the staged check.")
+
+            // 5. Refuse !cmd and !!cmd cleanly in replay, read, and dry modes.
+            run.tier = .Tier0_PureSim
+            let d1: Option<str> = try run_escape(mut run, "!! echo no")
+            let d2: Option<str> = try run_escape(mut run, "! echo no")
+            assert d1.is_none() && d2.is_none()
+            run.tier = .Tier1_ReadOnly
+            let d3: Option<str> = try run_escape(mut run, "!! echo no")
+            let d4: Option<str> = try run_escape(mut run, "! echo no")
+            assert d3.is_none() && d4.is_none()
+            run.tier = .Tier2_WorkspaceWrite
+            run.dry = true
+            let d5: Option<str> = try run_escape(mut run, "!! echo no")
+            let d6: Option<str> = try run_escape(mut run, "! echo no")
+            assert d5.is_none() && d6.is_none()
+        }
+    }
+}
+
+test "split verifier routes /verify to PDXH_VERIFIER_PORT preserves primary u.prompt anchor and /model switches live with identical Zone 0" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, LinuxFs } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let bin = std.sys.Fs.resolve("pdxh")?
+        std.sys.write_text("${tmp.path()}/a.txt", "verified-payload\n")?
+
+        let primary = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move primary)
+        let verifier = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move verifier)
+        let p_port = std.sys.Net.local_port(primary)?
+        let v_port = std.sys.Net.local_port(verifier)?
+
+        // Verify doctor probes split verifier port and fails closed on invalid PDXH_VERIFIER_PORT.
+        let bad_doc = std.sys.command(bin)
+        bad_doc.cwd = tmp.path()
+        bad_doc.env = .Some(["PATH=/usr/bin:/bin", "PDXH_ENGINE_PORT=$p_port", "PDXH_VERIFIER_PORT=99999"])
+        bad_doc.args = ["doctor", "--json"]
+        let bad_out = std.sys.run_bytes(bad_doc, 32768)?
+        assert bad_out.status == .Code(1)
+        assert std.text.from_utf8_slice(bad_out.stdout)?.contains("verifier.endpoint")
+
+        let opts = pty.SpawnOptions {
+            cwd: tmp.path(),
+            env: .Clear([
+                ("PDXH_ENGINE_PORT", "$p_port"),
+                ("PDXH_VERIFIER_PORT", "$v_port"),
+                ("PDXH_VERIFIER_MODEL", "qwen-verifier-2b"),
+            ]),
+        }
+        let p = pty.Pty.spawn(bin, ["chat", "primary-a", "read a.txt"], opts)?
+        defer dispose_pty(move p)
+
+        let cat_json = "{\"data\":[{\"id\":\"primary-a\",\"context_length\":32768},{\"id\":\"primary-b\",\"context_length\":131072}]}"
+        serve_catalog(primary, cat_json)?
+
+        let req1 = ""
+        let read_args = std.json.encode("{\"path\":\"a.txt\"}")
+        let call_ev = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"r1\",\"function\":{\"name\":\"fs_read\",\"arguments\":$read_args}}]}}]}\n\ndata: [DONE]\n\n"
+        let fd1 = fixture_request(primary, mut req1, call_ev)?
+        defer std.sys.Net.close_quiet(move fd1)
+
+        let req2 = ""
+        let ans_ev = "data: {\"choices\":[{\"delta\":{\"content\":\"read complete\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":940,\"completion_tokens\":6,\"prompt_tokens_details\":{\"cached_tokens\":800}}}\n\ndata: [DONE]\n\n"
+        let fd2 = fixture_request(primary, mut req2, ans_ev)?
+        defer std.sys.Net.close_quiet(move fd2)
+        let _ = until(mut p, "read complete")?
+
+        let z0_sys = std.json.Cursor.new(req2).field("messages")?.index(0)?.raw()?
+        let z0_tools = std.json.Cursor.new(req2).field("tools")?.raw()?
+
+        // /verify hits ONLY the verifier listener with qwen-verifier-2b, leaving primary u.prompt=940 intact!
+        p.write_all("/verify confirm a.txt was read\r")?
+        let v_req = ""
+        let v_ev = "data: {\"choices\":[{\"delta\":{\"content\":\"Pass\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":32}}}\n\ndata: [DONE]\n\n"
+        let vfd = fixture_request(verifier, mut v_req, v_ev)?
+        defer std.sys.Net.close_quiet(move vfd)
+        assert v_req.contains("\"model\":\"qwen-verifier-2b\"")
+        let _ = until(mut p, "Pass")?
+
+        p.write_all("/stats\r")?
+        let stats_view = until(mut p, "Last verifier")?
+        assert stats_view.contains("prompt 940") && stats_view.contains("cached 800")
+        assert stats_view.contains("qwen-verifier-2b:$v_port") && stats_view.contains("prompt 64")
+
+        // Live mid-session /model <id> switch updates model + context window without mutating Zone 0!
+        p.write_all("/model primary-b\r")?
+        serve_catalog(primary, cat_json)?
+        let switched_view = until(mut p, "Switched model to primary-b")?
+        assert switched_view.contains("131072")
+
+        p.write_all("second turn after switch\r")?
+        let req3 = ""
+        let fd3 = fixture_request(primary, mut req3, fixture_answer())?
+        defer std.sys.Net.close_quiet(move fd3)
+        assert req3.contains("\"model\":\"primary-b\"")
+        assert std.json.Cursor.new(req3).field("messages")?.index(0)?.raw()? == z0_sys
+        assert std.json.Cursor.new(req3).field("tools")?.raw()? == z0_tools
+        let _ = until(mut p, "finished")?
+        leave_session(mut p)?
+
+        provide { sql.sqlite.Open("${tmp.path()}/.pdxh/ledger.db", .{}) } {
+            let rows = ledger.history()?
+            assert rows.len() == 1 && rows[0].model == "primary-b"
+            assert sql.scalar<i64>("SELECT count(*) FROM tool_receipts WHERE tool='verifier' AND status=0", [])? == 1
+        }
+    }
+}
+
+test "v0.7.0 ledger migrates atomically titles sanitize to 64 chars and -c/-r resume sessions accurately" {
+    let dirty_title = "  \x1b[31mFix   the\n\nparser   bug\x1b[0m   with   extra   words   that   exceed   sixty   four   characters   easily  "
+    let clean_t = derive_session_title(dirty_title)
+    assert !clean_t.contains("\x1b") && !clean_t.contains("\n") && clean_t.len() <= 64
+    assert derive_session_title("API_KEY=leaked_value") == "[redacted]"
+
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.create_dir_mode("$root/.pdxh", 448)?
+
+        // 1. Seed a genuine v0.7.0 ledger schema (no parent_session / fork_turn / last_tokens / archived columns).
+        provide { WorkspaceFs(root), sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
+            sql.exec_script("""
+CREATE TABLE model_default(slot INTEGER PRIMARY KEY CHECK(slot=1), port INTEGER NOT NULL, id TEXT NOT NULL);
+CREATE TABLE sessions(session TEXT PRIMARY KEY);
+CREATE TABLE chat_sessions(
+ seq INTEGER PRIMARY KEY, session TEXT UNIQUE NOT NULL REFERENCES sessions,
+ model TEXT NOT NULL, port INTEGER NOT NULL, turn INTEGER NOT NULL,
+ title TEXT NOT NULL, updated TEXT NOT NULL, interrupted INTEGER NOT NULL,
+ snapshot TEXT NOT NULL, checksum TEXT NOT NULL);
+CREATE TABLE turns(session TEXT REFERENCES sessions, turn INTEGER, PRIMARY KEY(session, turn));
+""")?
+            let snap_a = ChatSnapshot {
+                version: 2, session: "s_alpha_111", model: "old-model", port: 8123, turn: 1, title: "alpha legacy",
+                context: Context { prefix: "frozen-a", tools: schemas(), messages: [message("user", "alpha hello"), message("assistant", "alpha reply")] },
+                prompts: [0], read_only: false, dry: false, staged: false, interrupted: false, mutation: 0,
+            }
+            let raw_a = std.json.encode(snap_a)
+            let _ = sql.exec("INSERT INTO sessions VALUES('s_alpha_111')", [])?
+            let _ = sql.exec("INSERT INTO turns VALUES('s_alpha_111',1)", [])?
+            let _ = sql.exec("INSERT INTO chat_sessions(session,model,port,turn,title,updated,interrupted,snapshot,checksum) VALUES('s_alpha_111','old-model',8123,1,'alpha legacy','2026-12-24T10:00Z',0,?,?)",
+                [sql.text(raw_a), sql.text(ledger.digest(std.bytes.of_str(raw_a)))])?
+
+            // Run open_ledger() additive migration and add a second newer session.
+            open_ledger()?
+            assert sql.scalar<str>("PRAGMA integrity_check", [])? == "ok"
+            let rows_after = ledger.history()?
+            assert rows_after.len() == 1 && rows_after[0].session == "s_alpha_111" && rows_after[0].parent_session == ""
+
+            let run_b = Run { session: "s_beta_222", turn: 1, title: "", prompts: [0], fs: overlay(),
+                context: Context { prefix: "frozen-b", tools: schemas(), messages: [message("user", "beta question"), message("assistant", "beta done")] } }
+            ledger.checkpoint(run_b, Model { id: "old-model", port: 8123 }, true)?
+            assert ledger.latest_session()? == "s_beta_222"
+            assert ledger.resolve_session("s_alp")? == "s_alpha_111"
+            let ambig: Option<str> = try ledger.resolve_session("s_")
+            assert ambig.is_none()
+        }
+
+        // 2. Test CLI `pdxh --plain -r` listing table without waking any worker.
+        let list_cmd = std.sys.command(bin)
+        list_cmd.cwd = root.clone()
+        list_cmd.args = ["--plain", "-r"]
+        let list_out = std.sys.run_bytes(list_cmd, 8192)?
+        assert list_out.status == .Code(0)
+        let table = std.text.from_utf8_slice(list_out.stdout)?
+        assert table.contains("s_beta_222") && table.contains("s_alpha_111") && table.contains("beta question")
+
+        // 3. Test CLI `pdxh --plain chat -c override-model` and PTY `pdxh -r s_alp`.
+        let cont_cmd = std.sys.command("/bin/sh")
+        cont_cmd.cwd = root.clone()
+        cont_cmd.env = .Some(["PATH=/usr/bin:/bin", "PDXH_ENGINE_PORT=8123"])
+        cont_cmd.args = ["-c", "printf '/title Custom Beta Title\\n/quit\\n' | \"$$1\" --plain chat -c override-model", "--", bin.clone()]
+        let cont_out = std.sys.run_bytes(cont_cmd, 8192)?
+        assert cont_out.status == .Code(0)
+        assert std.text.from_utf8_slice(cont_out.stderr)?.contains("session s_beta_222")
+        assert std.text.from_utf8_slice(cont_out.stdout)?.contains("Renamed · Custom Beta Title")
+
+        let res_cmd = std.sys.command("/bin/sh")
+        res_cmd.cwd = root.clone()
+        res_cmd.env = .Some(["PATH=/usr/bin:/bin", "PDXH_ENGINE_PORT=8123"])
+        res_cmd.args = ["-c", "printf '/quit\\n' | \"$$1\" --plain -r s_alp", "--", bin]
+        let res_out = std.sys.run_bytes(res_cmd, 8192)?
+        assert res_out.status == .Code(0)
+        assert std.text.from_utf8_slice(res_out.stderr)?.contains("session s_alpha_111")
+
+        provide { WorkspaceFs(root), sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
+            let restored = ledger.restore("s_beta_222")?
+            assert restored.model == "override-model" && restored.title == "Custom Beta Title"
+            assert restored.context.prefix == "frozen-b"
+        }
+    }
+}
+
+test "/rewind reverses post-turn WAL mutations refuses drifted files and exports 0600 md and jsonl" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.create_dir_mode("$root/.pdxh", 448)?
+        std.sys.Fs.create_dir_mode("$root/.pdxh/stage", 448)?
+        std.sys.write_text("$root/keep.txt", "t0\n")?
+        std.sys.write_text("$root/a.txt", "orig_a\n")?
+
+        let child_session = ""
+        provide { WorkspaceFs(root), WorkspaceChanges(root), sql.sqlite.Open(".pdxh/ledger.db", .{}),
+            NoShell, DisabledVerifier, Accept } {
+            open_ledger()?
+            let target = Model { id: "qwen-coder", port: 8123 }
+            let run = Run { session: "s_main", turn: 1, title: "debug tangent", fs: overlay(), context: freeze() }
+            let z0_prefix = run.context.prefix.clone()
+            let z0_tools = run.context.tools.clone()
+
+            // Turn 1: edit keep.txt (must survive rewind to T1).
+            run.prompts.push(run.context.messages.len())
+            run.context.messages.push(message("user", "turn one keep"))
+            ledger.checkpoint(run, target, true)?
+            let r_keep = execute(mut run, Call { id: "k0", tool: "fs_read", path: "keep.txt" })?
+            assert r_keep.status == 0
+            let e_keep = execute(mut run, Call { id: "k1", tool: "fs_edit", path: "keep.txt", tag: stamp("t0\n"), old: "t0", content: "t1_kept" })?
+            assert e_keep.status == 0
+            run.context.messages.push(message("assistant", "turn one done"))
+            ledger.checkpoint(run, target, false)?
+
+            // Turn 2: edit a.txt + record a failed check.
+            run.turn = 2
+            run.prompts.push(run.context.messages.len())
+            run.context.messages.push(message("user", "turn two dead end"))
+            ledger.checkpoint(run, target, true)?
+            let _ = execute(mut run, Call { id: "a0", tool: "fs_read", path: "a.txt" })?
+            let e_a1 = execute(mut run, Call { id: "a1", tool: "fs_edit", path: "a.txt", tag: stamp("orig_a\n"), old: "orig_a", content: "bad_a_t2" })?
+            assert e_a1.status == 0
+            let bad_sh = execute(mut run, Call { id: "sh_fail", tool: "shell_exec", command: "cargo test", timeout_ms: 1000 })?
+            assert bad_sh.status == 1
+            run.context.messages.push(message("assistant", "turn two failed"))
+            ledger.checkpoint(run, target, false)?
+
+            // Turn 3: edit a.txt again and create b.txt.
+            run.turn = 3
+            run.prompts.push(run.context.messages.len())
+            run.context.messages.push(message("user", "turn three deeper dead end"))
+            ledger.checkpoint(run, target, true)?
+            let e_a2 = execute(mut run, Call { id: "a2", tool: "fs_edit", path: "a.txt", tag: stamp("bad_a_t2\n"), old: "bad_a_t2", content: "bad_a_t3" })?
+            assert e_a2.status == 0
+            let w_b = execute(mut run, Call { id: "b1", tool: "fs_write", path: "b.txt", content: "temp_b\n" })?
+            assert w_b.status == 0
+            run.context.messages.push(message("assistant", "turn three still broken"))
+            run.context.metrics = engine.Metrics {
+                messages: run.context.messages.len(), reductions: 0, policy: "default",
+                usage: .Some(engine.Usage { prompt: 512, generated: 24, cached: .Some(300), reasoning: .None }),
+                first_ns: 12000000, elapsed_ns: 48000000,
+            }
+            ledger.checkpoint(run, target, false)?
+
+            // Drift refusal: external edit to b.txt MUST abort /rewind before mutating a.txt or forking!
+            std.sys.write_text("b.txt", "EXTERNAL_DRIFT\n")?
+            let (_, parsed_note) = parse_rewind_args("1 --note \"abandoned tangent; token=secret123\"")?
+            assert parsed_note.contains("[redacted]") && !parsed_note.contains("secret123")
+            let drifted: Option<str> = try rewind_session(mut run, target, 1, parsed_note)
+            assert drifted.is_none()
+            assert std.sys.Fs.read_text("a.txt")? == "bad_a_t3\n"
+            assert ledger.history()?.len() == 1
+
+            // Restore b.txt to committed T3 bytes and execute /rewind 1 --note "...".
+            std.sys.write_text("b.txt", "temp_b\n")?
+            let (rt, clean_note) = parse_rewind_args("1 --note \"wrong parser assumption\"")?
+            assert rt == 1
+            child_session = rewind_session(mut run, target, rt, clean_note)?
+
+            // Verify disk synchronized: T1 keep.txt preserved, T2..T3 a.txt restored & b.txt removed!
+            assert std.sys.Fs.read_text("keep.txt")? == "t1_kept\n"
+            assert std.sys.Fs.read_text("a.txt")? == "orig_a\n"
+            assert !std.sys.Fs.exists("b.txt")?
+
+            // Verify forked session anchored at T1 with intact Zone 0 and Zone 1 rewind summary!
+            let rewound = ledger.restore(child_session)?
+            assert rewound.turn == 1 && rewound.parent_session == "s_main" && rewound.fork_turn == 1
+            assert rewound.context.prefix == z0_prefix && rewound.context.tools == z0_tools
+            assert rewound.context.metrics.usage.is_none()
+            let last_msg = rewound.context.messages[rewound.context.messages.len() - 1]
+            assert last_msg.contains("[rewind summary from turns 2..3]")
+            assert last_msg.contains("a.txt") && last_msg.contains("b.txt")
+            assert last_msg.contains("sh_fail") && last_msg.contains("wrong parser assumption")
+
+            // Verify export_session writes 0600 md and jsonl with diffs, stamps, rewind markers, and zero leaks.
+            let md_path = export_session(rewound, "md", "")?
+            assert md_path == ".pdxh/exports/$child_session.md"
+            assert (std.sys.Fs.lstat(md_path)?.mode & 63) == 0
+            let md_body = std.sys.Fs.read_text(md_path)?
+            assert md_body.contains("fork: s_main @ T1") && md_body.contains("[rewind summary from turns 2..3]")
+            assert !md_body.contains(z0_prefix) && !md_body.contains("\x1b")
+
+            let parent_snap = ledger.verified("s_main")?
+            let parent_md = export_session(parent_snap, "md", "")?
+            let parent_md_body = std.sys.Fs.read_text(parent_md)?
+            assert parent_md_body.contains("## receipts") && parent_md_body.contains("+t1_kept") && parent_md_body.contains("## telemetry")
+        }
+
+        // Verify CLI `pdxh export <session> --format jsonl` produces valid 0600 NDJSON lines.
+        let exp_cmd = std.sys.command(bin)
+        exp_cmd.cwd = root.clone()
+        exp_cmd.args = ["export", "s_main", "--format", "jsonl"]
+        let exp_out = std.sys.run_bytes(exp_cmd, 8192)?
+        assert exp_out.status == .Code(0)
+        let jsonl_rel = std.text.from_utf8_slice(exp_out.stdout)?.trim()
+        assert jsonl_rel == ".pdxh/exports/s_main.jsonl"
+        let jsonl_full = "$root/$jsonl_rel"
+        assert (std.sys.Fs.lstat(jsonl_full)?.mode & 63) == 0
+        let jsonl_text = std.sys.Fs.read_text(jsonl_full)?
+        assert jsonl_text.contains("\"type\":\"session\"") && jsonl_text.contains("\"type\":\"receipt\"") && jsonl_text.contains("\"type\":\"metrics\"")
+        for line in jsonl_text.lines() {
+            if !line.trim().is_empty() { assert (try std.json.Cursor.new(line).raw()).is_ok() }
+        }
+    }
+}

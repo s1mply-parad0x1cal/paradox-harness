@@ -7,7 +7,7 @@ pub struct SessionOp { kind: Operation, id: str, title: str, arg: str = "" }
 priv fn session_command(cmd: str, run: Run) -> Option<SessionOp> {
     let end = cmd.find_from(" ", 0) ?? cmd.len()
     let name = cmd[0..end]
-    let kind = if name == "/rename" { Operation.Rename } else if name == "/fork" { Operation.Fork }
+    let kind = if name == "/rename" || name == "/title" { Operation.Rename } else if name == "/fork" { Operation.Fork }
         else if name == "/delete" { Operation.Delete } else if name == "/export" { Operation.Export }
         else { return .None }
     .Some(SessionOp { kind, id: run.session.clone(), title: run.title.clone(), arg: cmd[end..cmd.len()].trim() })
@@ -57,9 +57,15 @@ priv fn apply_session(mut run: Run, op: SessionOp, mut notice: str) -> Selection
             if active { return .Fresh }
         },
         .Export => {
-            let format = if op.arg.is_empty() { "md" } else { op.arg.clone() }
-            if format != "md" && format != "json" { notice = "Use /export md or /export json"; return .Cancel }
-            let path = export_chat(ledger.verified(op.id)?, format)?
+            let raw = op.arg.trim()
+            let sp = raw.find_from(" ", 0) ?? raw.len()
+            let format = if raw.is_empty() { "md" } else { raw[0..sp].trim() }
+            let out_path = if sp < raw.len() { raw[sp..raw.len()].trim() } else { "" }
+            if format != "md" && format != "jsonl" && format != "json" {
+                notice = "Use /export [md|jsonl|json] [path]"
+                return .Cancel
+            }
+            let path = export_session(ledger.verified(op.id)?, format, out_path)?
             notice = "Exported $path"
         },
     }
