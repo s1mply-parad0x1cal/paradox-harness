@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OUT_DIR="${ROOT_DIR}/dist"
+VERSION=""
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/package-release.sh [--version vX.Y.Z] [--out-dir DIR]
+
+Builds a portable Linux x86-64 release binary (BLOOD_CPU=generic), runs
+blood check, native tests, blood lint, and dynamic linkage verification
+(libc.so.6 + libm.so.6 only), then packages:
+  <out-dir>/pdxh-<version>-linux-x86_64.tar.gz
+  <out-dir>/SHA256SUMS.txt
+
+Options:
+  --version VERSION  Release version tag (default: git exact tag or v0.9.0-rc1)
+  --out-dir DIR      Output directory (default: <repo>/dist)
+  -h, --help         Show this help text
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --version)
+            [[ $# -ge 2 ]] || { echo "error: --version requires a value" >&2; exit 2; }
+            VERSION="$2"
+            shift 2
+            ;;
+        --out-dir)
+            [[ $# -ge 2 ]] || { echo "error: --out-dir requires a path" >&2; exit 2; }
+            OUT_DIR="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "error: unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+cd "$ROOT_DIR"
+
+if [[ -z "$VERSION" ]]; then
+    VERSION="$(git describe --tags --exact-match 2>/dev/null || printf 'v0.9.0-rc1')"
+fi
+if [[ ! "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._]+)?$ ]]; then
+    echo "error: invalid release version '$VERSION'" >&2
+    exit 2
+fi
+if [[ "$VERSION" != v* ]]; then
+    VERSION="v${VERSION}"
+fi
+
+if [[ -x "${ROOT_DIR}/.toolchain/blood" ]]; then
+    export PATH="${ROOT_DIR}/.toolchain:${PATH}"
+fi
+export BLOOD_CC="${BLOOD_CC:-$(command -v clang)}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${ROOT_DIR}/.blood/cache}"
+
+for req in LICENSE THIRD-PARTY-NOTICES.md README.md templates; do
+    if [[ ! -e "${ROOT_DIR}/${req}" ]]; then
+        echo "error: missing required release asset '${req}'" >&2
+        exit 1
+    fi
+done
+
+echo "==> Compiler: $(blood --version)"
+echo "==> Running BLOOD_CPU=generic blood check..."
+BLOOD_CPU=generic blood check
+
+echo "==> Building portable binary (BLOOD_CPU=generic)..."
+BLOOD_CPU=generic blood build -o ./pdxh
+
+echo "==> Running native test suite..."
+blood test --engine native
+
+echo "==> Running blood lint..."
+blood lint src tests
+
+echo "==> Auditing ELF dynamic dependencies (libc.so.6 + libm.so.6 only)..."
+NEEDED_LIBS="$(readelf -d ./pdxh | awk '/\(NEEDED\)/ { gsub(/\[|\]/, "", $NF); print $NF }' | LC_ALL=C sort)"
+EXPECTED_LIBS="$(printf 'libc.so.6\nlibm.so.6')"
+if [[ "$NEEDED_LIBS" != "$EXPECTED_LIBS" ]]; then
+    echo "error: unexpected dynamic library dependencies on ./pdxh:" >&2
+    printf '%s\n' "$NEEDED_LIBS" >&2
+    exit 1
+fi
+
+PKG_STEM="pdxh-${VERSION}-linux-x86_64"
+TARBALL="${PKG_STEM}.tar.gz"
+STAGE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/pdxh-pkg.XXXXXXXX")"
+cleanup() {
+    rm -rf "$STAGE_TMP"
+}
+trap cleanup EXIT
+
+BUNDLE_DIR="${STAGE_TMP}/${PKG_STEM}"
+mkdir -p "${BUNDLE_DIR}"
+install -m 0755 "${ROOT_DIR}/pdxh" "${BUNDLE_DIR}/pdxh"
+install -m 0644 "${ROOT_DIR}/LICENSE" "${BUNDLE_DIR}/LICENSE"
+install -m 0644 "${ROOT_DIR}/THIRD-PARTY-NOTICES.md" "${BUNDLE_DIR}/THIRD-PARTY-NOTICES.md"
+install -m 0644 "${ROOT_DIR}/README.md" "${BUNDLE_DIR}/README.md"
+cp -R "${ROOT_DIR}/templates" "${BUNDLE_DIR}/templates"
+find "${BUNDLE_DIR}/templates" -type d -exec chmod 0755 {} +
+find "${BUNDLE_DIR}/templates" -type f -exec chmod 0644 {} +
+
+mkdir -p "$OUT_DIR"
+OUT_ABS="$(cd "$OUT_DIR" && pwd)"
+LC_ALL=C tar --owner=0 --group=0 --numeric-owner -C "$STAGE_TMP" -czf "${OUT_ABS}/${TARBALL}" "$PKG_STEM"
+
+(
+    cd "$OUT_ABS"
+    if [[ -f SHA256SUMS.txt ]]; then
+        grep -v -E "[ *]${TARBALL}\$" SHA256SUMS.txt > SHA256SUMS.txt.tmp || true
+        mv -f SHA256SUMS.txt.tmp SHA256SUMS.txt
+    fi
+    sha256sum "$TARBALL" >> SHA256SUMS.txt
+    LC_ALL=C sort -u -k2,2 SHA256SUMS.txt -o SHA256SUMS.txt
+)
+
+echo "==> Packaged: ${OUT_ABS}/${TARBALL}"
+cat "${OUT_ABS}/SHA256SUMS.txt"

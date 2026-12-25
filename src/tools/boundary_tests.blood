@@ -1,7 +1,7 @@
 namespace pdxh
 
 test "PEM redaction precedes ranges, regex search, spill and cross-session access" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
         ledger.init()?
         ledger.begin("first", 1)?
         let run = Run { session: "first", turn: 1, fs: overlay(), context: freeze() }
@@ -27,7 +27,7 @@ test "PEM redaction precedes ranges, regex search, spill and cross-session acces
 }
 
 test "headless denies Tier 2 edits and creates regardless of interface" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
         ledger.init()?
         std.sys.write_text("a", "before")?
         for id in ["plain", "tui"] {
@@ -65,7 +65,7 @@ priv layer FailSecond: Changes needs { std.sys.Fs } {
 }
 
 test "race during approval cannot wedge live overlay or expose phantom content" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, RaceApproval } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, RaceApproval } {
         ledger.init()?
         ledger.begin("s", 1)?
         std.sys.write_text("a", "before")?
@@ -77,7 +77,7 @@ test "race during approval cannot wedge live overlay or expose phantom content" 
 }
 
 test "partial dry flush reconciles a failed write and leaves later items retryable" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, FailSecond, NoShell, DisabledVerifier, Accept } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, FailSecond, NoShell, DisabledVerifier, Accept } {
         ledger.init()?
         ledger.begin("s", 1)?
         let run = Run { session: "s", turn: 1, dry: true, fs: overlay(), context: freeze() }
@@ -102,7 +102,7 @@ data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"dup","function":{"nam
 
 data: [DONE]
 """
-    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept,
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept,
         engine.Silent, engine.Tape("$tape\n\n") } {
         ledger.init()?
         ledger.begin("s", 1)?
@@ -127,7 +127,7 @@ priv layer EvidenceVerifier: Verifier {
 }
 
 test "model verifier requires consent and durable successful current-turn evidence" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, EvidenceVerifier, Accept } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, EvidenceVerifier, Accept } {
         ledger.init()?
         ledger.begin("s", 1)?
         let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
@@ -161,7 +161,7 @@ test "model verifier requires consent and durable successful current-turn eviden
 }
 
 test "nested rules survive compacting large reads and pinned skills reject changed bytes" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
         ledger.init()?
         ledger.begin("s", 1)?
         std.sys.Fs.make_dir_all("skills/dev")?
@@ -188,7 +188,7 @@ test "nested rules survive compacting large reads and pinned skills reject chang
 }
 
 test "large scratch reread never spills a second log" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate, SimChanges } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate, SimChanges } {
         ledger.init()?
         ledger.begin("s", 1)?
         let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }

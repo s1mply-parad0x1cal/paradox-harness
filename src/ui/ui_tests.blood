@@ -92,10 +92,7 @@ test "PTY restores canonical echo on quit SIGINT and SIGTERM" {
             assert p.line_mode() == .RawNoEcho
             if i == 0 { p.write_all("/quit\r")? }
             else { p.signal(if i == 1 { .Interrupt } else { .Terminate })? }
-            for _ in 0..100 {
-                if p.line_mode() == .CanonicalEcho { break }
-                std.sys.Clock.sleep(std.time.millis(10))
-            }
+            provide { SandboxSys } { assert wait_pid_exit(p.process_id().raw().to_i32(), 3000) }
             assert p.line_mode() == .CanonicalEcho
         }
     }
@@ -112,12 +109,7 @@ test "plain TTY and redirected stdin use the line interface without ANSI" {
         assert p.line_mode() == .CanonicalEcho
         p.write_all("/undo\r")?
         let _ = until(mut p, "No matching edit")?
-        p.write_all("/quit\r")?
-        for _ in 0..100 {
-            if p.try_wait().is_some() { break }
-            std.sys.Clock.sleep(std.time.millis(10))
-        }
-        assert p.try_wait() == .Some(.Exited(0))
+        leave_session(mut p)?
         let cmd = std.sys.command(bin)
         cmd.args = ["chat", "offline"]
         cmd.cwd = tmp.path()
@@ -224,7 +216,8 @@ test "PTY MuxApprovalGate reviews real overwrite by chord then Unix peer" {
                 let data = std.bytes.Bytes.new()
                 assert test_ready(probe) && std.sys.Net.recv(probe, mut data)? > 0
                 std.sys.Net.send(probe, "{\"decision\":\"allow_scope\",\"nonce\":\"wrong\"}\n")?
-                std.sys.Clock.sleep(std.time.millis(50))
+                let drain = std.bytes.Bytes.new()
+                assert test_ready(probe) && std.sys.Net.recv(probe, mut drain)? == 0
                 assert std.sys.Fs.read_text(path)? == "red"
                 p.write_all("y")?
             }
@@ -264,7 +257,7 @@ test "Escape deadline survives frequent SSE ticks and Ctrl C stops a request" {
 }
 
 test "interactive review rejects edits without consent and dry commit retains original turn" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
         ledger.init()?
         ledger.begin("t", 1)?
         std.sys.write_text("a", "base")?
@@ -368,7 +361,7 @@ test "sessions is empty without initialization and does not need an active write
 
 test "line mode sanitizes engine content and verbose reasoning on both descriptors" {
     let tape = "data: {\"choices\":[{\"delta\":{\"content\":\"<think>\\u001b[31mtrace</think>\\u001b[2Janswer\"}}]}\n\ndata: [DONE]\n\n"
-    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Stdio.Capture, LiveMonitor(true, false),
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Stdio.Capture, LiveMonitor(true, false),
         engine.Tape(tape), SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
         ledger.init()?
         ledger.begin("s", 1)?
@@ -410,7 +403,7 @@ test "PTY interrupts an approved foreground shell and consumes no stale redirect
         defer std.sys.Net.close_quiet(move fd)
         let _ = until(mut p, "Approve?")?
         p.write_all("y")?
-        std.sys.Clock.sleep(std.time.millis(200))
+        let _ = until(mut p, "Esc cancel")?
         let steer = "${tmp.path()}/.pdxh/steer"
         std.sys.write_text(steer, "old redirect")?
         let file = std.sys.Fs.open(steer, .Read)?

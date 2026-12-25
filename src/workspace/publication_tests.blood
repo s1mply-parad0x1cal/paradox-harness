@@ -16,7 +16,7 @@ priv layer LateSyncFailure: Changes needs { std.sys.Fs } {
 }
 
 test "unreadable publication stays pending until recovery restores undo rights" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, NoShell, DisabledVerifier, Accept } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, NoShell, DisabledVerifier, Accept } {
         ledger.init()?
         ledger.begin("s", 1)?
         let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
@@ -37,7 +37,7 @@ test "unreadable publication stays pending until recovery restores undo rights" 
 }
 
 test "stale rejection never grants undo for an identical competing create" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, NoShell, DisabledVerifier, Accept, FailSecond } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, NoShell, DisabledVerifier, Accept, FailSecond } {
         ledger.init()?
         ledger.begin("s", 1)?
         let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
@@ -63,7 +63,7 @@ priv layer DirectoryDuringApproval: gate.ApprovalGate needs { std.sys.Fs } {
 }
 
 test "file kind change during approval abandons the unjournaled live receipt" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, DirectoryDuringApproval } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, DirectoryDuringApproval } {
         ledger.init()?
         ledger.begin("s", 1)?
         let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
@@ -77,7 +77,7 @@ test "file kind change during approval abandons the unjournaled live receipt" {
 }
 
 test "post-publication failure with readable new bytes recovers as committed" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, NoShell, DisabledVerifier, Accept, LateSyncFailure } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, NoShell, DisabledVerifier, Accept, LateSyncFailure } {
         ledger.init()?
         ledger.begin("s", 1)?
         let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
@@ -90,7 +90,7 @@ test "post-publication failure with readable new bytes recovers as committed" {
 }
 
 test "preflight read failure abandons the live receipt and preserves the original file" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
         ledger.init()?
         ledger.begin("s", 1)?
         std.sys.write_text("a", "original")?
@@ -142,7 +142,7 @@ priv layer UnknownWrite: Changes needs { std.sys.Fs } {
 }
 
 test "uncertain publication keeps its receipt pending and blocks a second journal" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, NoShell, DisabledVerifier, Accept, UnknownWrite } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, NoShell, DisabledVerifier, Accept, UnknownWrite } {
         ledger.init()?
         ledger.begin("s", 1)?
         let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }

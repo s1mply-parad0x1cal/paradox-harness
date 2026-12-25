@@ -1,0 +1,143 @@
+# Changelog
+
+All notable changes to `paradox-harness` (`pdxh`) are documented in this file.
+
+## [v0.9.0-rc1] — Unreleased (Gate 14A: Blood `0.0.22`, Release Packaging & Public Readiness)
+
+### Changed
+- Upgraded pinned toolchain and lockfile from Blood `0.0.19` to **Blood `0.0.22`** (`CACHE_FORMAT`
+  34, `b2.sig.v16`), reconciling `sql.sqlite.Memory` `std.sys.Clock` wiring and `is`-pattern cursor
+  semantics across all modules and test suites.
+- Standardized release builds on `BLOOD_CPU=generic` for portable Linux x86-64 binaries linking
+  exclusively `libc.so.6` and `libm.so.6`.
+- Refactored `scripts/smoke.sh` to take explicit CLI model IDs or `PDXH_SMOKE_MODEL` /
+  `PDXH_ENGINE_PORT` with `--help` usage instead of workstation-specific default aliases.
+- Overhauled `README.md` and expanded `.gitignore` to block `dist/`, `*.db*`, `*.log`, and release
+  archives.
+
+### Added
+- `scripts/bootstrap-toolchain.sh`: Downloads and SHA-256-verifies pinned Blood `0.0.22` into
+  `.toolchain/` and purges stale compiler caches.
+- `scripts/package-release.sh`: Builds portable `BLOOD_CPU=generic` `./pdxh`, runs check/test/lint
+  and `readelf -d` `libc`+`libm` assertions, and produces `dist/pdxh-<version>-linux-x86_64.tar.gz`
+  plus `dist/SHA256SUMS.txt`.
+- `scripts/install.sh`: Verified end-user installer and atomic in-place upgrader (`--version`,
+  `--prefix`, `--data-dir`, `--from-dist`, `--uninstall`) verifying `SHA256SUMS.txt` prior to
+  extraction without modifying shell RC files.
+- Public repository documentation: `LICENSE` (MIT), `THIRD-PARTY-NOTICES.md`, `SECURITY.md`,
+  `CONTRIBUTING.md`, and `CHANGELOG.md`.
+
+---
+
+## [v0.8.0] — 2026-12-25 (Gate 13: Operator Escapes, Split Verifier, Continuity & Rewind)
+
+### Added
+- Sandboxed operator shell escapes in TUI and `--plain` chat: `!!<cmd>` (inspect-only inside
+  `__sandbox_init`, zero context/KV impact) and `!<cmd>` (`post_execute`-scrubbed, SQLite-receipted,
+  staged onto the next Zone 1 user prompt with `[+N staged !cmd]` status badge and `/pending [clear]`).
+- Split verifier worker routing via `PDXH_VERIFIER_PORT` and `PDXH_VERIFIER_MODEL` so `/verify` and
+  `harness_ctl(verify_subagent)` preserve the primary model's hot KV slot and `u.prompt` budget
+  anchor, with separate verifier telemetry in receipts, `/stats`, and `pdxh doctor`.
+- Live in-session `/model [id|list]` switching that updates model capacity and clears stale prompt
+  anchors while keeping Zone 0 byte-identical.
+- CLI session continuity flags (`-c`/`--continue`, `chat -c [model]`, `-r [session_prefix]` /
+  `--resume`), 64-character scrubbed/ANSI-stripped auto-titles, `/title <text>`, and atomic
+  `BEGIN IMMEDIATE` additive SQLite migration for `v0.5.2`–`v0.7.0` ledgers.
+- `/rewind <turn> [--note "..."]` reversing post-`<turn>` committed WAL file edits after full
+  pre-flight byte verification, forking at `<turn>`, and appending a scrubbed Zone 1
+  `[rewind summary from turns M..N]`.
+- `./pdxh export [SESSION] [--format md|jsonl] [--out PATH]` and `/export [md|jsonl]` writing
+  atomic `0600` Markdown reports or NDJSON event logs with edit diffs, BLAKE3 stamps, compaction
+  and rewind markers, and telemetry (`133/133` native tests).
+
+---
+
+## [v0.7.0] — 2026-12-24 (Gate 12: Self-Hosting Profiles, `git_inspect`, Build Cache & `doctor`)
+
+### Added
+- Hardened read-only `git_inspect` tool (`status`, `diff`, `log`, `show`, `blame`) executing
+  `/usr/bin/git` directly via `execve` inside `__git_sandbox` with secret masking, disabled
+  hooks/protocols/external diffs, flag-injection guards, Tier 1 zero-disk-spill truncation, and
+  `v0.6.0` snapshot restore migration.
+- Host-isolated persistent `.pdxh/build-cache/{xdg,blood,target}` (`PDXH_BUILD_CACHE=on|off`,
+  `PDXH_CACHE_MAX_MIB=2048` pre-launch quota check, `pdxh cache [status|clean]`, `/cache`) keeping
+  `/work/.pdxh` masked `0000`.
+- Read-only `/work/.toolchain` sandbox passthrough (`PDXH_MASK_TOOLCHAIN=0|1`) enabling
+  self-hosted Blood checks inside `shell_exec` while keeping `.toolchain` blocked in file tools.
+- `PDXH_SANDBOX_PROFILE=build|strict` resource profiles (`ovl:build`, `ovl:strict`, `memfd:build`,
+  `memfd:strict`) without weakening the x86-64 BPF `seccomp` allowlist.
+- `./pdxh doctor [--json] [--require-engine]` and TUI `/doctor` probing VFS syscalls, leases, locks,
+  live user-namespace/OverlayFS/seccomp sandbox execution, SQLite WAL health, build-cache quota,
+  local tools, and `/v1/models` (`129/129` native tests).
+
+---
+
+## [v0.6.0] — 2026-12-24 (Gate 11: Dynamic Context Budgeting & KV-Aware Compaction)
+
+### Added
+- Automatic `/v1/models` capacity discovery (`context_length` / `max_model_len`, up to 262,144
+  tokens), `PDXH_CONTEXT_LIMIT`, `PDXH_MAX_TOKENS`, and `PDXH_CONTEXT_PRESSURE` (`warn,auto,stop`).
+- Non-destructive KV-prefix-preserving Zone 1 compaction (`/compact`, `/compact preview`,
+  `/context [history]`, `/budget`, `/stats`, `harness_ctl(prune_subtask)`), version 2 projection
+  snapshots with BLAKE3 integrity verification, and monotonic asymmetric reduction credit
+  (`124/124` native tests).
+
+---
+
+## [v0.5.2] & [v0.5.1] — 2026-12-24 (Security Hardening Pass)
+
+### Fixed & Changed
+- Workspace-local `.pdxh/approve.sock` protocol with mandatory `SO_PEERCRED` check, cryptographic
+  nonce matching, and transient `accept` recovery; TUI confirmation type-ahead draining.
+- Session-isolated scrubbed `.pdxh/scratch/` logs, PEM redaction prior to ranged reads and regex
+  search, mandatory Tier 2 approval across creates/edits/overwrites, duplicate `call_id` rejection,
+  WAL reconciliation on publication errors, combined dry-mode `/diff`, and `--worktree` Git filter
+  refusal (`92/92` native tests).
+
+---
+
+## [v0.5.0] — 2026-12-23 (Gate 10: TUI Session Management)
+
+### Added
+- In-picker and slash-command session management: `/rename`, `/fork`, `/delete` (confirmation-gated
+  while preserving receipts and `/undo`), and create-only `0600` `/export` (`64/64` native tests).
+
+---
+
+## [v0.4.0] — 2026-12-23 (Gate 9: Persistent Sessions, History & Resume)
+
+### Added
+- Atomic SQLite `chat_sessions` checkpoints preserving frozen Zone 0 prefix/schemas, skill digests,
+  turn numbering, and interrupted-turn flags, plus `pdxh sessions` and `pdxh resume` (`54/54`
+  native tests).
+
+---
+
+## [v0.3.1] & [v0.3.0] — 2026-12-23 (Gate 8: Interactive Blood TUI & Model Discovery)
+
+### Added
+- Full-screen terminal UI (`pkg/terminal` + `pkg/tui`), optionless loopback `/v1/models` picker
+  remembering workspace defaults, `@` gitignore-aware fuzzy path completion, collapsible 5-line
+  reasoning preview (`Ctrl+O`), live stream steering (`Ctrl+S` / `.pdxh/steer`), and dual
+  keyboard + Unix socket approval (`47/47` native tests).
+
+---
+
+## [v0.2.0] — 2026-12-23 (Gates 6–7: Transactional Pinned VFS & Zero-Dep Kernel Sandbox)
+
+### Added
+- `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` pinned workspace VFS, `F_SETLEASE` read leases,
+  `O_TMPFILE` + `RENAME_NOREPLACE` staged publication, exclusive `workspace.lock`, SQLite WAL
+  `mutation_intents` crash recovery, verified `/undo`, zero-dependency user-namespace +
+  OverlayFS/`memfd` + x86-64 BPF `seccomp` sandbox (`__sandbox_init`), and `--worktree` detached
+  Git isolation (`33/33` native tests).
+
+---
+
+## [v0.1.0] — 2026-12-22 (Gates 1–5: Core Loop, Formal Policy Gate & Offline Replay)
+
+### Added
+- Frozen Zone 0 system prompt and tool schemas, loopback OpenAI SSE streaming client with `<think>`
+  separation, `pkg/verify` model-checked Tier 0–3 policy gate, BLAKE3 stamp-verified `fs_read` /
+  `fs_edit` / `fs_write`, gitignore-aware `code_search`, deterministic `replay [--fault]` over
+  `SimFs`, and isolated `ReadOnlyVerifier`.

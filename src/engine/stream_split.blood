@@ -62,7 +62,8 @@ pub fn event(mut response: Response, data: str) -> str fails { Error, std.json.B
     let .Some(delta) = choice.opt_field("delta")? else { return "" }
     let part = split(mut response.state, delta.str_or("content", "")?)
     response.answer.push(part.answer)
-    if delta.opt_field("tool_calls")? is .Some(items) {
+    if delta.opt_field("tool_calls")? is .Some(found_items) {
+        let items = found_items
         while items.next_elem()? is .Some(item) {
             let i = item.u64_or("index", 0)?
             if i >= 16 || i > response.calls.len() { fail .Limit }

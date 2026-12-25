@@ -23,7 +23,7 @@ priv fn reduce_fixture(mut run: Run) needs { sql.Db } fails { sql.Error, Problem
 }
 
 test "one hundred turns keep Zone 0 and complete call pairs through repeated compaction" {
-    provide { sql.sqlite.Memory } {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
         ledger.init()?
         let run = fixture_run()
         let digest = frozen_digest(run.context)
@@ -46,7 +46,7 @@ test "one hundred turns keep Zone 0 and complete call pairs through repeated com
 }
 
 test "manual preview is deterministic and applying it twice is a no-op" {
-    provide { sql.sqlite.Memory } {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
         ledger.init()?
         let run = fixture_run()
         add_exchange(mut run, "shell_exec", "a", "exit: 0\nwhole output to compress", 0)?
@@ -61,7 +61,7 @@ test "manual preview is deterministic and applying it twice is a no-op" {
 }
 
 test "compaction keeps failures staged edits dispatched jobs and reversed writes" {
-    provide { sql.sqlite.Memory } {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
         ledger.init()?
         let run = fixture_run()
         run.dry = true
@@ -73,7 +73,7 @@ test "compaction keeps failures staged edits dispatched jobs and reversed writes
 }
 
 test "loaded skills nested rules and steering remain visible" {
-    provide { sql.sqlite.Memory } {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
         ledger.init()?
         let run = fixture_run()
         add_exchange(mut run, "harness_ctl", "a", "loaded skill body must be retained", 0)?
@@ -88,7 +88,7 @@ test "loaded skills nested rules and steering remain visible" {
 }
 
 test "active interrupted and mismatched evidence cannot be elided" {
-    provide { sql.sqlite.Memory } {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
         ledger.init()?
         let run = fixture_run()
         add_exchange(mut run,"fs_read","a","original long read text",0)?
@@ -101,7 +101,7 @@ test "active interrupted and mismatched evidence cannot be elided" {
 }
 
 test "model pruning refuses ambiguous IDs across turns and scopes exact matches" {
-    provide { sql.sqlite.Memory } {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
         ledger.init()?
         let run = fixture_run()
         for id in ["a","b","a"] { add_exchange(mut run,"fs_read",id,"long result with evidence",0)? }
@@ -112,7 +112,7 @@ test "model pruning refuses ambiguous IDs across turns and scopes exact matches"
 }
 
 test "automatic compaction preserves the longest sufficient request prefix" {
-    provide { sql.sqlite.Memory } {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
         ledger.init()?
         let run = fixture_run()
         run.context.limit = 4096
@@ -129,7 +129,7 @@ test "automatic compaction preserves the longest sufficient request prefix" {
 }
 
 test "nonrecoverable context pressure never prunes user text" {
-    provide { sql.sqlite.Memory } {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
         ledger.init()?
         let run = fixture_run()
         run.context.limit = 96
@@ -140,7 +140,7 @@ test "nonrecoverable context pressure never prunes user text" {
 }
 
 test "compacted file evidence keeps the stamp and independent receipt" {
-    provide { sql.sqlite.Memory } {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
         ledger.init()?
         let run = fixture_run()
         let tag = stamp("original")
@@ -186,7 +186,7 @@ test "failed checkpoint transaction leaves the prior projection intact" {
 }
 
 test "invalid projection checksum prefix and offsets fail before indexing" {
-    provide { sql.sqlite.Memory } {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
         ledger.init()?
         let run = fixture_run()
         add_exchange(mut run,"fs_read","id","a longer tool response",0)?
@@ -220,7 +220,7 @@ test "version one sessions migrate without replacing frozen bytes" {
 }
 
 test "anchored compaction handles high and low tokenizer density across multi-step reductions" {
-    provide { sql.sqlite.Memory } {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
         ledger.init()?
         let dense = fixture_run()
         dense.context.limit = 32768
@@ -300,7 +300,7 @@ test "version one restore re-enables pruned subtree rules and emits one idempote
 }
 
 test "active multi-step turns oversized nested rules and spoofed stamps respect boundaries" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
         ledger.init()?
         let active = fixture_run()
         active.turn = 1

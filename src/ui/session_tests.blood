@@ -1,15 +1,28 @@
 namespace pdxh
 
-priv fn leave_session(mut p: pty.Pty) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
-    p.write_all("/quit\r")?
-    for _ in 0..100 {
-        if p.try_wait() is .Some(status) {
-            if status != .Exited(0) { fail std.sys.io(.Invalid, "session exit") }
-            return
-        }
-        std.sys.Clock.sleep(std.time.millis(10))
+priv fn wait_pty_exit(mut p: pty.Pty) -> Option<pty.ExitStatus>
+    needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let drain = std.bytes.Bytes.new()
+    let deadline = std.perf.now_ns() + 5000000000
+    loop {
+        if p.try_wait() is .Some(status) { return .Some(status) }
+        let now = std.perf.now_ns()
+        if now >= deadline { return p.try_wait() }
+        if p.read_within(mut drain, std.time.nanos(deadline - now))? == 0 { break }
     }
-    fail std.sys.io(.TimedOut, "session exit")
+    let .Ok(null_fd) = try std.os.open("/dev/null", std.os.O_RDONLY | std.os.O_CLOEXEC, 0) else { return p.try_wait() }
+    defer std.os.close_quiet(move null_fd)
+    let empty = std.os.poll_batch_fd(null_fd.borrow(), 0)
+    while std.perf.now_ns() < deadline {
+        if p.try_wait() is .Some(status) { return .Some(status) }
+        let _ = std.os.Libc.poll(mut empty, std.ffi.CNfds.from_u64(0), 1) ?? 0
+    }
+    p.try_wait()
+}
+
+priv fn leave_session(mut p: pty.Pty) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    p.write_all("/quit\r")?
+    if wait_pty_exit(mut p)? != .Some(.Exited(0)) { fail std.sys.io(.Invalid, "session exit") }
 }
 
 test "PTY history restores the same chat and continues turn numbers without leaking reasoning or host tier" {
@@ -86,10 +99,7 @@ test "PTY interrupted stream persists prompt only, enforces port pin and resumes
         defer std.sys.Net.close_quiet(move stream)
         let _ = until(mut p, "unsaved-partial")?
         p.signal(.Terminate)?
-        for _ in 0..100 {
-            if p.try_wait().is_some() { break }
-            std.sys.Clock.sleep(std.time.millis(10))
-        }
+        let _ = wait_pty_exit(mut p)?
         let id = provide { sql.sqlite.Open("${tmp.path()}/.pdxh/ledger.db", .{}) } {
             let rows = ledger.history()?
             assert rows.len() == 1 && rows[0].interrupted

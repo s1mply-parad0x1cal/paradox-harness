@@ -66,7 +66,8 @@ test "shell sandbox has an ephemeral workspace, private tmp and isolated namespa
         assert check_shell("printf x > '$marker'", 5000, false)?.status != 0
         let bg = check_shell("printf x > '$marker'", 1000, true)?
         assert bg.status == 202 && bg.output.starts_with("job: ")
-        std.sys.Clock.sleep(std.time.Duration { ns: 200000000 })
+        let bg_pid = (std.num.parse_u64(bg.output[5..bg.output.len()].trim()) ?? 0).to_i32()
+        provide { SandboxSys, std.os.Libc } { assert wait_pid_exit(bg_pid, 3000) }
         assert std.sys.Fs.read_text(marker)? == "private"
     }
 }
@@ -115,13 +116,10 @@ test "shell compiles in private work and reaps a detached namespace at its deadl
         assert check_shell(script, 12000, false)?.status == 0
         assert !std.sys.Fs.exists("build-sandbox-test")?
         let job = check_shell("sleep 20 & wait", 150, true)?
-        let pid = job.output[5..job.output.len()]
+        let pid = job.output[5..job.output.len()].trim()
+        let job_pid = (std.num.parse_u64(pid) ?? 0).to_i32()
+        provide { SandboxSys, std.os.Libc } { assert wait_pid_exit(job_pid, 3000) }
         let path = "/proc/$pid/stat"
-        for i in 0..40 {
-            let stat = std.sys.Fs.read_text(path) ?? ""
-            if stat.is_empty() || stat.contains(") Z ") { break }
-            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
-        }
         let state = std.sys.Fs.read_text(path) ?? ""
         assert state.is_empty() || state.contains(") Z ")
         assert (try launch("./pdxh", "true", 1000, false, "invalid")).is_err()
@@ -133,4 +131,13 @@ namespace pdxh
 pub fn test_ready(fd: std.os.Fd) -> bool needs { std.os.Libc } {
     let fds = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
     (std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 5000) ?? 0) > 0
+}
+
+pub fn wait_pid_exit(pid: i32, timeout_ms: i32) -> bool needs { SandboxSys, std.os.Libc } {
+    if pid <= 1 { return true }
+    let .Ok(raw) = try SandboxSys.pidfd(pid, 0) else { return true }
+    let handle = std.os.from_raw(raw)
+    defer std.os.close_quiet(move handle)
+    let events: Vec<i32> = [raw, 1]
+    (SandboxSys.poll(mut events, 1, timeout_ms) ?? -1) > 0
 }

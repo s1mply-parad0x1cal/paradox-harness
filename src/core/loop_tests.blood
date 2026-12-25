@@ -14,14 +14,15 @@ data: {"choices":[{"delta":{"content":"done"}}]}
 
 data: [DONE]
 """
-    assert simulate(tape, false)? == "replay: 6 messages\ndone\n"
-    assert simulate(tape, false)? == simulate(tape, false)?
-    let failed: Option<str> = try simulate(tape, true)
+    let first = provide { sql.sqlite.Memory, std.sys.Clock.Fixed } { simulate(tape, false)? }
+    let second = provide { sql.sqlite.Memory, std.sys.Clock.Fixed } { simulate(tape, false)? }
+    assert first == "replay: 6 messages\ndone\n" && first == second
+    let failed: Option<str> = provide { sql.sqlite.Memory, std.sys.Clock.Fixed } { try simulate(tape, true) }
     assert failed.is_none()
 }
 
 test "read tier rejects writes and has no scratch spill" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, gate.HeadlessFailClosedGate, SimChanges, NoShell, DisabledVerifier } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, gate.HeadlessFailClosedGate, SimChanges, NoShell, DisabledVerifier } {
         ledger.init()?
         ledger.begin("read", 1)?
         let run = Run { session: "read", turn: 1, tier: .Tier1_ReadOnly, fs: overlay(), context: freeze() }

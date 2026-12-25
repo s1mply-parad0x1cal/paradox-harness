@@ -1,7 +1,7 @@
 namespace pdxh
 
 test "zone zero remains byte identical for ten turns with dynamic skills and nested rules" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
         ledger.init()?
         std.sys.Fs.make_dir_all("skills/dev")?
         std.sys.write_text("skills/dev/SKILL.md", "---\nname: dev\ndescription: code\ntriggers: [blood, check]\n---\nONLY ON DEMAND")?

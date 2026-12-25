@@ -127,9 +127,9 @@ pub fn replay_run(tape: str) -> str needs { Changes, std.sys.Fs, sql.Db, gate.Ap
     "replay: $n messages\n$text\n"
 }
 
-pub fn simulate(tape: str, fault: bool) -> str
+pub fn simulate(tape: str, fault: bool) -> str needs { sql.Db }
     fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
-    provide { sql.sqlite.Memory, gate.HeadlessFailClosedGate, NoChanges, NoShell, DisabledVerifier, engine.Silent, std.sys.Clock.Fixed } {
+    provide { gate.HeadlessFailClosedGate, NoChanges, NoShell, DisabledVerifier, engine.Silent } {
         if fault {
             provide { std.sim.SimDisk(), std.sys.SimFs } {
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1, space: 65536 })

@@ -1,6 +1,14 @@
 .blood/
 .pdxh/
 /.toolchain/
+/dist/
+/pdxh
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.log
+*.tar.gz
 *.exe
 *.dll
 *.pdb
@@ -8,4 +16,3 @@
 *.exp
 *.o
 *.obj
-/pdxh

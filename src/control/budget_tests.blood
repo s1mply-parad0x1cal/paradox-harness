@@ -59,7 +59,7 @@ test "request budget and tools are stable for a fixed projection" {
 }
 
 test "an exhausted context cannot reach the tape or mutate receipts" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, engine.Silent, engine.Tape("bad"), NoChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, engine.Silent, engine.Tape("bad"), NoChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
         ledger.init()?
         let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
         run.context.limit = 128
