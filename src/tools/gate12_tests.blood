@@ -1,0 +1,283 @@
+namespace pdxh
+
+priv fn run_git_cmd(dir: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"])
+    cmd.args = args.clone()
+    cmd.timeout_ns = 15000000000
+    let out = std.sys.run_bytes(cmd, 65536)?
+    if out.status != .Code(0) { fail std.sys.io(.Invalid, "git fixture") }
+}
+
+test "git_inspect supports status diff log show blame blocks flag injection and never spills in read mode" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        run_git_cmd(root, ["init", "-q"])?
+        run_git_cmd(root, ["config", "user.name", "Tester"])?
+        run_git_cmd(root, ["config", "user.email", "tester@example.invalid"])?
+        run_git_cmd(root, ["config", "pdxh.internal", "GIT_CONFIG_SECRET_MARKER"])?
+        run_git_cmd(root, ["config", "credential.token", "ghp_secretvalue123456"])?
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/src/app.blood", "line1\nline2\nline3\nline4\n")?
+        run_git_cmd(root, ["add", "src/app.blood"])?
+        run_git_cmd(root, ["commit", "-q", "-m", "initial commit"])?
+
+        let big = ""
+        for i in 0..900 { big.push("entry line number $i for large diff truncation check\n") }
+        std.sys.write_text("$root/src/large.txt", big)?
+        std.sys.write_text("$root/src/app.blood", "line1\nline2_committed\nline3\nline4\n")?
+        run_git_cmd(root, ["add", "src/app.blood", "src/large.txt"])?
+        run_git_cmd(root, ["commit", "-q", "-m", "second commit"])?
+
+        std.sys.write_text("$root/src/app.blood", "line1_staged\nline2_committed\nline3\nline4\n")?
+        run_git_cmd(root, ["add", "src/app.blood"])?
+        std.sys.write_text("$root/src/app.blood", "line1_staged\nline2_committed\nline3_unstaged\nline4\n")?
+        std.sys.write_text("$root/.env", "API_KEY=hidden_env_value\n")?
+
+        provide { WorkspaceFs(root), WorkspaceChanges(root), sql.sqlite.Memory,
+            ReadOnlyGitShell(bin, root), DisabledVerifier, gate.HeadlessFailClosedGate } {
+            ledger.init()?
+            ledger.begin("g", 1)?
+            let run = Run { session: "g", turn: 1, tier: .Tier1_ReadOnly, fs: overlay(), context: freeze() }
+            assert run.context.tools.contains("\"git_inspect\"")
+
+            let st = execute(mut run, Call { id: "s1", tool: "git_inspect", op: "status" })?
+            assert st.status == 0 && st.output.contains("## ") && st.output.contains("src/app.blood")
+            assert !st.output.contains("GIT_CONFIG_SECRET_MARKER") && !st.output.contains("ghp_secretvalue")
+
+            let unstaged = execute(mut run, Call { id: "d1", tool: "git_inspect", op: "diff", path: "src/app.blood" })?
+            assert unstaged.status == 0 && unstaged.output.contains("+line3_unstaged") && !unstaged.output.contains("+line1_staged")
+
+            let staged = execute(mut run, Call { id: "d2", tool: "git_inspect", op: "diff", staged: true, path: "src/app.blood" })?
+            assert staged.status == 0 && staged.output.contains("+line1_staged")
+
+            let ranged = execute(mut run, Call { id: "d3", tool: "git_inspect", op: "diff", rev: "HEAD~1..HEAD", path: "src/app.blood" })?
+            assert ranged.status == 0 && ranged.output.contains("+line2_committed")
+
+            let log = execute(mut run, Call { id: "l1", tool: "git_inspect", op: "log", limit: 500 })?
+            assert log.status == 0 && log.output.contains("second commit") && log.output.contains("initial commit")
+
+            let show = execute(mut run, Call { id: "sh1", tool: "git_inspect", op: "show", rev: "HEAD" })?
+            assert show.status == 0 && show.output.contains("second commit") && show.output.contains("[middle omitted]")
+            assert !show.output.contains("[log: .pdxh/scratch/")
+
+            let blame = execute(mut run, Call { id: "b1", tool: "git_inspect", op: "blame", path: "src/app.blood", first: 1, last: 2 })?
+            assert blame.status == 0 && blame.output.contains("Tester")
+
+            let bad_revs: Vec<str> = ["--upload-pack=/bin/false", "--output=/tmp/x", "-n1", "HEAD:.env"]
+            for idx in 0..bad_revs.len() {
+                let inj = execute(mut run, Call { id: "bad_$idx", tool: "git_inspect", op: "diff", rev: bad_revs[idx].clone() })?
+                assert inj.status == 1 && inj.output.contains("error: invalid request")
+            }
+            assert execute(mut run, Call { id: "rng", tool: "git_inspect", op: "show", rev: "HEAD~1..HEAD" })?.status == 1
+            assert execute(mut run, Call { id: "blm_big", tool: "git_inspect", op: "blame", path: "src/app.blood", first: 1, last: 251 })?.status == 1
+            assert execute(mut run, Call { id: "cfg_path", tool: "git_inspect", op: "diff", path: ".git/config" })?.status == 1
+            assert execute(mut run, Call { id: "env_path", tool: "git_inspect", op: "diff", path: ".env" })?.status == 1
+
+            run.tier = .Tier0_PureSim
+            let sim = execute(mut run, Call { id: "sim1", tool: "git_inspect", op: "status" })?
+            assert sim.status == 1 && sim.output.contains("error: rejected")
+        }
+        assert !std.sys.Fs.exists("$root/.pdxh")?
+    }
+}
+
+test "build cache persists across shell runs isolates .pdxh enforces quota and cleans under lock" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.create_dir_mode("$root/.pdxh", 448)?
+        {
+            let lfd = std.sys.Fs.open("$root/.pdxh/secret.txt", .CreateNew)?
+            defer std.sys.Fs.close_quiet(move lfd)
+            std.os.fchmod(lfd.borrow().raw_fd(), 384)?
+            std.os.write_all(lfd, std.bytes.of_str("PRIVATE_LEDGER_BYTES"))?
+        }
+        std.sys.write_text("$root/hello.txt", "workspace\n")?
+
+        let first = shell_exec_at(bin, root,
+            "set -eu; test ! -r /work/.pdxh; test ! -e /work/.pdxh/secret.txt; test \"$$XDG_CACHE_HOME\" = /cache/xdg; test \"$$CARGO_TARGET_DIR\" = /cache/target; printf cached1 > /cache/xdg/x; printf cached2 > /cache/target/t; if [ \"$$PDXH_SANDBOX_FS\" = overlay ]; then printf cached3 > /work/.blood/b; fi",
+            8000, false)?
+        assert first.status == 0
+        assert !std.sys.Fs.exists("$root/.blood")?
+        assert build_cache_bytes_at(root)? >= 14
+
+        let second = shell_exec_at(bin, root,
+            "set -eu; grep -qx cached1 /cache/xdg/x; grep -qx cached2 /cache/target/t; if [ \"$$PDXH_SANDBOX_FS\" = overlay ]; then grep -qx cached3 /work/.blood/b; fi; head -c 1500000 /dev/zero > /cache/target/blob",
+            8000, false)?
+        assert second.status == 0
+        assert !std.sys.Fs.exists("$root/.blood")?
+        assert build_cache_bytes_at(root)? > 1048576
+
+        // Exercise quota refusal and PDXH_BUILD_CACHE=off fallback via CLI child env.
+        let status_cmd = std.sys.command(bin)
+        status_cmd.cwd = root.clone()
+        status_cmd.env = .Some(["PATH=/usr/bin:/bin", "PDXH_CACHE_MAX_MIB=1"])
+        status_cmd.args = ["cache", "status"]
+        let status_out = std.sys.run_bytes(status_cmd, 4096)?
+        assert status_out.status == .Code(0)
+        assert std.text.from_utf8_slice(status_out.stdout)?.contains("1/1 MiB")
+
+        let doc_cmd = std.sys.command(bin)
+        doc_cmd.cwd = root.clone()
+        doc_cmd.env = .Some(["PATH=/usr/bin:/bin", "PDXH_CACHE_MAX_MIB=1", "PDXH_ENGINE_PORT=1"])
+        doc_cmd.args = ["doctor", "--json"]
+        let doc_out = std.sys.run_bytes(doc_cmd, 16384)?
+        assert doc_out.status == .Code(0)
+        assert std.text.from_utf8_slice(doc_out.stdout)?.contains("exceeds 1 MiB quota")
+
+        // Pre-launch quota check refuses when > 1 MiB.
+        let over = prepare_shell_cache(root, SandboxConfig { fs: "overlay", profile: "build", cache: true, max_mib: 1, mask_toolchain: false })?
+        let .Some(quota_msg) = over else { assert false; return }
+        assert quota_msg.status == 125 && quota_msg.output.contains("build cache quota exceeded") && quota_msg.output.contains("cache clean")
+
+        // PDXH_BUILD_CACHE=off skips quota rejection and leaves /cache unmounted.
+        assert prepare_shell_cache(root, SandboxConfig { fs: "overlay", profile: "build", cache: false, max_mib: 1, mask_toolchain: false })?.is_none()
+        let uncached = launch_with(bin, root, "set -eu; test ! -d /cache", 5000, false, "overlay", "build", false, false)?
+        assert uncached.status == 0
+
+        let clean_cmd = std.sys.command(bin)
+        clean_cmd.cwd = root.clone()
+        clean_cmd.args = ["cache", "clean"]
+        let clean_out = std.sys.run_bytes(clean_cmd, 4096)?
+        assert clean_out.status == .Code(0)
+        assert std.text.from_utf8_slice(clean_out.stdout)?.contains("Build cache cleaned")
+        assert build_cache_bytes_at(root)? == 0
+    }
+}
+
+test "self-hosting sandbox runs read-only .toolchain/blood check blocks .toolchain edits and enforces seccomp" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        provide { sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
+            ledger.init()?
+            ledger.begin("tc", 1)?
+            let run = Run { session: "tc", turn: 1, tier: .Tier3_HostPrivileged, fs: overlay(), context: freeze() }
+            assert execute(mut run, Call { id: "w", tool: "fs_write", path: ".toolchain/pwn", content: "x" })?.status == 1
+            assert execute(mut run, Call { id: "r", tool: "fs_read", path: ".toolchain/blood" })?.status == 1
+            assert execute(mut run, Call { id: "e", tool: "fs_edit", path: ".toolchain/blood", tag: "b3-00", old: "a", content: "b" })?.status == 1
+        }
+        for p in workspace_paths(overlay())? { assert !p.starts_with(".toolchain") }
+
+        let masked = launch_with(bin, ".", "set -eu; test ! -e /work/.toolchain/blood", 5000, false, "overlay", "build", false, true)?
+        assert masked.status == 0
+
+        let probe_c = """
+#include <errno.h>
+#include <sched.h>
+#include <sys/socket.h>
+int main(void) {
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s != -1 || errno != EPERM) return 10;
+    if (unshare(0x10000000) != -1 || errno != EPERM) return 11;
+    return 0;
+}
+"""
+        if std.sys.Fs.exists(".toolchain/blood")? {
+            // Verify read-only .toolchain passthrough, seccomp enforcement, and real multi-file blood check in build profile.
+            let self_host = launch_with(bin, ".",
+                "set -eu; test -x /work/.toolchain/blood; test ! -w /work/.toolchain; test ! -w /work/.toolchain/blood; if touch /work/.toolchain/tamper 2>/dev/null; then exit 1; fi; cat << 'EOF' > /tmp/sec.c\n$probe_c\nEOF\n\"$$BLOOD_CC\" /tmp/sec.c -o /tmp/sec && /tmp/sec; mkdir -p /tmp/pkg/src; printf 'Package {\\n  name: \"mini\"\\n  version: \"0.1.0\"\\n  entry: \"mini.main\"\\n  toolchain: \"0.0.19\"\\n  src: \".\"\\n}\\n' > /tmp/pkg/package.blood; printf 'namespace mini\\npub fn add(a: i64, b: i64) -> i64 { a + b }\\n' > /tmp/pkg/src/lib.blood; printf 'namespace mini\\npub fn main() { assert add(2, 3) == 5 }\\n' > /tmp/pkg/src/main.blood; cd /tmp/pkg && blood check && blood check",
+                45000, false, "overlay", "build", false, false)?
+            assert self_host.status == 0 && self_host.output.contains("ok: check")
+        }
+    }
+}
+
+test "sandbox profiles enforce build vs strict rlimits and pdxh doctor completes fast offline" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let build_res = launch_with(bin, ".", "grep -E 'Max (address space|file size|open files|core file)' /proc/self/limits && df -k /tmp", 5000, false, "overlay", "build", false, true)?
+        assert build_res.status == 0
+        assert build_res.output.contains("17179869184") && build_res.output.contains("536870912")
+
+        let strict_res = launch_with(bin, ".", "grep -E 'Max (address space|file size|open files|core file)' /proc/self/limits && df -k /tmp", 5000, false, "overlay", "strict", false, true)?
+        assert strict_res.status == 0
+        assert strict_res.output.contains("2147483648") && strict_res.output.contains("67108864")
+
+        let closed_port = {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.local_port(listener)?
+        }
+
+        let cmd_ok = std.sys.command(bin)
+        cmd_ok.env = .Some(["PATH=/usr/bin:/bin", "PDXH_ENGINE_PORT=$closed_port"])
+        cmd_ok.args = ["doctor", "--json"]
+        let out_ok = std.sys.run_bytes(cmd_ok, 32768)?
+        assert out_ok.status == .Code(0)
+        let report_ok = std.json.decode<DoctorReport>(std.text.from_utf8_slice(out_ok.stdout)?)?
+        assert report_ok.ok && report_ok.failed == 0 && report_ok.warnings >= 1 && report_ok.elapsed_ms < 250
+
+        let cmd_human = std.sys.command(bin)
+        cmd_human.env = .Some(["PATH=/usr/bin:/bin", "PDXH_ENGINE_PORT=$closed_port"])
+        cmd_human.args = ["doctor"]
+        let out_human = std.sys.run_bytes(cmd_human, 32768)?
+        assert out_human.status == .Code(0)
+        let text_human = std.text.from_utf8_slice(out_human.stdout)?
+        assert text_human.contains("pdxh doctor") && text_human.contains("vfs.openat2") && text_human.contains("sandbox.seccomp")
+
+        let cmd_req = std.sys.command(bin)
+        cmd_req.env = .Some(["PATH=/usr/bin:/bin", "PDXH_ENGINE_PORT=$closed_port"])
+        cmd_req.args = ["doctor", "--json", "--require-engine"]
+        let out_req = std.sys.run_bytes(cmd_req, 32768)?
+        assert out_req.status == .Code(1)
+        let report_req = std.json.decode<DoctorReport>(std.text.from_utf8_slice(out_req.stdout)?)?
+        assert !report_req.ok && report_req.failed == 1
+    }
+}
+
+test "restoring v0.6.0 version two snapshots upgrades uncompacted schemas and clears stale prompt anchors" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed } {
+        ledger.init()?
+        let v060_tools = """
+[
+{"type":"function","function":{"name":"fs_read","parameters":{"type":"object"}}},
+{"type":"function","function":{"name":"harness_ctl","parameters":{"type":"object"}}}
+]
+"""
+        ledger.begin("u060", 1)?
+        let uncompacted = ChatSnapshot {
+            version: 2, session: "u060", model: "q", port: 8080, turn: 1, title: "v060",
+            context: Context {
+                prefix: "frozen", tools: v060_tools.clone(),
+                messages: [message("user", "hello"), message("assistant", "world")],
+                metrics: engine.Metrics { messages: 1, reductions: 0, policy: "default",
+                    usage: .Some(engine.Usage { prompt: 120, generated: 4, cached: .None, reasoning: .None }) },
+            },
+            prompts: [0], read_only: false, dry: false, staged: false, interrupted: false, mutation: 0,
+        }
+        let raw_u = std.json.encode(uncompacted)
+        let _ = sql.exec("INSERT INTO chat_sessions(session,model,port,turn,title,updated,interrupted,snapshot,checksum) VALUES('u060','q',8080,1,'v060','now',0,?,?)",
+            [sql.text(raw_u), sql.text(ledger.digest(std.bytes.of_str(raw_u)))])?
+        let restored_u = ledger.restore("u060")?
+        assert restored_u.context.tools.contains("\"git_inspect\"")
+        assert restored_u.context.metrics.usage.is_none()
+        let floor_u = token_cost(restored_u.context.prefix) + token_cost(restored_u.context.tools)
+        assert estimate(restored_u.context) > floor_u
+
+        ledger.begin("c060", 1)?
+        let run = Run { session: "c060", turn: 1, prompts: [0], fs: overlay(),
+            context: Context { prefix: "frozen", tools: v060_tools } }
+        run.context.messages.push(message("user", "inspect"))
+        run.context.messages.push("{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"k\",\"type\":\"function\",\"function\":{\"name\":\"fs_read\",\"arguments\":\"{}\"}}]}")
+        let out = "long enough tool output from v0.6.0 session"
+        run.context.messages.push("{\"role\":\"tool\",\"tool_call_id\":\"k\",\"content\":${std.json.encode(out)}}")
+        run.context.messages.push(message("assistant", "done"))
+        ledger.record(gate.ToolReceipt { session: "c060", turn: 1, call_id: "k", tool: "fs_read", target: "a", status: 0, output: out })?
+        let .Some(cut) = plan_reduction(run, "manual", "")? else { fail Problem.Missing }
+        run.context.reductions.push(move cut)
+        run.context.metrics = engine.Metrics { messages: 4, reductions: 1, policy: "default",
+            usage: .Some(engine.Usage { prompt: 95, generated: 2, cached: .None, reasoning: .None }) }
+        ledger.checkpoint(run, Model { id: "q", port: 8080 }, false)?
+        let restored_c = ledger.restore("c060")?
+        assert valid_projection(restored_c.context) && restored_c.context.metrics.usage.is_none()
+        let floor_c = token_cost(restored_c.context.prefix) + token_cost(restored_c.context.tools)
+        assert estimate(restored_c.context) > floor_c
+    }
+}

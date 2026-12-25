@@ -126,6 +126,10 @@ pub fn restore(session: str) -> pdxh.ChatSnapshot
             if !saved.context.messages.contains(notice) { saved.context.messages.push(move notice) }
         }
     }
+    if saved.context.tools.contains("\"harness_ctl\"") && !saved.context.tools.contains("\"git_inspect\"") {
+        if saved.context.reductions.is_empty() { saved.context.tools = pdxh.schemas() }
+        saved.context.metrics = pdxh.engine.Metrics {}
+    }
     if latest_mutation(session)? != saved.mutation {
         saved.context.messages.push(pdxh.message("user", "The workspace ledger changed since the last checkpoint. Inspect files again before relying on previous results."))
     }

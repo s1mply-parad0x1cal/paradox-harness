@@ -4,6 +4,7 @@ pub struct Call {
     pub tool: str, pub id: str, pub path: str = "", pub first: u64 = 1, pub last: u64 = 0,
     pub tag: str = "", pub old: str = "", pub content: str = "", pub fuzzy: bool = false,
     pub pattern: str = "", pub action: str = "", pub name: str = "",
+    pub op: str = "", pub rev: str = "", pub staged: bool = false, pub limit: u64 = 10,
     pub command: str = "", pub timeout_ms: u64 = 0, pub background: bool = false,
 }
 
@@ -17,6 +18,10 @@ pub struct Run {
 pub fn receipt(run: Run, call: Call) -> gate.ToolReceipt {
     let target = if call.tool == "shell_exec" { scrub(call.command).trim() }
         else if call.tool == "code_search" { scrub(call.pattern).trim() }
+        else if call.tool == "git_inspect" {
+            let op = if !call.op.is_empty() { call.op } else { call.action }
+            scrub("$op ${call.rev} ${call.path}").trim()
+        }
         else if call.tool == "harness_ctl" { scrub("${call.action} ${call.name}").trim() }
         else if call.tool == "fs_read" || call.tool == "fs_write" || call.tool == "fs_edit" { call.path.clone() }
         else { "" }
@@ -53,6 +58,8 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
     }
     let ctl = call.tool == "harness_ctl"
     let shell = call.tool == "shell_exec"
+    let git_tool = call.tool == "git_inspect"
+    if git_tool && !call.path.is_empty() && !relative(call.path) { action = .Outside }
     if shell { action = .Shell }
     if ctl && (call.action == "undo_turn" || call.action == "verify_subagent") { action = .Destructive }
     if run.smoke && ((file && call.path != "value.txt") || write ||
@@ -61,10 +68,18 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
     let scope = if shell { "shell_exec ${call.command} timeout_ms=${call.timeout_ms} background=${call.background}" }
         else if ctl && call.action == "undo_turn" { "undo session ${run.session} turn ${run.turn}" }
         else if ctl { "harness_ctl ${r.target}" }
+        else if git_tool { "git_inspect ${r.target}" }
         else { "${call.tool} ${call.path}" }
     if shell && run.dry { fail .Denied }
+    if git_tool && run.tier == .Tier0_PureSim { fail .Denied }
     let outcome = gate.pre_execute(run.tier, action, proposal(r, scope, ""), mut run.scopes)
     if outcome == .Rejected { fail .Denied }
+    if git_tool {
+        let args = git_args(call)?
+        let out = Shell.git(args)?
+        r.status = out.status
+        return out.output.clone()
+    }
     if shell {
         if outcome != .Commit { fail .Denied }
         let out = Shell.run(call.command, call.timeout_ms, call.background)?

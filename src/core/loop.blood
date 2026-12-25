@@ -40,13 +40,18 @@ pub fn message(role: str, text: str) -> str {
 pub fn decode_call(d: engine.Delta) -> Call fails { std.json.Bad, Problem } {
     if !valid_id(d.id) { fail Problem.Invalid }
     let a = std.json.Cursor.new(d.args)
+    let is_git = d.name == "git_inspect"
     let c = Call { id: d.id.clone(), tool: d.name.clone(),
-        path: a.str_or("path", "")?, first: a.u64_or("first", 1)?, last: a.u64_or("last", 0)?,
+        path: a.str_or("path", "")?,
+        first: if is_git { a.u64_or("start_line", 0)? } else { a.u64_or("first", 1)? },
+        last: if is_git { a.u64_or("end_line", 0)? } else { a.u64_or("last", 0)? },
         tag: a.str_or("stamp", "")?, old: a.str_or("old", "")?,
         content: if d.name == "fs_edit" { a.field("replacement")?.as_str()? }
             else if d.name == "fs_write" { a.field("content")?.as_str()? } else { "" },
         fuzzy: a.bool_or("fuzzy", false)?, pattern: a.str_or("pattern", "")?,
         action: a.str_or("action", "")?, name: a.str_or("name", "")?,
+        op: a.str_or("op", "")?, rev: a.str_or("rev", "")?,
+        staged: a.bool_or("staged", false)?, limit: a.u64_or("limit", 10)?,
         command: a.str_or("command", "")?, timeout_ms: a.u64_or("timeout_ms", 0)?,
         background: a.bool_or("background", false)? }
     move c

@@ -23,6 +23,7 @@ blood check
 blood build -o ./pdxh
 blood test --engine native
 blood lint src tests
+./pdxh doctor
 ./pdxh replay fixtures/inspect.sse
 ```
 
@@ -124,8 +125,9 @@ All other CLI modes stay line-oriented. For an isolated checkout, use
 `pdxh --worktree chat MODEL`. Workspace setup and WAL reconciliation run
 before raw mode. The terminal is restored before the patch path is printed.
 
-The bottom row shows the model and port, tier, sandbox filesystem
-(`ovl` or `memfd`), worktree badge, estimated context use and limit,
+The bottom row shows the model and port, tier, sandbox filesystem and
+resource profile (`ovl:build`, `ovl:strict`, `memfd:build` or `memfd:strict`),
+worktree badge, estimated context use and limit,
 the frozen prefix and tool schema hash (`Z0#`), turn (`T`) and count of
 successful receipts (`OK`). Page Up and Page Down scroll the transcript.
 
@@ -168,7 +170,9 @@ still works. An unanswered prompt rejects after 30 seconds.
 | `/compact preview` | List eligible tool results and estimated savings without applying changes |
 | `/compact` | Replace eligible outputs with markers in future requests while keeping the transcript |
 | `/budget` | Show the effective worker capacity, generation allowance and pressure thresholds |
-| `/stats` | Inspect the last chat request’s usage, cache hits, time to first delta and decode rate |
+| `/stats` | Inspect the last chat request’s usage, cache hits, timings and active sandbox/cache profile |
+| `/cache [status\|clean]` | Inspect `.pdxh/build-cache/` usage vs quota or wipe cached build artifacts |
+| `/doctor` | Run local VFS, sandbox, ledger, cache, tool and endpoint diagnostics |
 | `/clear` | Clear the display history and retain the conversation |
 | `/help`, `/quit` | List commands or leave the session |
 
@@ -337,6 +341,17 @@ arguments and scrubbed tool results. The title is scrubbed separately.
   `.pdxh/scratch/<session-hash>-<turn>-<call_id>.log` for same-session
   ranged reads. Redaction is heuristic. Older scratch files may contain
   unsanitized data and are no longer readable through the tool.
+- `git_inspect` provides read-only `status`, `diff` (unstaged, `staged` or
+  revision/range `rev` with optional `path`), `log` (`limit` `1..50`,
+  default `10`), `show` (single commit) and `blame` (`path` with `start_line`
+  through `end_line`, up to 250 lines) across Tiers 1–3 without unmasking
+  `.git` in `shell_exec` or file tools. It executes `/usr/bin/git` directly
+  via `execve` inside a read-only namespace sandbox with `.pdxh` and secret
+  paths masked `0000`, `close_range(3, ~0U, 0)`, seccomp, disabled hooks,
+  external diffs, credential helpers and network protocols, leading-dash
+  flag rejection and `--` path separation. All outputs pass through secret
+  scrubbing and receipt recording, with zero disk spill in `read` mode and
+  hermetic refusal in `replay` mode.
 - `harness_ctl` supports `load_skill` by name, `prune_subtask` by tool-call
   ID, `undo_turn`, and `verify_subagent` with the verification task in
   `name`. Verification uses current-turn database receipts, independent
@@ -413,7 +428,7 @@ Every `shell_exec`, including in `host` mode, starts a fresh
 user, mount, PID, network, IPC and UTS namespaces, maps the caller to
 UID and GID 1000, switches roots and closes inherited descriptors above
 stderr. It exposes read-only `/usr`, minimal devices, a fresh read-only
-`/proc` and a private 64 MiB `/tmp`. It sets no-new-privileges and a
+`/proc` and a private `/tmp` (256 MiB in `build`, 64 MiB in `strict`). It sets no-new-privileges and a
 native x86-64 seccomp allowlist that blocks sockets, namespace changes
 and mount operations. The launcher rejects terminal standard descriptors,
 blocks ioctl and prevents clearing the parent-death signal. A setup
@@ -426,23 +441,51 @@ failure stops the command.
 - `PDXH_SANDBOX_FS=memfd` copies regular files through sealed memory
   descriptors one file at a time. This is also the fallback on overlay
   mount errors `EINVAL` or `EPERM`. It omits symlinks and special files.
-  The copy has a 64 MiB per-file limit. Both modes use 256 MiB of tmpfs
-  space for workspace changes or copies and permit 100 directory levels.
-- The initial scan hides `.pdxh*`, `.git`, `.blood`, `.toolchain`, `.aws`,
-  `.codex`, `.agents`, `.ssh`, `.env*`, common credential files and stores,
-  `.gitattributes` and `.gitmodules` at every depth, ignoring case. Overlay mode
-  bind-mounts empty mode-0000 masks. Keep other secrets outside the
-  tree. Newly appearing paths can race the scan. Git ignore patterns
+  The copy has a 64 MiB per-file limit and permits 100 directory levels.
+- `PDXH_SANDBOX_PROFILE=build|strict` defaults to `build` (`RLIMIT_CORE=0`,
+  `RLIMIT_AS=16 GiB`, `RLIMIT_FSIZE=512 MiB`, `RLIMIT_NOFILE=2048`,
+  `RLIMIT_NPROC=1024`, 256 MiB `/tmp` and 512 MiB workspace scratch tmpfs).
+  `strict` enforces the compact 2 GiB address-space, 64 MiB file-size, 512
+  descriptor, 64 MiB `/tmp` and 256 MiB workspace scratch profile. Both
+  profiles keep the full x86-64 BPF seccomp syscall allowlist.
+- `PDXH_BUILD_CACHE=on|off` (default `on` for disk-backed `shell_exec` runs)
+  maintains an isolated `0700` `.pdxh/build-cache/{xdg,blood,target}` tree
+  while keeping `/work/.pdxh` masked `0000`. The sandbox bind-mounts
+  `/cache/xdg` (`XDG_CACHE_HOME`), `/cache/target` (`CARGO_TARGET_DIR`) and,
+  in OverlayFS mode, `/work/.blood` (`MS_NOSUID | MS_NODEV`) without
+  touching host `./.blood/`. Pre-launch checks enforce `PDXH_CACHE_MAX_MIB`
+  (default `2048`). Manage the cache via `./pdxh cache [status|clean]` or
+  `/cache [status|clean]` (`clean` acquires `workspace.lock`).
+- When `<workspace>/.toolchain` is a real non-symlink directory and
+  `PDXH_MASK_TOOLCHAIN` is `0` (default), `__sandbox_init` mounts
+  `/work/.toolchain` read-only (`MS_RDONLY | MS_NOSUID | MS_NODEV`),
+  prepends `/work/.toolchain` to `PATH` and sets `BLOOD_CC=/usr/bin/clang`
+  when available. `.toolchain` remains blocked in `fs_read`, `fs_edit` and
+  `fs_write` and excluded from `code_search` and `@` file discovery. Set
+  `PDXH_MASK_TOOLCHAIN=1` to hide it inside `shell_exec`.
+- The initial scan hides `.pdxh*`, `.git`, `.blood` (unless overlaid by
+  `.pdxh/build-cache/blood`), `.toolchain` (when `PDXH_MASK_TOOLCHAIN=1`),
+  `.aws`, `.codex`, `.agents`, `.ssh`, `.env*`, common credential files and
+  stores, `.gitattributes` and `.gitmodules` at every depth, ignoring case.
+  Overlay mode bind-mounts empty mode-0000 masks. Keep other secrets outside
+  the tree. Newly appearing paths can race the scan. Git ignore patterns
   only affect search.
 - The required 1–600000 ms deadline covers namespace setup and execution.
   A monotonic [pidfd](https://man7.org/linux/man-pages/man2/pidfd_open.2.html)
   supervisor kills namespace PID 1 on expiry. Foreground capture is capped
   at 1 MiB. Background calls discard output and return a supervisor PID
   with status 202. This indicates dispatch only, never a verified successful
-  exit. Child limits disable core dumps and set
-  2 GiB address space, 512 descriptors, 64 MiB file size and a process
-  limit of 1024 per real UID. These limits do not provide an aggregate
-  memory or CPU quota.
+  exit. Per-process limits do not provide an aggregate memory or CPU quota.
+
+## Diagnostics (`pdxh doctor`)
+
+Run `./pdxh doctor [--json] [--require-engine]` (or `/doctor` in chat) to
+verify `openat2`, `renameat2(RENAME_NOREPLACE)`, `F_SETLEASE`, `flock`,
+`close_range`, `pidfd_open`, a live `__sandbox_init` `CLONE_NEWUSER` /
+OverlayFS `userxattr` / BPF seccomp probe, `.pdxh` `0700` permissions,
+SQLite WAL health and pending intents, build-cache quota, local tools and a
+250 ms `/v1/models` probe. Offline workers report `WARN` (exit `0`) by
+default, or `FAIL` (exit `1`) with `--require-engine`.
 
 ## Live smoke test
 

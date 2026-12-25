@@ -50,7 +50,9 @@ priv fn session_diff(run: Run) needs { sql.Db, Console } fails { sql.Error } {
     if !committed && !pending { Console.say("No changes") }
 }
 
-priv fn slash(mut run: Run, input: str) needs { Console, sql.Db, Changes, std.sys.Fs, gate.ApprovalGate, Verifier }
+priv fn slash(mut run: Run, active_port: u16, input: str)
+    needs { Console, sql.Db, Changes, std.sys.Fs, gate.ApprovalGate, Verifier, std.sys.Env, std.sys.Process,
+        std.sys.Clock, std.os.Libc, LinuxFs, SandboxSys, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
     fails { Problem, sql.Error, std.sys.IoError, std.Malformed } {
     let n = input.find_from(" ", 0) ?? input.len()
     let cmd = input[0..n]
@@ -99,6 +101,17 @@ priv fn slash(mut run: Run, input: str) needs { Console, sql.Db, Changes, std.sy
         }
     } else if cmd == "/compact" || cmd == "/context" || cmd == "/stats" || cmd == "/budget" {
         context_command(mut run, cmd, arg)?
+    } else if cmd == "/cache" {
+        if arg.is_empty() || arg == "status" { Console.say(cache_status_at(".")?) }
+        else if arg == "clean" {
+            if run.dry || run.tier == .Tier1_ReadOnly { fail .Denied }
+            Console.say(cache_clean_at(".")?)
+        }
+        else { fail .Invalid }
+    } else if cmd == "/doctor" {
+        if !arg.is_empty() { fail .Invalid }
+        let report = run_doctor(DoctorOptions { binary: "/proc/self/exe", base: ".", has_db: true, require_engine: false, port_override: active_port })
+        Console.say(format_doctor(report).trim())
     } else if cmd == "/verify" {
         let task = if arg.is_empty() { "Verify the most recent task against the tool evidence." } else { arg.clone() }
         match verify_receipts(run, task)? {
@@ -106,7 +119,7 @@ priv fn slash(mut run: Run, input: str) needs { Console, sql.Db, Changes, std.sy
             .Hold(reason) => Console.say("Hold · $reason"),
         }
     } else {
-        Console.say("/sessions   /resume [id]   /new   /model\n/rename [title]   /fork [title]   /export [md|json]   /delete\n/undo [turn]   /diff   /discard   /tier read|dry|chat|host   /think on|off|verifier\n/skill name   /verify [task]   /clear   /quit\n/context [history]   /compact [preview]   /budget   /stats")
+        Console.say("/sessions   /resume [id]   /new   /model\n/rename [title]   /fork [title]   /export [md|json]   /delete\n/undo [turn]   /diff   /discard   /tier read|dry|chat|host   /think on|off|verifier\n/skill name   /verify [task]   /cache [status|clean]   /doctor   /clear   /quit\n/context [history]   /compact [preview]   /budget   /stats")
     }
 }
 
@@ -186,6 +199,7 @@ priv fn conversation(mut run: Run, target: Model, input: str)
 
 priv fn chat_loop(mut run: Run, target: Model) -> Selection
     needs { Console, Changes, engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db, std.sys.Clock,
+        std.sys.Env, std.sys.Process, std.os.Libc, LinuxFs, SandboxSys,
         http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
     fails { sql.Error, Problem } {
     loop {
@@ -205,7 +219,7 @@ priv fn chat_loop(mut run: Run, target: Model) -> Selection
         Console.busy(true)
         Console.say("› $input")
         try {
-            if input.starts_with("/") { slash(mut run, input.trim())? }
+            if input.starts_with("/") { slash(mut run, target.port, input.trim())? }
             else { conversation(mut run, target, input)? }
         } catch {
             engine.Error.Limit => Console.say("Context or round limit reached · /compact"),
@@ -308,11 +322,11 @@ priv fn activate(run: Run, target: Model, base: Panel, prompt: str) needs { Cons
 
 pub fn chat_ui(model: str, port: u16, prompt: str, resume: Option<str>)
     needs { Changes, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs,
-        std.sys.Clock, std.sys.Random, sql.Db, std.os.Libc, SandboxSys, terminal.HostSys, std.os.ExitCleanup, engine.Monitor,
+        std.sys.Clock, std.sys.Random, sql.Db, std.os.Libc, LinuxFs, SandboxSys, terminal.HostSys, std.os.ExitCleanup, engine.Monitor,
         http.HostLookup, http.Tls, std.sys.Poll }
     fails { sql.Error, Problem } {
     let tree = std.sys.Env.var("PDXH_WORKTREE_SESSION")
-    let fs = if std.sys.Env.var("PDXH_SANDBOX_FS") == .Some("memfd") { "memfd" } else { "ovl" }
+    let fs = sandbox_badge()?
     let initial = Panel { model: model.clone(), port, fs, worktree: tree.is_some(), prefix: "" }
     provide { Dashboard(initial), InteractiveShell, gate.MuxApprovalGate } {
         let active = Model { id: model.clone(), port }

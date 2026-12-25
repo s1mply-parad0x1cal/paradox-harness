@@ -3,6 +3,7 @@ namespace pdxh
 pub struct ShellResult { pub status: i64, pub output: str }
 pub service Shell {
     fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError }
+    fn git(args: Vec<str>) -> ShellResult fails { std.sys.IoError }
 }
 
 pub layer NoShell: Shell {
@@ -12,34 +13,94 @@ pub layer NoShell: Shell {
         let _ = background
         fail std.sys.io(.Denied, "shell")
     }
-}
-
-pub layer PosixShell: Shell needs { std.sys.Process, std.sys.Env } {
-    fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError } {
-        shell_exec(command, timeout_ms, background)?
+    fn git(args: Vec<str>) -> ShellResult fails { std.sys.IoError } {
+        let _ = args
+        fail std.sys.io(.Denied, "git")
     }
 }
 
-pub fn shell_exec(command: str, timeout_ms: u64, background: bool) -> ShellResult
-    needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let mode = std.sys.Env.var("PDXH_SANDBOX_FS") ?? "overlay"
-    launch("/proc/self/exe", command, timeout_ms, background, mode)?
+pub layer ReadOnlyGitShell(binary: str, cwd: str): Shell needs { std.sys.Process } {
+    fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError } {
+        let _ = command
+        let _ = timeout_ms
+        let _ = background
+        fail std.sys.io(.Denied, "shell")
+    }
+    fn git(args: Vec<str>) -> ShellResult fails { std.sys.IoError } {
+        git_exec_at(binary, cwd, args)?
+    }
 }
 
-priv fn sandbox_command(binary: str, command: str, timeout_ms: u64, mode: str) -> std.sys.Command
+pub layer PosixShell: Shell needs { std.sys.Process, std.sys.Env, std.os.Libc, LinuxFs } {
+    fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError } {
+        shell_exec(command, timeout_ms, background)?
+    }
+    fn git(args: Vec<str>) -> ShellResult fails { std.sys.IoError } {
+        git_exec_at("/proc/self/exe", "", args)?
+    }
+}
+
+pub layer PosixShellAt(binary: str, cwd: str): Shell needs { std.sys.Process, std.sys.Env, std.os.Libc, LinuxFs } {
+    fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError } {
+        shell_exec_at(binary, cwd, command, timeout_ms, background)?
+    }
+    fn git(args: Vec<str>) -> ShellResult fails { std.sys.IoError } {
+        git_exec_at(binary, cwd, args)?
+    }
+}
+
+priv fn prepare_shell_cache(base: str, cfg: SandboxConfig) -> Option<ShellResult>
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    if !cfg.cache { return .None }
+    ensure_build_cache_at(base)?
+    let used = build_cache_bytes_at(base)?
+    if used > cfg.max_mib * 1048576 {
+        let mib = used / 1048576
+        return .Some(ShellResult { status: 125,
+            output: "build cache quota exceeded ($mib MiB > ${cfg.max_mib} MiB): run `pdxh cache clean` (or `/cache clean`) or raise PDXH_CACHE_MAX_MIB" })
+    }
+    .None
+}
+
+pub fn shell_exec(command: str, timeout_ms: u64, background: bool) -> ShellResult
+    needs { std.sys.Process, std.sys.Env, std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    shell_exec_at("/proc/self/exe", ".", command, timeout_ms, background)?
+}
+
+pub fn shell_exec_at(binary: str, cwd: str, command: str, timeout_ms: u64, background: bool) -> ShellResult
+    needs { std.sys.Process, std.sys.Env, std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let .Ok(cfg) = try sandbox_config() else { fail std.sys.io(.Invalid, "sandbox config") }
+    let base = if cwd.is_empty() { "." } else { cwd.clone() }
+    if prepare_shell_cache(base, cfg)? is .Some(quota_err) { return move quota_err }
+    launch_with(binary, cwd, command, timeout_ms, background, cfg.fs, cfg.profile, cfg.cache, cfg.mask_toolchain)?
+}
+
+priv fn sandbox_command(binary: str, cwd: str, command: str, timeout_ms: u64, mode: str,
+    profile: str, cache: bool, mask_tc: bool) -> std.sys.Command
     fails { std.sys.IoError } {
     if timeout_ms == 0 || timeout_ms > 600000 || command.is_empty() || command.len() > 16384 ||
         command.contains("\0") { fail std.sys.io(.Invalid, "shell") }
     if mode != "overlay" && mode != "memfd" { fail std.sys.io(.Invalid, "PDXH_SANDBOX_FS") }
+    if profile != "build" && profile != "strict" { fail std.sys.io(.Invalid, "PDXH_SANDBOX_PROFILE") }
     let cmd = std.sys.command(binary)
-    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    if !cwd.is_empty() && cwd != "." { cmd.cwd = cwd.clone() }
+    let cache_flag = if cache { "on" } else { "off" }
+    let mask_flag = if mask_tc { "1" } else { "0" }
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "PDXH_SANDBOX_PROFILE=$profile",
+        "PDXH_BUILD_CACHE=$cache_flag", "PDXH_MASK_TOOLCHAIN=$mask_flag"])
     cmd.args = ["__sandbox_init", "$timeout_ms", mode.clone(), command.clone()]
     move cmd
 }
 
 priv fn launch(binary: str, command: str, timeout_ms: u64, background: bool, mode: str) -> ShellResult
     needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = sandbox_command(binary, command, timeout_ms, mode)?
+    launch_with(binary, ".", command, timeout_ms, background, mode, "build", false, false)?
+}
+
+priv fn launch_with(binary: str, cwd: str, command: str, timeout_ms: u64, background: bool,
+    mode: str, profile: str, cache: bool, mask_tc: bool) -> ShellResult
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = sandbox_command(binary, cwd, command, timeout_ms, mode, profile, cache, mask_tc)?
     if background {
         let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null,
             own_group: false, reset_sigpipe: true, detached: true }
@@ -72,11 +133,15 @@ priv fn launch(binary: str, command: str, timeout_ms: u64, background: bool, mod
     ShellResult { status, output: "exit: $status\n$stdout$stderr" }
 }
 
-pub layer InteractiveShell: Shell needs { std.sys.Process, std.sys.Env, std.sys.Clock, Console } {
+pub layer InteractiveShell: Shell needs { std.sys.Process, std.sys.Env, std.sys.Clock, Console, std.os.Libc, LinuxFs } {
+    fn git(args: Vec<str>) -> ShellResult fails { std.sys.IoError } {
+        git_exec_at("/proc/self/exe", "", args)?
+    }
     fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError } {
         if background { return shell_exec(command, timeout_ms, true)? }
-        let mode = std.sys.Env.var("PDXH_SANDBOX_FS") ?? "overlay"
-        let cmd = sandbox_command("/proc/self/exe", command, timeout_ms, mode)?
+        let .Ok(cfg) = try sandbox_config() else { fail std.sys.io(.Invalid, "sandbox config") }
+        if prepare_shell_cache(".", cfg)? is .Some(quota_err) { return move quota_err }
+        let cmd = sandbox_command("/proc/self/exe", ".", command, timeout_ms, cfg.fs, cfg.profile, cfg.cache, cfg.mask_toolchain)?
         let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout,
             own_group: true, reset_sigpipe: true }
         let start = std.sys.Clock.now()

@@ -29,7 +29,7 @@ priv fn reduction_text(cut: Reduction) -> str {
 }
 
 priv fn context_command(mut run: Run, cmd: str, arg: str)
-    needs { Console, sql.Db } fails { sql.Error, Problem } {
+    needs { Console, sql.Db, std.sys.Env } fails { sql.Error, Problem } {
     if cmd == "/compact" {
         if !arg.is_empty() && arg != "preview" { fail .Invalid }
         let .Some(change) = plan_reduction(run, "manual", "")? else {
@@ -50,6 +50,11 @@ priv fn context_command(mut run: Run, cmd: str, arg: str)
         for cut in run.context.reductions { Console.say(reduction_text(cut)) }
     } else if !arg.is_empty() { fail .Invalid }
     else if cmd == "/context" { Console.say(context_text(run.context)) }
-    else if cmd == "/stats" { Console.say(engine.stats(run.context.metrics)) }
+    else if cmd == "/stats" {
+        let badge = sandbox_badge() ?? "ovl:build"
+        let cfg = sandbox_config() ?? SandboxConfig { fs: "overlay", profile: "build", cache: true, max_mib: 2048, mask_toolchain: false }
+        let cache_state = if cfg.cache { "on" } else { "off" }
+        Console.say("${engine.stats(run.context.metrics)}\nSandbox $badge · build cache $cache_state (${cfg.max_mib} MiB max)")
+    }
     else { Console.say(budget_text(run.context)) }
 }

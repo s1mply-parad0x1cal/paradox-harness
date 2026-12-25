@@ -57,7 +57,7 @@ test "shell sandbox has an ephemeral workspace, private tmp and isolated namespa
         defer std.r#test.TempDir.close(move tmp)?
         let marker = tmp.join("host-only")?
         std.sys.write_text(marker, "private")?
-        let script = "set -eu; test -r /work/package.blood; test ! -e /work/.git/HEAD; test ! -e /work/.toolchain/blood; test ! -e /etc/passwd; test ! -e '$marker'; test -w /work; test ! -w /usr; test ! -w /; touch /tmp/probe; readlink /proc/self/ns/net; readlink /proc/self/ns/pid"
+        let script = "set -eu; test -r /work/package.blood; test ! -e /work/.git/HEAD; test -x /work/.toolchain/blood; test ! -w /work/.toolchain; test ! -e /etc/passwd; test ! -e '$marker'; test -w /work; test ! -w /usr; test ! -w /; touch /tmp/probe; readlink /proc/self/ns/net; readlink /proc/self/ns/pid"
         let r = check_shell(script, 5000, false)?
         assert r.status == 0
         assert r.output.contains("net:[") && !r.output.contains(net)

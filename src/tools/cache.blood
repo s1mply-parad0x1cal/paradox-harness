@@ -1,0 +1,41 @@
+namespace pdxh
+
+pub struct SandboxConfig {
+    pub fs: str, pub profile: str, pub cache: bool, pub max_mib: u64, pub mask_toolchain: bool,
+}
+
+pub fn sandbox_config() -> SandboxConfig needs { std.sys.Env } fails { Problem } {
+    let fs = std.sys.Env.var("PDXH_SANDBOX_FS") ?? "overlay"
+    if fs != "overlay" && fs != "memfd" { fail .Invalid }
+    let profile = std.sys.Env.var("PDXH_SANDBOX_PROFILE") ?? "build"
+    if profile != "build" && profile != "strict" { fail .Invalid }
+    let cache_raw = std.sys.Env.var("PDXH_BUILD_CACHE") ?? "on"
+    if cache_raw != "on" && cache_raw != "off" { fail .Invalid }
+    let mask_raw = std.sys.Env.var("PDXH_MASK_TOOLCHAIN") ?? "0"
+    if mask_raw != "0" && mask_raw != "1" { fail .Invalid }
+    let max_mib = if std.sys.Env.var("PDXH_CACHE_MAX_MIB") is .Some(raw) {
+        let n = std.num.parse_u64(raw) ?? 0
+        if n == 0 || n > 1048576 || "$n" != raw { fail .Invalid }
+        n
+    } else { 2048u64 }
+    SandboxConfig { fs: move fs, profile: move profile, cache: cache_raw == "on", max_mib, mask_toolchain: mask_raw == "1" }
+}
+
+pub fn sandbox_badge() -> str needs { std.sys.Env } fails { Problem } {
+    let cfg = sandbox_config()?
+    let short = if cfg.fs == "memfd" { "memfd" } else { "ovl" }
+    "$short:${cfg.profile}"
+}
+
+pub fn cache_status_at(base: str) -> str needs { std.sys.Env, std.os.Libc, LinuxFs } fails { Problem, std.sys.IoError } {
+    let cfg = sandbox_config()?
+    let used = build_cache_bytes_at(base)?
+    let state = if cfg.cache { "on" } else { "off" }
+    let mib = used / 1048576
+    "Build cache: $state · $mib/${cfg.max_mib} MiB ($used bytes) · profile ${cfg.profile}"
+}
+
+pub fn cache_clean_at(base: str) -> str needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let freed = clean_build_cache_at(base)?
+    "Build cache cleaned · freed $freed bytes"
+}

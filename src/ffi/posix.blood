@@ -647,6 +647,18 @@ priv fn readonly_bind(source: str, dest: str) needs { SandboxSys } fails { std.o
     mount_fs("", dest, "", 4096 | 32 | 1 | 2 | 4, "")?
 }
 
+priv fn writable_bind(source: str, dest: str) needs { SandboxSys } fails { std.os.Errno } {
+    mount_fs(source, dest, "", 4096, "")?
+    mount_fs("", dest, "", 4096 | 32 | 2 | 4, "")?
+}
+
+priv fn has_real_subdir(root: std.os.DirFd, name: str, dev: u64) -> bool needs { std.os.Libc, LinuxFs } {
+    let .Ok(d) = try beneath_dir(root, name) else { return false }
+    defer std.os.DirFd.close_quiet(move d)
+    if (try d.borrow().fstat()) is .Ok(st) { return std.sys.stat_dev(st) == dev }
+    false
+}
+
 priv fn mapping(path: str, value: str) needs { std.os.Libc } fails { std.os.Errno } {
     let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CLOEXEC, 0)?
     defer std.os.close_quiet(move fd)
@@ -688,12 +700,21 @@ priv fn copy_sealed(root: std.os.DirFd, path: str, dest: str)
     std.os.fchmod(out.borrow().raw_fd(), if (info.mode & 73) == 0 { 420 } else { 493 })?
 }
 
-priv fn populate(root: std.os.DirFd, dir: str, depth: u64, overlay_mode: bool)
+priv fn populate(root: std.os.DirFd, dir: str, depth: u64, overlay_mode: bool, keep_tc: bool, keep_blood: bool)
     needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
     if depth > 100 { fail std.sys.io(.Denied, "workspace depth") }
     let prefix = if dir == "." { "" } else { "$dir/" }
     for e in pinned_list(root, dir)? {
         let path = "$prefix${e.name}"
+        if depth == 0 && keep_tc && e.name == ".toolchain" && e.kind == .Dir { continue }
+        if depth == 0 && overlay_mode && keep_blood && e.name == ".blood" {
+            if e.kind != .Dir {
+                let parent = directory(root, dir)?
+                defer std.os.DirFd.close_quiet(move parent)
+                try { parent.unlink_at(e.name, 0)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+            }
+            continue
+        }
         let dest = "/tmp/root/work/$path"
         let masked = !relative(path)
         if e.kind == .File {
@@ -719,7 +740,7 @@ priv fn populate(root: std.os.DirFd, dir: str, depth: u64, overlay_mode: bool)
             }
         } else if e.kind == .Dir {
             if !overlay_mode { std.sys.Fs.create_dir(dest)? }
-            populate(root, path, depth + 1, overlay_mode)?
+            populate(root, path, depth + 1, overlay_mode, false, false)?
         } else if e.kind == .File {
             if overlay_mode { let _ = pinned_stat(root, path)? }
             else { copy_sealed(root, path, dest)? }
@@ -727,10 +748,10 @@ priv fn populate(root: std.os.DirFd, dir: str, depth: u64, overlay_mode: bool)
     }
 }
 
-priv fn mount_workspace(source: std.os.DirFd, mode: str) -> bool
+priv fn mount_workspace(source: std.os.DirFd, mode: str, scratch_opts: str, keep_tc: bool, keep_blood: bool) -> bool
     needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
     let mounted = false
-    if mode == "overlay" {
+    if mode == "overlay" || mode == "probe" {
         readonly_bind("/proc/self/fd/${source.raw_fd()}", "/tmp/lower")?
         mounted = try {
             mount_fs("overlay", "/tmp/root/work", "overlay", 6, "lowerdir=/tmp/lower,upperdir=/tmp/upper,workdir=/tmp/scratch,userxattr")?
@@ -742,22 +763,32 @@ priv fn mount_workspace(source: std.os.DirFd, mode: str) -> bool
             },
         }
     }
+    if mode == "probe" {
+        if !mounted { mount_fs("tmpfs", "/tmp/root/work", "tmpfs", 6, "size=16m,mode=0700")? }
+        return mounted
+    }
     if mounted {
         let merged = root_dir("/tmp/root/work")?
         defer std.os.DirFd.close_quiet(move merged)
-        populate(merged, ".", 0, true)?
+        populate(merged, ".", 0, true, keep_tc, keep_blood)?
     } else {
-        mount_fs("tmpfs", "/tmp/root/work", "tmpfs", 6, "size=256m,mode=0700")?
-        populate(source, ".", 0, false)?
+        mount_fs("tmpfs", "/tmp/root/work", "tmpfs", 6, scratch_opts)?
+        populate(source, ".", 0, false, false, false)?
     }
     mounted
 }
 
-priv fn rootfs(mode: str) -> bool needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs }
+priv fn rootfs(mode: str, strict: bool, cache_on: bool, mask_tc: bool) -> (bool, bool, bool)
+    needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs }
     fails { std.os.Errno, std.sys.IoError } {
     let source = root_dir(".")?
     defer std.os.DirFd.close_quiet(move source)
-    mount_fs("tmpfs", "/tmp", "tmpfs", 6, "size=256m,mode=0700")?
+    let ws_dev = leaf_stat(source, ".")?.dev
+    let want_tc = !mask_tc && mode != "probe" && has_real_subdir(source, ".toolchain", ws_dev)
+    let want_cache = cache_on && mode != "probe"
+    let scratch_opts = if strict { "size=256m,mode=0700" } else { "size=512m,mode=0700" }
+    let tmp_opts = if strict { "size=64m,mode=1777" } else { "size=256m,mode=1777" }
+    mount_fs("tmpfs", "/tmp", "tmpfs", 6, scratch_opts)?
     for name in ["root","empty","lower","upper","scratch"] { std.sys.Fs.create_dir("/tmp/$name")? }
     std.sys.write_text("/tmp/blank", "")?
     put_mode("/tmp/empty", 0)?
@@ -770,37 +801,81 @@ priv fn rootfs(mode: str) -> bool needs { SandboxSys, LinuxFs, std.os.Libc, std.
     std.sys.Fs.symlink("usr/bin", "/tmp/root/bin")?
     std.sys.Fs.symlink("usr/lib", "/tmp/root/lib")?
     std.sys.Fs.symlink("usr/lib64", "/tmp/root/lib64")?
-    mount_fs("tmpfs", "/tmp/root/tmp", "tmpfs", 6, "size=64m,mode=1777")?
+    mount_fs("tmpfs", "/tmp/root/tmp", "tmpfs", 6, tmp_opts)?
     mount_fs("proc", "/tmp/root/proc", "proc", 15, "")?
     for name in ["null","zero","random","urandom"] {
         std.sys.write_text("/tmp/root/dev/$name", "")?
         mount_fs("/dev/$name", "/tmp/root/dev/$name", "", 4096, "")?
     }
-    let overlay_mode = mount_workspace(source, mode)?
+    let has_clang = host_exec_ok("/usr/bin/clang")
+    let overlay_mode = mount_workspace(source, mode, scratch_opts, want_tc, want_cache)?
+    if want_tc {
+        let src_tc = beneath_dir(source, ".toolchain")?
+        defer std.os.DirFd.close_quiet(move src_tc)
+        if !std.sys.Fs.exists("/tmp/root/work/.toolchain")? {
+            std.sys.Fs.create_dir("/tmp/root/work/.toolchain")?
+        }
+        let work_root = root_dir("/tmp/root/work")?
+        defer std.os.DirFd.close_quiet(move work_root)
+        let check_tc = beneath_dir(work_root, ".toolchain")?
+        std.os.DirFd.close_quiet(move check_tc)
+        readonly_bind("/proc/self/fd/${src_tc.raw_fd()}", "/tmp/root/work/.toolchain")?
+    }
+    if want_cache {
+        std.sys.Fs.create_dir("/tmp/root/cache")?
+        std.sys.Fs.create_dir("/tmp/root/cache/xdg")?
+        std.sys.Fs.create_dir("/tmp/root/cache/target")?
+        let xdg_dir = directory(source, ".pdxh/build-cache/xdg")?
+        defer std.os.DirFd.close_quiet(move xdg_dir)
+        let target_dir = directory(source, ".pdxh/build-cache/target")?
+        defer std.os.DirFd.close_quiet(move target_dir)
+        writable_bind("/proc/self/fd/${xdg_dir.raw_fd()}", "/tmp/root/cache/xdg")?
+        writable_bind("/proc/self/fd/${target_dir.raw_fd()}", "/tmp/root/cache/target")?
+        if overlay_mode {
+            let blood_dir = directory(source, ".pdxh/build-cache/blood")?
+            defer std.os.DirFd.close_quiet(move blood_dir)
+            if !std.sys.Fs.exists("/tmp/root/work/.blood")? {
+                std.sys.Fs.create_dir("/tmp/root/work/.blood")?
+            }
+            let work_root = root_dir("/tmp/root/work")?
+            defer std.os.DirFd.close_quiet(move work_root)
+            let check_blood = beneath_dir(work_root, ".blood")?
+            std.os.DirFd.close_quiet(move check_blood)
+            writable_bind("/proc/self/fd/${blood_dir.raw_fd()}", "/tmp/root/work/.blood")?
+        }
+    }
     let _ = SandboxSys.cd(c"/tmp/root")?
     let _ = SandboxSys.pivot(155, c".", c".")?
     let _ = SandboxSys.detach(c".", 2)?
     let _ = SandboxSys.cd(c"/work")?
     mount_fs("", "/", "", 4096 | 32 | 1 | 2 | 4, "")?
-    overlay_mode
+    (overlay_mode, want_tc, has_clang)
 }
 
 priv fn set_limit(resource: i32, value: u64) needs { SandboxSys } fails { std.os.Errno } {
     let _ = SandboxSys.limit(resource, [value, value])?
 }
 
-priv fn sandbox_child(command: str, mode: str, supervisor: i32) needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs }
+priv fn sandbox_child(command: str, mode: str, strict: bool, cache_on: bool, mask_tc: bool, supervisor: i32)
+    needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs }
     fails { std.os.Errno, std.sys.IoError } {
     let _ = SandboxSys.control(1, 9, 0, 0, 0)? // PR_SET_PDEATHSIG
     // getppid() cannot identify a supervisor outside this PID namespace.
     // The inherited pidfd detects a death before the signal was armed.
     let events: Vec<i32> = [supervisor, 1]
     if SandboxSys.poll(mut events, 1, 0)? != 0 { fail std.sys.io(.Denied, "supervisor") }
-    let overlay_mode = rootfs(mode)?
+    let (overlay_mode, tc_mounted, has_clang) = rootfs(mode, strict, cache_on, mask_tc)?
     let _ = SandboxSys.close_range(3, std.u32.MAX, 0)?
     set_limit(4, 0)?
-    set_limit(7, 512)?
-    set_limit(1, 67108864)?
+    if strict {
+        set_limit(7, 512)?
+        set_limit(1, 67108864)?
+    } else {
+        if (try set_limit(7, 2048)).is_err() {
+            if (try set_limit(7, 1024)).is_err() { set_limit(7, 512)? }
+        }
+        set_limit(1, 536870912)?
+    }
     set_limit(6, 1024)?
     let _ = SandboxSys.control(38, 1, 0, 0, 0)? // PR_SET_NO_NEW_PRIVS
     filter()?
@@ -816,10 +891,18 @@ priv fn sandbox_child(command: str, mode: str, supervisor: i32) needs { SandboxS
     provide { std.mem.Arena } {
         let text = kernel_string(command)?
         let backend = if overlay_mode { c"PDXH_SANDBOX_FS=overlay" } else { c"PDXH_SANDBOX_FS=memfd" }
+        let prof = if strict { c"PDXH_SANDBOX_PROFILE=strict" } else { c"PDXH_SANDBOX_PROFILE=build" }
+        let path_env = if tc_mounted { c"PATH=/work/.toolchain:/usr/bin:/bin" } else { c"PATH=/usr/bin:/bin" }
         let argv: Vec<u64> = [c"sh".as_ptr(), c"-c".as_ptr(), c"--".as_ptr(), text.as_ptr(), 0]
-        let env: Vec<u64> = [c"PATH=/usr/bin:/bin".as_ptr(), c"LC_ALL=C".as_ptr(),
-            c"HOME=/tmp".as_ptr(), c"TMPDIR=/tmp".as_ptr(), backend.as_ptr(), 0]
-        set_limit(9, 2147483648)?
+        let env: Vec<u64> = [path_env.as_ptr(), c"LC_ALL=C".as_ptr(),
+            c"HOME=/tmp".as_ptr(), c"TMPDIR=/tmp".as_ptr(), backend.as_ptr(), prof.as_ptr()]
+        if tc_mounted && has_clang { env.push(c"BLOOD_CC=/usr/bin/clang".as_ptr()) }
+        if cache_on && mode != "probe" {
+            env.push(c"XDG_CACHE_HOME=/cache/xdg".as_ptr())
+            env.push(c"CARGO_TARGET_DIR=/cache/target".as_ptr())
+        }
+        env.push(0)
+        set_limit(9, if strict { 2147483648 } else { 17179869184 })?
         let _ = SandboxSys.exec(c"/bin/sh", argv, env)?
     }
 }
@@ -862,12 +945,19 @@ priv fn watch(pid: i32, deadline: u64) -> i32 needs { std.sys.Clock, SandboxSys,
 // Called only in the separately exec'd trampoline, before opening a ledger.
 // PID 1 owns the process tree. Killing it also ends descendants that setsid.
 pub fn sandbox_init(args: Vec<str>)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, SandboxSys, LinuxFs } {
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, SandboxSys, LinuxFs } {
     let code = try {
         if args.len() != 4 { fail std.os.Errno { code: 22 } }
         let ms = std.num.parse_u64(args[1]) ?? 0
-        if ms == 0 || ms > 600000 || (args[2] != "overlay" && args[2] != "memfd") ||
+        let mode = args[2]
+        if ms == 0 || ms > 600000 || (mode != "overlay" && mode != "memfd" && mode != "probe") ||
             args[3].is_empty() || args[3].len() > 16384 { fail std.os.Errno { code: 22 } }
+        let prof_var = std.sys.Env.var("PDXH_SANDBOX_PROFILE") ?? "build"
+        if prof_var != "build" && prof_var != "strict" { fail std.os.Errno { code: 22 } }
+        let cache_var = std.sys.Env.var("PDXH_BUILD_CACHE") ?? "off"
+        if cache_var != "on" && cache_var != "off" { fail std.os.Errno { code: 22 } }
+        let mask_var = std.sys.Env.var("PDXH_MASK_TOOLCHAIN") ?? "0"
+        if mask_var != "0" && mask_var != "1" { fail std.os.Errno { code: 22 } }
         let deadline = std.sys.Clock.now() + ms * 1000000
         for fd in 0i32..3i32 {
             if std.sys.Stdio.is_tty(fd) { fail std.os.Errno { code: 1 } }
@@ -878,7 +968,9 @@ pub fn sandbox_init(args: Vec<str>)
         isolate()?
         let pid = SandboxSys.fork()?
         if pid == 0 {
-            try { sandbox_child(args[3], args[2], supervisor)? } catch {
+            try {
+                sandbox_child(args[3], mode, prof_var == "strict", cache_var == "on", mask_var == "1", supervisor)?
+            } catch {
                 std.os.Errno { code: err } => std.sys.Stdio.eprintln("sandbox setup errno $err"),
                 std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("sandbox setup refused ${terminal.sanitize_visible(path)}"),
             }
@@ -889,6 +981,409 @@ pub fn sandbox_init(args: Vec<str>)
         std.os.Errno { code: err } => { std.sys.Stdio.eprintln("sandbox supervisor errno $err"); 125 },
     }
     SandboxSys.quit(code)
+}
+
+priv fn mask_git_secrets(work: std.os.DirFd) needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs }
+    fails { std.os.Errno, std.sys.IoError } {
+    for e in pinned_list(work, ".")? {
+        let lower = std.text.ascii_lower_str(e.name)
+        if lower == ".git" || lower == ".gitattributes" || lower == ".gitmodules" ||
+            lower == ".blood" || lower == ".toolchain" || relative(e.name) { continue }
+        if e.kind == .Symlink { continue }
+        let raw = beneath(work, e.name, 0x200000, 0)?
+        let fd = std.os.from_raw(raw)
+        defer std.os.close_quiet(move fd)
+        let kind = std.sys.Fs.stat_fd(fd)?.kind
+        if kind == .Dir || kind == .File {
+            mount_fs(if kind == .Dir { "/tmp/empty" } else { "/tmp/blank" }, "/proc/self/fd/$raw", "", 4096, "")?
+        }
+    }
+}
+
+priv fn git_child(args: Vec<str>, supervisor: i32) needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs }
+    fails { std.os.Errno, std.sys.IoError } {
+    let _ = SandboxSys.control(1, 9, 0, 0, 0)?
+    let events: Vec<i32> = [supervisor, 1]
+    if SandboxSys.poll(mut events, 1, 0)? != 0 { fail std.sys.io(.Denied, "supervisor") }
+    let source = root_dir(".")?
+    defer std.os.DirFd.close_quiet(move source)
+    mount_fs("tmpfs", "/tmp", "tmpfs", 6, "size=32m,mode=0700")?
+    for name in ["root","empty"] { std.sys.Fs.create_dir("/tmp/$name")? }
+    std.sys.write_text("/tmp/blank", "")?
+    put_mode("/tmp/empty", 0)?
+    put_mode("/tmp/blank", 0)?
+    readonly_bind("/tmp/empty", "/tmp/empty")?
+    readonly_bind("/tmp/blank", "/tmp/blank")?
+    mount_fs("tmpfs", "/tmp/root", "tmpfs", 6, "size=4m,mode=0755")?
+    for name in ["usr","work","dev","tmp","proc"] { std.sys.Fs.create_dir("/tmp/root/$name")? }
+    readonly_bind("/usr", "/tmp/root/usr")?
+    std.sys.Fs.symlink("usr/bin", "/tmp/root/bin")?
+    std.sys.Fs.symlink("usr/lib", "/tmp/root/lib")?
+    std.sys.Fs.symlink("usr/lib64", "/tmp/root/lib64")?
+    mount_fs("tmpfs", "/tmp/root/tmp", "tmpfs", 6, "size=16m,mode=1777")?
+    mount_fs("proc", "/tmp/root/proc", "proc", 15, "")?
+    for name in ["null","zero","random","urandom"] {
+        std.sys.write_text("/tmp/root/dev/$name", "")?
+        mount_fs("/dev/$name", "/tmp/root/dev/$name", "", 4096, "")?
+    }
+    mount_fs("/proc/self/fd/${source.raw_fd()}", "/tmp/root/work", "", 4096, "")?
+    {
+        let work = root_dir("/tmp/root/work")?
+        defer std.os.DirFd.close_quiet(move work)
+        mask_git_secrets(work)?
+    }
+    mount_fs("", "/tmp/root/work", "", 4096 | 32 | 1 | 2 | 4, "")?
+    let _ = SandboxSys.cd(c"/tmp/root")?
+    let _ = SandboxSys.pivot(155, c".", c".")?
+    let _ = SandboxSys.detach(c".", 2)?
+    let _ = SandboxSys.cd(c"/work")?
+    mount_fs("", "/", "", 4096 | 32 | 1 | 2 | 4, "")?
+    let _ = SandboxSys.close_range(3, std.u32.MAX, 0)?
+    set_limit(4, 0)?
+    set_limit(7, 256)?
+    set_limit(1, 16777216)?
+    set_limit(6, 256)?
+    let _ = SandboxSys.control(38, 1, 0, 0, 0)?
+    filter()?
+    provide { std.mem.Arena } {
+        let argv: Vec<u64> = [
+            c"git".as_ptr(),
+            c"--no-pager".as_ptr(),
+            c"--no-optional-locks".as_ptr(),
+            c"-c".as_ptr(), c"protocol.allow=never".as_ptr(),
+            c"-c".as_ptr(), c"core.fsmonitor=false".as_ptr(),
+            c"-c".as_ptr(), c"core.hooksPath=/dev/null".as_ptr(),
+            c"-c".as_ptr(), c"diff.external=".as_ptr(),
+            c"-c".as_ptr(), c"credential.helper=".as_ptr(),
+            c"-c".as_ptr(), c"core.attributesFile=/dev/null".as_ptr(),
+        ]
+        for i in 1..args.len() { argv.push(kernel_string(args[i])?.as_ptr()) }
+        argv.push(0)
+        let env: Vec<u64> = [
+            c"PATH=/usr/bin:/bin".as_ptr(),
+            c"LC_ALL=C".as_ptr(),
+            c"HOME=/nonexistent".as_ptr(),
+            c"XDG_CONFIG_HOME=/nonexistent".as_ptr(),
+            c"GIT_CONFIG_NOSYSTEM=1".as_ptr(),
+            c"GIT_CONFIG_GLOBAL=/dev/null".as_ptr(),
+            c"GIT_TERMINAL_PROMPT=0".as_ptr(),
+            0,
+        ]
+        set_limit(9, 1073741824)?
+        let _ = SandboxSys.exec(c"/usr/bin/git", argv, env)?
+    }
+}
+
+pub fn git_sandbox_init(args: Vec<str>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, SandboxSys, LinuxFs } {
+    let code = try {
+        if args.len() < 2 || args.len() > 32 { fail std.os.Errno { code: 22 } }
+        for arg in args {
+            if arg.len() > 4096 || arg.contains("\0") { fail std.os.Errno { code: 22 } }
+        }
+        let deadline = std.sys.Clock.now() + 15000000000
+        for fd in 0i32..3i32 {
+            if std.sys.Stdio.is_tty(fd) { fail std.os.Errno { code: 1 } }
+        }
+        let supervisor = SandboxSys.pidfd(std.os.current_pid().to_i32(), 0)?
+        let guard = std.os.from_raw(supervisor)
+        defer std.os.close_quiet(move guard)
+        isolate()?
+        let pid = SandboxSys.fork()?
+        if pid == 0 {
+            try { git_child(args, supervisor)? } catch {
+                std.os.Errno { code: err } => std.sys.Stdio.eprintln("git sandbox errno $err"),
+                std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("git sandbox refused ${terminal.sanitize_visible(path)}"),
+            }
+            SandboxSys.quit(125)
+        }
+        watch(pid, deadline)?
+    } catch {
+        std.os.Errno { code: err } => { std.sys.Stdio.eprintln("git supervisor errno $err"); 125 },
+    }
+    SandboxSys.quit(code)
+}
+
+priv fn ensure_private_subdir(parent: std.os.DirFd, name: str, dev: u64) -> std.os.DirFd
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    try { parent.mkdir_at_bytes(name, 448)? } catch {
+        std.os.Errno { code } => { if code != std.os.EEXIST { fail std.sys.io_of(code, name) } },
+    }
+    let dir = try { beneath_dir(parent, name)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, name),
+    }
+    let st = try { dir.borrow().fstat()? } catch {
+        std.os.Errno { code } => { std.os.DirFd.close_quiet(move dir); fail std.sys.io_of(code, name) },
+    }
+    if std.sys.stat_dev(st) != dev || (std.sys.stat_mode(st) & 63) != 0 ||
+        std.os.current_euid() != .Some(std.sys.stat_uid(st)) {
+        std.os.DirFd.close_quiet(move dir)
+        fail std.sys.io(.Denied, name)
+    }
+    move dir
+}
+
+pub fn ensure_build_cache_at(base: str) needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let root = root_dir(base)?
+    defer std.os.DirFd.close_quiet(move root)
+    let dev = leaf_stat(root, ".")?.dev
+    let pdxh_dir = ensure_private_subdir(root, ".pdxh", dev)?
+    defer std.os.DirFd.close_quiet(move pdxh_dir)
+    let cache_dir = ensure_private_subdir(pdxh_dir, "build-cache", dev)?
+    defer std.os.DirFd.close_quiet(move cache_dir)
+    for sub in ["xdg", "blood", "target"] {
+        let child = ensure_private_subdir(cache_dir, sub, dev)?
+        std.os.DirFd.close_quiet(move child)
+    }
+}
+
+priv fn dir_bytes(dir: std.os.DirFd, dev: u64, depth: u64) -> u64
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    if depth > 64 { fail std.sys.io(.Denied, "cache depth") }
+    let entries = try { dir.list_dir()? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "build-cache"),
+    }
+    let total = 0u64
+    for e in entries {
+        let st = try { dir.fstatat(e.name, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT { continue }
+                fail std.sys.io_of(code, e.name)
+            },
+        }
+        if std.sys.stat_dev(st) != dev { fail std.sys.io(.Denied, e.name) }
+        let meta = std.sys.stat_meta(st)
+        if meta.kind == .Dir {
+            let sub = try { beneath_dir(dir, e.name)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, e.name),
+            }
+            defer std.os.DirFd.close_quiet(move sub)
+            total += dir_bytes(sub, dev, depth + 1)?
+        } else {
+            total += meta.len
+        }
+    }
+    total
+}
+
+pub fn build_cache_bytes_at(base: str) -> u64 needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let root = root_dir(base)?
+    defer std.os.DirFd.close_quiet(move root)
+    let dev = leaf_stat(root, ".")?.dev
+    let cache_dir: Option<std.os.DirFd> = try { .Some(directory(root, ".pdxh/build-cache")?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?
+    }
+    let .Some(dir) = move cache_dir else { return 0 }
+    defer std.os.DirFd.close_quiet(move dir)
+    dir_bytes(dir, dev, 0)?
+}
+
+priv fn wipe_children(dir: std.os.DirFd, dev: u64, depth: u64)
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    if depth > 64 { fail std.sys.io(.Denied, "cache depth") }
+    let entries = try { dir.list_dir()? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "build-cache"),
+    }
+    for e in entries {
+        let st = try { dir.fstatat(e.name, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT { continue }
+                fail std.sys.io_of(code, e.name)
+            },
+        }
+        if std.sys.stat_dev(st) != dev { fail std.sys.io(.Denied, e.name) }
+        if std.sys.stat_meta(st).kind == .Dir {
+            {
+                let sub = try { beneath_dir(dir, e.name)? } catch {
+                    std.os.Errno { code } => fail std.sys.io_of(code, e.name),
+                }
+                defer std.os.DirFd.close_quiet(move sub)
+                wipe_children(sub, dev, depth + 1)?
+            }
+            try { dir.unlink_at(e.name, 0x200)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, e.name),
+            }
+        } else {
+            try { dir.unlink_at(e.name, 0)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, e.name),
+            }
+        }
+    }
+}
+
+pub fn clean_build_cache_at(base: str) -> u64 needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let before = build_cache_bytes_at(base)?
+    let root = root_dir(base)?
+    defer std.os.DirFd.close_quiet(move root)
+    let dev = leaf_stat(root, ".")?.dev
+    let cache_dir: Option<std.os.DirFd> = try { .Some(directory(root, ".pdxh/build-cache")?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?
+    }
+    let .Some(dir) = move cache_dir else { return 0 }
+    defer std.os.DirFd.close_quiet(move dir)
+    for sub in ["xdg", "blood", "target"] {
+        let child = ensure_private_subdir(dir, sub, dev)?
+        defer std.os.DirFd.close_quiet(move child)
+        wipe_children(child, dev, 0)?
+    }
+    try { dir.sync()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "sync") }
+    before
+}
+
+priv fn host_exec_ok(path: str) -> bool needs { std.os.Libc } {
+    let .Ok(fd) = try std.os.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0) else { return false }
+    defer std.os.close_quiet(move fd)
+    if (try fd.fstat()) is .Ok(st) {
+        return std.sys.stat_meta(st).kind == .File && (std.sys.stat_mode(st) & 73) != 0
+    }
+    false
+}
+
+pub fn doctor_host_checks(base: str, cfg: SandboxConfig, mut checks: Vec<DoctorCheck>)
+    needs { std.os.Libc, LinuxFs, SandboxSys, std.sys.Fs } {
+    let opened = try root_dir(base)
+    let .Ok(root) = move opened else {
+        checks.push(DoctorCheck { id: "vfs.root", status: "FAIL", detail: "workspace directory unreadable", hint: "run pdxh from a readable local directory" })
+        return
+    }
+    defer std.os.DirFd.close_quiet(move root)
+    let dev = if (try leaf_stat(root, ".")) is .Ok(st) { st.dev } else { 0u64 }
+
+    let open2 = try beneath(root, ".", std.os.o_directory(), 0)
+    match open2 {
+        .Ok(raw) => {
+            std.os.close_quiet(std.os.from_raw(raw))
+            checks.push(DoctorCheck { id: "vfs.openat2", status: "PASS", detail: "openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS) active" })
+        },
+        .Err(e) => checks.push(DoctorCheck { id: "vfs.openat2", status: "FAIL", detail: "openat2 failed (errno ${e.code})", hint: "require Linux >= 5.6 with openat2 enabled" }),
+    }
+
+    let ren = try LinuxFs.rename(root.raw_fd(), c".", root.raw_fd(), c".", 1)
+    let ren_ok = match ren {
+        .Ok(_) => true,
+        .Err(e) => e.code == 16 || e.code == 17 || e.code == 21,
+    }
+    if ren_ok {
+        checks.push(DoctorCheck { id: "vfs.renameat2", status: "PASS", detail: "renameat2(RENAME_NOREPLACE) supported" })
+    } else {
+        checks.push(DoctorCheck { id: "vfs.renameat2", status: "FAIL", detail: "renameat2(RENAME_NOREPLACE) unsupported", hint: "use a local Linux filesystem supporting RENAME_NOREPLACE" })
+    }
+
+    let uid = std.os.current_euid() ?? 0
+    let lease_checked = false
+    if (try pinned_list(root, ".")) is .Ok(entries) {
+        for e in entries {
+            if e.kind != .File { continue }
+            if (try root.fstatat(e.name, std.os.AT_SYMLINK_NOFOLLOW)) is .Ok(st) {
+                if std.sys.stat_uid(st) != uid || std.sys.stat_nlink(st) != 1 { continue }
+                if (try pinned_open(root, e.name, .Read, 0)) is .Ok(fd) {
+                    defer std.os.close_quiet(move fd)
+                    let raw = fd.borrow().raw_fd()
+                    lease_checked = true
+                    if (acquire_lease(raw) ?? false) {
+                        let _ = (try LinuxFs.lease(raw, 1024, 2)).is_ok()
+                        checks.push(DoctorCheck { id: "vfs.lease", status: "PASS", detail: "F_SETLEASE read leases active on workspace" })
+                    } else {
+                        checks.push(DoctorCheck { id: "vfs.lease", status: "WARN", detail: "F_SETLEASE unavailable; using statx + digest fallback", hint: "use local ext4/xfs/btrfs/tmpfs for kernel lease protection" })
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if !lease_checked {
+        checks.push(DoctorCheck { id: "vfs.lease", status: "WARN", detail: "no owned regular file in workspace to probe F_SETLEASE; statx fallback ready" })
+    }
+
+    let lock_probe: u8 = if (try pinned_open(root, ".pdxh/workspace.lock", .Read, 0)) is .Ok(lfd) {
+        defer std.os.close_quiet(move lfd)
+        let lres = try std.sys.Fs.lock(lfd, .SharedNonBlocking)
+        match lres {
+            .Ok(_) => 1,
+            .Err(e) => if e.kind == .WouldBlock { 2 } else { 0 },
+        }
+    } else if (try std.os.open(base, std.os.o_directory() | std.os.O_CLOEXEC, 0)) is .Ok(dfd) {
+        defer std.os.close_quiet(move dfd)
+        if (try std.sys.Fs.lock(dfd, .SharedNonBlocking)).is_ok() { 1 } else { 0 }
+    } else { 0 }
+    if lock_probe == 1 {
+        checks.push(DoctorCheck { id: "vfs.flock", status: "PASS", detail: "flock advisory locks operational" })
+    } else if lock_probe == 2 {
+        checks.push(DoctorCheck { id: "vfs.flock", status: "PASS", detail: "flock advisory locks operational (workspace.lock held)" })
+    } else {
+        checks.push(DoctorCheck { id: "vfs.flock", status: "FAIL", detail: "flock failed on workspace", hint: "move workspace to a local filesystem with flock support" })
+    }
+
+    if (try SandboxSys.close_range(4096, 4096, 0)).is_ok() {
+        checks.push(DoctorCheck { id: "vfs.close_range", status: "PASS", detail: "close_range syscall available" })
+    } else {
+        checks.push(DoctorCheck { id: "vfs.close_range", status: "FAIL", detail: "close_range unavailable", hint: "require Linux >= 5.9" })
+    }
+
+    let pfd_res = try SandboxSys.pidfd(std.os.current_pid().to_i32(), 0)
+    match pfd_res {
+        .Ok(raw) => {
+            std.os.close_quiet(std.os.from_raw(raw))
+            checks.push(DoctorCheck { id: "vfs.pidfd", status: "PASS", detail: "pidfd_open supervisor available" })
+        },
+        .Err(_) => checks.push(DoctorCheck { id: "vfs.pidfd", status: "FAIL", detail: "pidfd_open unavailable", hint: "require Linux >= 5.3" }),
+    }
+
+    let pdxh_st = try root.fstatat(".pdxh", std.os.AT_SYMLINK_NOFOLLOW)
+    match pdxh_st {
+        .Ok(st) => {
+            let meta = std.sys.stat_meta(st)
+            if meta.kind != .Dir || std.sys.stat_uid(st) != uid || (std.sys.stat_mode(st) & 63) != 0 {
+                checks.push(DoctorCheck { id: "ledger.pdxh_dir", status: "FAIL", detail: ".pdxh mode or ownership unsafe", hint: "run chmod 0700 .pdxh and ensure it is a same-owner directory" })
+            } else if (try pinned_list(root, ".pdxh")) is .Ok(items) {
+                let bad = for item in items { if item.kind == .Symlink { break true } } else { false }
+                if bad {
+                    checks.push(DoctorCheck { id: "ledger.pdxh_dir", status: "FAIL", detail: "symlink detected inside .pdxh/", hint: "remove symlinks from .pdxh/" })
+                } else {
+                    checks.push(DoctorCheck { id: "ledger.pdxh_dir", status: "PASS", detail: ".pdxh verified mode 0700" })
+                }
+            } else {
+                checks.push(DoctorCheck { id: "ledger.pdxh_dir", status: "FAIL", detail: "unable to inspect .pdxh/", hint: "verify .pdxh permissions" })
+            }
+        },
+        .Err(e) => {
+            if e.code == std.os.ENOENT {
+                checks.push(DoctorCheck { id: "ledger.pdxh_dir", status: "PASS", detail: ".pdxh not yet initialized (created 0700 on demand)" })
+            } else {
+                checks.push(DoctorCheck { id: "ledger.pdxh_dir", status: "FAIL", detail: ".pdxh stat failed (errno ${e.code})", hint: "inspect workspace permissions" })
+            }
+        },
+    }
+
+    if host_exec_ok("/bin/sh") {
+        checks.push(DoctorCheck { id: "tools.sh", status: "PASS", detail: "/bin/sh available" })
+    } else {
+        checks.push(DoctorCheck { id: "tools.sh", status: "FAIL", detail: "/bin/sh missing", hint: "install POSIX /bin/sh for shell_exec" })
+    }
+    if host_exec_ok("/usr/bin/git") {
+        checks.push(DoctorCheck { id: "tools.git", status: "PASS", detail: "/usr/bin/git available" })
+    } else {
+        checks.push(DoctorCheck { id: "tools.git", status: "WARN", detail: "/usr/bin/git missing", hint: "install git at /usr/bin/git for git_inspect and --worktree" })
+    }
+    if host_exec_ok("/usr/bin/clang") {
+        checks.push(DoctorCheck { id: "tools.clang", status: "PASS", detail: "/usr/bin/clang available" })
+    } else {
+        checks.push(DoctorCheck { id: "tools.clang", status: "WARN", detail: "/usr/bin/clang missing", hint: "install clang at /usr/bin/clang for native C/Blood builds" })
+    }
+    if (try root.fstatat(".toolchain", std.os.AT_SYMLINK_NOFOLLOW)) is .Ok(tc_st) {
+        if std.sys.stat_meta(tc_st).kind == .Symlink {
+            checks.push(DoctorCheck { id: "tools.blood", status: "WARN", detail: ".toolchain is a symlink (skipped by sandbox)", hint: "unpack Blood release into a real .toolchain/ directory" })
+        } else if has_real_subdir(root, ".toolchain", dev) && host_exec_ok("$base/.toolchain/blood") {
+            let state = if cfg.mask_toolchain { "masked by PDXH_MASK_TOOLCHAIN=1" } else { "read-only passthrough active" }
+            checks.push(DoctorCheck { id: "tools.blood", status: "PASS", detail: ".toolchain/blood detected ($state)" })
+        } else {
+            checks.push(DoctorCheck { id: "tools.blood", status: "PASS", detail: ".toolchain/blood not bundled (optional)" })
+        }
+    } else {
+        checks.push(DoctorCheck { id: "tools.blood", status: "PASS", detail: ".toolchain/blood not present (optional)" })
+    }
 }
 
 pub fn archive_worktree(id: str) needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {

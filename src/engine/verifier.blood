@@ -16,7 +16,7 @@ pub layer DisabledVerifier: Verifier {
 
 // Read durable evidence independently of pruning and conversation text.
 priv fn verify_receipts(run: Run, task: str) -> Verdict needs { sql.Db, Verifier } fails { sql.Error } {
-    let rows = sql.query_as<gate.ToolReceipt>("SELECT * FROM tool_receipts WHERE session=? AND turn=? AND tool IN ('fs_read','fs_write','fs_edit','code_search','shell_exec') ORDER BY rowid DESC LIMIT 17",
+    let rows = sql.query_as<gate.ToolReceipt>("SELECT * FROM tool_receipts WHERE session=? AND turn=? AND tool IN ('fs_read','fs_write','fs_edit','code_search','shell_exec','git_inspect') ORDER BY rowid DESC LIMIT 17",
         [sql.text(run.session), sql.int(run.turn)])?
     if rows.is_empty() || rows.len() > 16 { return .Hold("missing or excessive current-turn evidence") }
     let evidence: Vec<str> = []

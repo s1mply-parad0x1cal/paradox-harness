@@ -1,0 +1,81 @@
+namespace pdxh
+
+pub fn valid_rev(rev: str) -> bool {
+    if rev.is_empty() || rev.len() > 128 || rev.starts_with("-") { return false }
+    if rev == "@" { return true }
+    for i in 0..rev.len() {
+        let b = rev.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            b == 46 || b == 95 || b == 45 || b == 47 || b == 126 || b == 94
+        if !ok { return false }
+    }
+    !rev.ends_with(".lock")
+}
+
+pub fn git_args(call: Call) -> Vec<str> fails { Problem } {
+    let op = if !call.op.is_empty() { call.op.clone() } else { call.action.clone() }
+    if !call.path.is_empty() && !relative(call.path) { fail .Outside }
+    let args: Vec<str> = []
+    if op == "status" {
+        if !call.rev.is_empty() { fail .Invalid }
+        args = ["status", "--short", "--branch", "--untracked-files=normal", "--"]
+        if !call.path.is_empty() { args.push(call.path.clone()) }
+    } else if op == "diff" {
+        if !call.rev.is_empty() && !valid_rev(call.rev) { fail .Invalid }
+        args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"]
+        if call.staged { args.push("--cached") }
+        if !call.rev.is_empty() { args.push(call.rev.clone()) }
+        args.push("--")
+        if !call.path.is_empty() { args.push(call.path.clone()) }
+    } else if op == "log" {
+        if !call.rev.is_empty() && !valid_rev(call.rev) { fail .Invalid }
+        let n = if call.limit == 0 { 1u64 } else if call.limit > 50 { 50u64 } else { call.limit }
+        args = ["log", "--no-ext-diff", "--no-textconv", "--no-color", "-n", "$n", "--date=short", "--format=%h %ad %s (%an)"]
+        if !call.rev.is_empty() { args.push(call.rev.clone()) }
+        args.push("--")
+        if !call.path.is_empty() { args.push(call.path.clone()) }
+    } else if op == "show" {
+        let rev = if call.rev.is_empty() { "HEAD" } else { call.rev.clone() }
+        if !valid_rev(rev) || rev.contains("..") { fail .Invalid }
+        args = ["show", "--no-ext-diff", "--no-textconv", "--no-color", "--stat", "--patch", rev, "--"]
+        if !call.path.is_empty() { args.push(call.path.clone()) }
+    } else if op == "blame" {
+        if call.path.is_empty() { fail .Invalid }
+        if call.first == 0 || call.last < call.first || call.last - call.first >= 250 { fail .Invalid }
+        if !call.rev.is_empty() && (!valid_rev(call.rev) || call.rev.contains("..")) { fail .Invalid }
+        args = ["blame", "--no-textconv", "-L", "${call.first},${call.last}"]
+        if !call.rev.is_empty() { args.push(call.rev.clone()) }
+        args.push("--")
+        args.push(call.path.clone())
+    } else {
+        fail .Invalid
+    }
+    move args
+}
+
+pub fn git_exec_at(binary: str, cwd: str, args: Vec<str>) -> ShellResult
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    if args.is_empty() || args.len() > 30 { fail std.sys.io(.Invalid, "git") }
+    let cmd = std.sys.command(binary)
+    if !cwd.is_empty() { cmd.cwd = cwd.clone() }
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    cmd.args = ["__git_sandbox"]
+    cmd.args.append_cloned(args)
+    cmd.timeout_ns = 17000000000
+    let out = try { std.sys.run_bytes(cmd, 1048576)? } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == .TimedOut { return ShellResult { status: 124, output: "timeout" } }
+            fail std.sys.io(kind, path)
+        }
+    }
+    if out.truncated { return ShellResult { status: 125, output: "output limit exceeded" } }
+    let status = match out.status {
+        .Code(code) => code.to_i64(),
+        .Signal(number) => 128 + number.to_i64(),
+        .Unknown => 125,
+    }
+    let stdout = std.text.from_utf8_slice(out.stdout) ?? "[binary stdout]"
+    let stderr = std.text.from_utf8_slice(out.stderr) ?? "[binary stderr]"
+    if status == 0 { return ShellResult { status: 0, output: move stdout } }
+    ShellResult { status, output: "exit: $status\n$stdout$stderr" }
+}

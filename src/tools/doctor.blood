@@ -1,0 +1,154 @@
+namespace pdxh
+
+@derive(std.Json)
+pub struct DoctorCheck {
+    pub id: str, pub status: str, pub detail: str, pub hint: str = "",
+}
+
+@derive(std.Json)
+pub struct DoctorReport {
+    pub ok: bool, pub passed: u64, pub warnings: u64, pub failed: u64,
+    pub elapsed_ms: u64, pub checks: Vec<DoctorCheck>,
+}
+
+priv fn probe_sandbox(binary: str, base: str, profile: str, mut checks: Vec<DoctorCheck>)
+    needs { std.sys.Process } {
+    let cmd = std.sys.command(binary)
+    cmd.cwd = base.clone()
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "PDXH_SANDBOX_PROFILE=$profile", "PDXH_BUILD_CACHE=off", "PDXH_MASK_TOOLCHAIN=1"])
+    cmd.args = ["__sandbox_init", "3000", "probe", "printenv PDXH_SANDBOX_FS"]
+    cmd.timeout_ns = 4000000000
+    let result = try std.sys.run_bytes(cmd, 4096)
+    let .Ok(out) = move result else {
+        checks.push(DoctorCheck { id: "sandbox.userns", status: "FAIL", detail: "unable to spawn __sandbox_init probe", hint: "rebuild ./pdxh and verify /proc/self/exe is executable" })
+        return
+    }
+    let stdout = (std.text.from_utf8_slice(out.stdout) ?? "").trim()
+    let stderr = (std.text.from_utf8_slice(out.stderr) ?? "").trim()
+    if out.status != .Code(0) {
+        let userns_denied = stderr.contains("supervisor errno 1") || stderr.contains("supervisor errno 13")
+        if userns_denied {
+            checks.push(DoctorCheck { id: "sandbox.userns", status: "FAIL", detail: "CLONE_NEWUSER denied ($stderr)", hint: "enable sysctl kernel.unprivileged_userns_clone=1 and kernel.apparmor_restrict_unprivileged_userns=0 (or install an AppArmor profile for pdxh)" })
+        } else {
+            checks.push(DoctorCheck { id: "sandbox.userns", status: "FAIL", detail: "sandbox self-test exited non-zero ($stderr)", hint: "verify procfs, tmpfs, pivot_root and BPF seccomp support" })
+        }
+        return
+    }
+    checks.push(DoctorCheck { id: "sandbox.userns", status: "PASS", detail: "CLONE_NEWUSER + private mount/pid/net/ipc/uts namespaces active" })
+    if stdout == "overlay" {
+        checks.push(DoctorCheck { id: "sandbox.overlay", status: "PASS", detail: "OverlayFS userxattr active on workspace ($profile profile)" })
+    } else {
+        checks.push(DoctorCheck { id: "sandbox.overlay", status: "WARN", detail: "OverlayFS userxattr unavailable; using sealed memfd fallback ($profile profile)", hint: "use local ext4/xfs/btrfs/tmpfs for zero-copy OverlayFS sandboxes" })
+    }
+    checks.push(DoctorCheck { id: "sandbox.seccomp", status: "PASS", detail: "x86-64 BPF seccomp allowlist active (socket/mount/unshare/pdeathsig blocked)" })
+}
+
+priv fn probe_ledger_and_cache(opts: DoctorOptions, mut checks: Vec<DoctorCheck>)
+    needs { std.sys.Env, std.os.Libc, LinuxFs, sql.Db } {
+    if opts.db_open_failed {
+        checks.push(DoctorCheck { id: "ledger.sqlite", status: "FAIL", detail: "failed to open .pdxh/ledger.db", hint: "preserve .pdxh/ledger.db* and restore from a verified backup" })
+    } else if !opts.has_db {
+        checks.push(DoctorCheck { id: "ledger.sqlite", status: "PASS", detail: "ledger.db not yet created" })
+    } else {
+        let integrity: Option<str> = try sql.scalar<str>("PRAGMA integrity_check", [])
+        let journal: Option<str> = try sql.scalar<str>("PRAGMA journal_mode", [])
+        let pending: Option<i64> = try {
+            if sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='mutation_intents'", [])? == 0 { 0i64 }
+            else { sql.scalar<i64>("SELECT count(*) FROM mutation_intents WHERE state='PENDING'", [])? }
+        }
+        if integrity != .Some("ok") {
+            checks.push(DoctorCheck { id: "ledger.sqlite", status: "FAIL", detail: "SQLite integrity_check failed on .pdxh/ledger.db", hint: "preserve .pdxh/ledger.db* and restore from a verified backup" })
+        } else if (pending ?? 0) > 0 {
+            let count = pending ?? 0
+            checks.push(DoctorCheck { id: "ledger.sqlite", status: "WARN", detail: "SQLite ${journal ?? "db"} healthy · $count PENDING mutation intent(s)", hint: "open workspace in pdxh to reconcile pending WAL intent" })
+        } else {
+            checks.push(DoctorCheck { id: "ledger.sqlite", status: "PASS", detail: "SQLite ${journal ?? "wal"} healthy · 0 pending intents" })
+        }
+    }
+
+    let cfg_res = try sandbox_config()
+    let .Ok(cfg) = cfg_res else {
+        checks.push(DoctorCheck { id: "cache.build", status: "FAIL", detail: "invalid sandbox/cache environment configuration", hint: "check PDXH_SANDBOX_FS, PDXH_SANDBOX_PROFILE, PDXH_BUILD_CACHE, PDXH_CACHE_MAX_MIB and PDXH_MASK_TOOLCHAIN" })
+        return
+    }
+    let used_res = try build_cache_bytes_at(opts.base)
+    match used_res {
+        .Ok(used) => {
+            let mib = used / 1048576
+            if !cfg.cache {
+                checks.push(DoctorCheck { id: "cache.build", status: "PASS", detail: "build cache disabled ($mib MiB on disk)" })
+            } else if used > cfg.max_mib * 1048576 {
+                checks.push(DoctorCheck { id: "cache.build", status: "WARN", detail: "build cache $mib MiB exceeds ${cfg.max_mib} MiB quota", hint: "run `pdxh cache clean` (or `/cache clean`) or raise PDXH_CACHE_MAX_MIB" })
+            } else {
+                checks.push(DoctorCheck { id: "cache.build", status: "PASS", detail: "build cache $mib/${cfg.max_mib} MiB ($used bytes)" })
+            }
+        },
+        .Err(_) => checks.push(DoctorCheck { id: "cache.build", status: "FAIL", detail: ".pdxh/build-cache permissions or ownership invalid", hint: "ensure .pdxh/build-cache is a mode-0700 directory owned by current user" }),
+    }
+}
+
+priv fn probe_engine(opts: DoctorOptions, mut checks: Vec<DoctorCheck>)
+    needs { std.sys.Env, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let env_port = std.sys.Env.var("PDXH_ENGINE_PORT")
+    let port_res: Result<u16, Problem> = if env_port.is_none() && opts.port_override != 0 {
+        .Ok(opts.port_override)
+    } else {
+        try engine_port(env_port)
+    }
+    let .Ok(port) = port_res else {
+        checks.push(DoctorCheck { id: "engine.endpoint", status: "FAIL", detail: "invalid PDXH_ENGINE_PORT", hint: "set PDXH_ENGINE_PORT to an integer in 1..65535" })
+        return
+    }
+    let req = http.ClientRequest.get("http://127.0.0.1:$port/v1/models")
+    req.timeout = http.ClientTimeout { connect_ms: 80, headers_ms: 170, idle_ms: 150, total_ms: 240 }
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(524288) }
+    let online: Option<u64> = try {
+        let stream = http.HttpStream.open(req, config)?
+        defer http.HttpStream.close(move stream)
+        if stream.status() != 200 { fail Problem.Missing }
+        let body = stream.read_all_text()?
+        catalog(body, port)?.len()
+    }
+    if online is .Some(count) {
+        checks.push(DoctorCheck { id: "engine.endpoint", status: "PASS", detail: "127.0.0.1:$port/v1/models reachable ($count chat model(s))" })
+    } else {
+        let status = if opts.require_engine { "FAIL" } else { "WARN" }
+        checks.push(DoctorCheck { id: "engine.endpoint", status, detail: "127.0.0.1:$port/v1/models offline", hint: "start local paradox-engine worker or set PDXH_ENGINE_PORT" })
+    }
+}
+
+pub struct DoctorOptions {
+    pub binary: str, pub base: str, pub has_db: bool, pub db_open_failed: bool = false,
+    pub require_engine: bool, pub port_override: u16 = 0,
+}
+
+pub fn run_doctor(opts: DoctorOptions) -> DoctorReport
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, LinuxFs, SandboxSys, sql.Db,
+        http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll } {
+    let start = std.sys.Clock.now()
+    let checks: Vec<DoctorCheck> = []
+    let cfg = sandbox_config() ?? SandboxConfig { fs: "overlay", profile: "build", cache: true, max_mib: 2048, mask_toolchain: false }
+    doctor_host_checks(opts.base, cfg, mut checks)
+    probe_sandbox(opts.binary, opts.base, cfg.profile, mut checks)
+    probe_ledger_and_cache(opts, mut checks)
+    probe_engine(opts, mut checks)
+    let passed = 0u64
+    let warnings = 0u64
+    let failed = 0u64
+    for item in checks {
+        if item.status == "PASS" { passed += 1 }
+        else if item.status == "WARN" { warnings += 1 }
+        else { failed += 1 }
+    }
+    let elapsed_ms = (std.sys.Clock.now() - start) / 1000000
+    DoctorReport { ok: failed == 0, passed, warnings, failed, elapsed_ms, checks: move checks }
+}
+
+pub fn format_doctor(report: DoctorReport) -> str {
+    let out = "pdxh doctor · PASS ${report.passed} · WARN ${report.warnings} · FAIL ${report.failed} · ${report.elapsed_ms} ms\n"
+    for item in report.checks {
+        let suffix = if !item.hint.is_empty() && item.status != "PASS" { " — ${item.hint}" } else { "" }
+        out.push("[${item.status}] ${item.id} · ${item.detail}$suffix\n")
+    }
+    move out
+}
