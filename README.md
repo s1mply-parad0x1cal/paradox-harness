@@ -375,7 +375,13 @@ Each model runs in a temporary directory, executes `fs_read` -> `fs_edit` -> `sh
 
 ---
 
+## Governance, Roadmap & Contributing
+
+- [ROADMAP.md](ROADMAP.md) — Shipped architecture baseline, `v1.0.0` stabilization gate, post-`1.0` horizon, and explicit non-goals.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Issue-first scope rules, inbound=outbound MIT + DCO provenance attestation, AI-assisted contribution accountability, and PR verification gates.
+- [AGENTS.md](AGENTS.md) & [src/ffi/AGENTS.md](src/ffi/AGENTS.md) — Two-tier agent instructions (frozen Zone 0 root guide + Zone 1 kernel FFI/sandbox rules).
+- [SECURITY.md](SECURITY.md) — Threat model, defense-in-depth invariants, residual POSIX boundaries, and private vulnerability reporting.
+
 ## License
 
-MIT — see [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). Security
-boundaries and private vulnerability reporting are documented in [SECURITY.md](SECURITY.md).
+MIT — see [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
