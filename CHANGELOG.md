@@ -2,6 +2,16 @@
 
 All notable changes to `paradox-harness` (`pdxh`) are documented in this file.
 
+## [v0.9.4] — 2026-12-27 (Blood 0.0.25)
+
+### Changed
+- Upgraded the pinned compiler and all 22 first-party Blood packages to **Blood `0.0.25`**
+  (`427981f4d5a5`), picking up upstream ownership cold-check/query performance and ThinLTO fixes
+  with pinned SHA-256 release digests in `scripts/bootstrap-toolchain.sh`, CI/release workflows,
+  tests, visuals, and documentation.
+
+---
+
 ## [v0.9.3] — 2026-12-26 (Blood 0.0.24 & Public Governance)
 
 ### Changed

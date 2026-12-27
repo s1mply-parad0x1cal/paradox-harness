@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BLOOD_VERSION="0.0.24"
+BLOOD_VERSION="0.0.25"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST_DIR="${ROOT_DIR}/.toolchain"
 
@@ -13,7 +13,7 @@ Downloads and SHA-256-verifies the pinned Blood pre-alpha compiler archive
 from official GitHub Releases into .toolchain/. Existing caches are preserved.
 
 Options:
-  --version VERSION  Blood release version without leading 'v' (default: 0.0.24)
+  --version VERSION  Blood release version without leading 'v' (default: 0.0.25)
   --dest DIR         Destination directory (default: <repo>/.toolchain)
   -h, --help         Show this help text
 EOF
@@ -65,6 +65,9 @@ BASE_URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}
 
 pinned_sha256() {
     case "${1}:${2}" in
+        0.0.25:linux-x86_64) printf '%s\n' "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84" ;;
+        0.0.25:linux-arm64)  printf '%s\n' "68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249" ;;
+        0.0.25:macos-arm64)  printf '%s\n' "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566" ;;
         0.0.24:linux-x86_64) printf '%s\n' "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94" ;;
         0.0.24:linux-arm64)  printf '%s\n' "668b100fa33ad18a6ecd06977bf758c0c24eccdcdf2ea8f813d37d83c7f483d9" ;;
         0.0.24:macos-arm64)  printf '%s\n' "092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7" ;;

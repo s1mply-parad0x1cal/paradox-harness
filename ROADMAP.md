@@ -5,10 +5,10 @@ and what is intentionally out of scope.
 
 ---
 
-## 1. Shipped Architecture Baseline (`v0.1.0` -> `v0.9.3`)
+## 1. Shipped Architecture Baseline (`v0.1.0` -> `v0.9.4`)
 
 `pdxh` is already a daily-driver, offline-verified Linux x86-64 harness compiled with pinned
-**Blood `0.0.24`** into a single executable linking dynamically only against `libc.so.6` and
+**Blood `0.0.25`** into a single executable linking dynamically only against `libc.so.6` and
 `libm.so.6`:
 
 - **3-Zone KV-Prefix Pipeline & Anchored 64-Bit Compaction:** Frozen Zone 0 (`SOUL.md`, `USER.md`,
@@ -29,7 +29,7 @@ and what is intentionally out of scope.
   (`src/gate/model_spec.blood`, `src/control/compact_spec.blood`), strict 9-key XDG TOML config
   with BLAKE3 workspace trust (`pdxh trust`), zero-Zone-0 Markdown prompt templates (`/prompts`),
   structured `--json` NDJSON headless mode with deterministic exit codes `0..5`, and out-of-checkout
-  Blood `0.0.24` caching with Ubuntu 24.04 CI, release packaging, and Arch `PKGBUILD`.
+  Blood `0.0.25` caching with Ubuntu 24.04 CI, release packaging, and Arch `PKGBUILD`.
 
 ---
 

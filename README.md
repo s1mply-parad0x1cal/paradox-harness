@@ -1,7 +1,7 @@
 # `paradox-harness` (`pdxh`)
 
 `pdxh` is a local-first, kernel-sandboxed coding agent harness written in
-[Blood `0.0.24`](https://github.com/anomalyco/blood/releases/tag/v0.0.24) for `paradox-engine` and
+[Blood `0.0.25`](https://github.com/anomalyco/blood/releases/tag/v0.0.25) for `paradox-engine` and
 OpenAI-compatible `127.0.0.1` streaming inference servers (`llama-server`, `llama-swap`, `vLLM`,
 `SGLang`, `Ollama`).
 
@@ -30,7 +30,7 @@ and runs `pdxh doctor`:
 ./scripts/install.sh
 
 # Pin a specific release tag or custom prefix
-./scripts/install.sh --version v0.9.3 --prefix "$HOME/.local/bin"
+./scripts/install.sh --version v0.9.4 --prefix "$HOME/.local/bin"
 
 # Install offline from a local dist/ folder produced by scripts/package-release.sh
 ./scripts/install.sh --from-dist ./dist
@@ -43,11 +43,11 @@ and runs `pdxh doctor`:
 upgrade. Existing workspace `.pdxh/ledger.db` databases migrate additively inside a `BEGIN IMMEDIATE`
 transaction when opened by a newer release.
 
-### B. Reproducible Source Build (Pinned Blood `0.0.24`)
+### B. Reproducible Source Build (Pinned Blood `0.0.25`)
 
 Requires Linux x86-64, Clang/LLD (`clang`), `curl`, `tar`, `sha256sum`, and `git` for package fetching.
 
-Blood 0.0.24 stores packages and compiler artifacts outside the checkout. If you followed the
+Blood 0.0.25 stores packages and compiler artifacts outside the checkout. If you followed the
 previous build instructions, unset the checkout-local `XDG_CACHE_HOME` before building. Use the
 default user cache or point `BLOOD_CACHE_DIR` at an external directory. Run `blood pkg fetch`
 once to populate the new cache. The old `.blood/` directory is ignored.
@@ -70,7 +70,7 @@ To build a distributable release tarball (`dist/pdxh-<version>-linux-x86_64.tar.
 `dist/SHA256SUMS.txt`) after running all verification gates and ELF `NEEDED` checks:
 
 ```sh
-./scripts/package-release.sh --version v0.9.3
+./scripts/package-release.sh --version v0.9.4
 ```
 
 ### C. Arch Linux Local Package (`PKGBUILD`)
@@ -170,7 +170,7 @@ under 50 ms:
 
 ### Loopback Transport & Residual POSIX Boundaries
 - Inference connects **only** to `http://127.0.0.1:<port>/v1/...` with `http.LiteralLookup`, no
-  redirects, and `http.TlsNone` (Blood `0.0.24`'s userspace `pkg/tls` and `std.crypto` are
+  redirects, and `http.TlsNone` (Blood `0.0.25`'s userspace `pkg/tls` and `std.crypto` are
   unaudited; terminate TLS externally if bridging a remote host).
 - Advisory `flock`/`F_SETLEASE` locks, OverlayFS lower layers, initial secret-mask scans, and
   heuristic credential scrubbing reduce accidental and model-driven hazards but do not defend

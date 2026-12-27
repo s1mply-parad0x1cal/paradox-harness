@@ -16,7 +16,7 @@ blood check, native tests, blood lint, and dynamic linkage verification
   <out-dir>/SHA256SUMS.txt
 
 Options:
-  --version VERSION  Release version tag (default: git exact tag or v0.9.3)
+  --version VERSION  Release version tag (default: git exact tag or v0.9.4)
   --out-dir DIR      Output directory (default: <repo>/dist)
   -h, --help         Show this help text
 EOF
@@ -49,7 +49,7 @@ done
 cd "$ROOT_DIR"
 
 if [[ -z "$VERSION" ]]; then
-    VERSION="$(git describe --tags --exact-match 2>/dev/null || printf 'v0.9.3')"
+    VERSION="$(git describe --tags --exact-match 2>/dev/null || printf 'v0.9.4')"
 fi
 if [[ ! "$VERSION" =~ ^(v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._]+)?|ci-[A-Za-z0-9._-]+)$ ]]; then
     echo "error: invalid release version '$VERSION'" >&2

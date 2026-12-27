@@ -52,21 +52,21 @@ retains full engineering accountability:
 
 ## 4. Host Prerequisites & Pinned Toolchain
 
-`pdxh` targets **Linux x86-64** (`kernel >= 5.9`) and pins **Blood `0.0.24`**. Do not submit changes
+`pdxh` targets **Linux x86-64** (`kernel >= 5.9`) and pins **Blood `0.0.25`**. Do not submit changes
 tested only against an unpinned `dev` compiler build. Use Blood's default user cache or set
 `BLOOD_CACHE_DIR` outside the checkout, and unset any legacy checkout-local `XDG_CACHE_HOME`.
 
 1. Ensure Clang/LLD (`clang`, `lld`), `binutils` (`readelf`), `git`, `curl`, `tar`, and `sha256sum`
    are installed.
-2. Bootstrap the pinned Blood `0.0.24` compiler into `.toolchain/`:
+2. Bootstrap the pinned Blood `0.0.25` compiler into `.toolchain/`:
    ```sh
    ./scripts/bootstrap-toolchain.sh
    export PATH="$PWD/.toolchain:$PATH"
    export BLOOD_CC="$(command -v clang)"
-   blood --version   # must report blood 0.0.24
+   blood --version   # must report blood 0.0.25
    blood pkg fetch
    ```
-3. Before relying on unfamiliar Blood `0.0.24` syntax or package APIs, consult
+3. Before relying on unfamiliar Blood `0.0.25` syntax or package APIs, consult
    `.toolchain/share/skill/SKILL.md`, `blood guide list`, `blood guide packages`, and
    `blood show --sig <symbol>`.
 
