@@ -16,7 +16,7 @@ blood check, native tests, blood lint, and dynamic linkage verification
   <out-dir>/SHA256SUMS.txt
 
 Options:
-  --version VERSION  Release version tag (default: git exact tag or v0.9.2)
+  --version VERSION  Release version tag (default: git exact tag or v0.9.3)
   --out-dir DIR      Output directory (default: <repo>/dist)
   -h, --help         Show this help text
 EOF
@@ -49,7 +49,7 @@ done
 cd "$ROOT_DIR"
 
 if [[ -z "$VERSION" ]]; then
-    VERSION="$(git describe --tags --exact-match 2>/dev/null || printf 'v0.9.2')"
+    VERSION="$(git describe --tags --exact-match 2>/dev/null || printf 'v0.9.3')"
 fi
 if [[ ! "$VERSION" =~ ^(v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._]+)?|ci-[A-Za-z0-9._-]+)$ ]]; then
     echo "error: invalid release version '$VERSION'" >&2
@@ -74,7 +74,7 @@ done
 COMPILER="$(NO_COLOR=1 blood --version)"
 PIN="$(awk -F'"' '/^[[:space:]]*toolchain:/ { print $2; exit }' package.blood)"
 echo "==> Compiler: $COMPILER"
-if [[ -z "$PIN" || "$COMPILER" != "blood $PIN "* ]]; then
+if [[ -z "$PIN" || ( "$COMPILER" != "blood $PIN" && "$COMPILER" != "blood $PIN "* ) ]]; then
     echo "error: expected Blood $PIN from package.blood" >&2
     exit 1
 fi
@@ -95,6 +95,14 @@ if [[ "$VERSION" != ci-* ]]; then
     if [[ "$ACTUAL_VER" != "pdxh ${EXPECTED_VER} (Blood $PIN)" ]]; then
         echo "error: ./pdxh --version mismatch for release ${VERSION}: got '${ACTUAL_VER}', expected 'pdxh ${EXPECTED_VER} (Blood $PIN)'" >&2
         exit 1
+    fi
+    if [[ -f "${ROOT_DIR}/package.blood" ]]; then
+        BASE_VER="${EXPECTED_VER%%-*}"
+        PKG_BLOOD_VER="$(awk -F'"' '/^[[:space:]]*version:/ { print $2; exit }' "${ROOT_DIR}/package.blood")"
+        if [[ "$PKG_BLOOD_VER" != "$BASE_VER" ]]; then
+            echo "error: package.blood version='${PKG_BLOOD_VER}' does not match release version '${BASE_VER}'" >&2
+            exit 1
+        fi
     fi
     if [[ -f "${ROOT_DIR}/packaging/arch/PKGBUILD" ]]; then
         BASE_VER="${EXPECTED_VER%%-*}"

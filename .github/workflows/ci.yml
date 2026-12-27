@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      BLOOD_VERSION: "0.0.23"
+      BLOOD_VERSION: "0.0.24"
       BLOOD_CPU: generic
     steps:
       - name: Checkout repository
@@ -46,7 +46,8 @@ jobs:
 
       - name: Bootstrap pinned Blood toolchain
         run: |
-          if [ ! -x ".toolchain/blood" ] || ! .toolchain/blood --version | grep -q "${BLOOD_VERSION}"; then
+          VER_OUT="$(NO_COLOR=1 .toolchain/blood --version 2>/dev/null || true)"
+          if [ ! -x ".toolchain/blood" ] || { [ "$VER_OUT" != "blood ${BLOOD_VERSION}" ] && [[ "$VER_OUT" != "blood ${BLOOD_VERSION} "* ]]; }; then
             ./scripts/bootstrap-toolchain.sh --version "${BLOOD_VERSION}"
           fi
           echo "$PWD/.toolchain" >> "$GITHUB_PATH"

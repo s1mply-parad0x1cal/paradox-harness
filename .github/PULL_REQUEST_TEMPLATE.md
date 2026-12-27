@@ -11,7 +11,7 @@
 - [ ] Any `.pdxh/ledger.db` schema change is additive inside `BEGIN IMMEDIATE` (or N/A)
 - [ ] Diff checked for zero personal `/home/<user>` paths, hostnames, or private model aliases
 
-## Local Verification Receipts (Blood `0.0.23`, Offline)
+## Local Verification Receipts (Blood `0.0.24`, Offline)
 
 - [ ] `BLOOD_CPU=generic blood check` -> `ok: check`
 - [ ] `BLOOD_CPU=generic blood build -o ./pdxh` (run **before** native tests)

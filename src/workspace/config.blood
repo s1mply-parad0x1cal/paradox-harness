@@ -358,20 +358,31 @@ priv fn file_preview(bytes: Vec<u8>) -> str {
 }
 
 priv fn collect_repo_trust_files(root: str) -> (Vec<TrustFile>, Vec<str>)
-    needs { std.os.Libc } fails { ConfigError, std.sys.IoError, std.Malformed } {
+    needs { std.os.Libc } {
     let files: Vec<TrustFile> = []
     let errors: Vec<str> = []
     for rel in ["pdxh.toml", ".pdxh/config.toml"] {
         if rel.starts_with(".pdxh/") {
             if (try host_lstat("$root/.pdxh")) is .Ok(dinfo) {
-                if dinfo.kind != .Dir { fail cfg_err("$root/.pdxh: must be a real directory") }
+                if dinfo.kind != .Dir {
+                    errors.push("$root/.pdxh: must be a real directory")
+                    continue
+                }
             } else { continue }
         }
         let full = "$root/$rel"
-        if host_read_regular(full, 65536)? is .Some(bytes) {
-            let text = std.text.from_utf8_slice(bytes)?
-            if (try parse_config_toml(rel, text)) is .Err(ce) {
-                errors.push(ce.detail.clone())
+        let bytes_opt: Option<Vec<u8>> = try { host_read_regular(full, 65536)? } catch {
+            ConfigError { detail } => { errors.push(detail); .None },
+            std.sys.IoError { path, .. } => { errors.push("$path: unreadable repo config"); .None },
+        }
+        if bytes_opt is .Some(bytes) {
+            let text_opt: Option<str> = try { .Some(std.text.from_utf8_slice(bytes)?) } catch {
+                std.Malformed { .. } => { errors.push("$rel: invalid UTF-8"); .None },
+            }
+            if text_opt is .Some(text) {
+                if (try parse_config_toml(rel, text)) is .Err(ce) {
+                    errors.push(ce.detail.clone())
+                }
             }
             let digest_hex = ledger.digest(bytes)
             files.push(TrustFile {
@@ -387,24 +398,34 @@ priv fn collect_repo_trust_files(root: str) -> (Vec<TrustFile>, Vec<str>)
         if dm.kind == .Dir {
             let pdir = "$root/.pdxh/prompts"
             if (try host_lstat(pdir)) is .Ok(pm) {
-                if pm.kind != .Dir { fail cfg_err("$pdir: must be a real directory") }
-                let names: Vec<str> = []
-                for entry in host_list_dir(pdir)? {
-                    if !entry.name.ends_with(".md") { continue }
-                    names.push(entry.name.clone())
-                }
-                names.sort()
-                for name in names {
-                    let rel = ".pdxh/prompts/$name"
-                    let full = "$pdir/$name"
-                    if host_read_regular(full, 65536)? is .Some(bytes) {
-                        let digest_hex = ledger.digest(bytes)
-                        files.push(TrustFile {
-                            rel_path: move rel,
-                            bytes_len: bytes.len(),
-                            blake3: "b3-$digest_hex",
-                            preview: file_preview(bytes),
-                        })
+                if pm.kind != .Dir {
+                    errors.push("$pdir: must be a real directory")
+                } else {
+                    let entries: Vec<std.sys.DirEntry> = try { host_list_dir(pdir)? } catch {
+                        std.sys.IoError { path, .. } => { errors.push("$path: unreadable prompts directory"); [] },
+                    }
+                    let names: Vec<str> = []
+                    for entry in entries {
+                        if !entry.name.ends_with(".md") { continue }
+                        names.push(entry.name.clone())
+                    }
+                    names.sort()
+                    for name in names {
+                        let rel = ".pdxh/prompts/$name"
+                        let full = "$pdir/$name"
+                        let bytes_opt: Option<Vec<u8>> = try { host_read_regular(full, 65536)? } catch {
+                            ConfigError { detail } => { errors.push(detail); .None },
+                            std.sys.IoError { path, .. } => { errors.push("$path: unreadable repo prompt"); .None },
+                        }
+                        if bytes_opt is .Some(bytes) {
+                            let digest_hex = ledger.digest(bytes)
+                            files.push(TrustFile {
+                                rel_path: move rel,
+                                bytes_len: bytes.len(),
+                                blake3: "b3-$digest_hex",
+                                preview: file_preview(bytes),
+                            })
+                        }
                     }
                 }
             }
@@ -429,11 +450,12 @@ pub fn canonical_workspace(base: str) -> str needs { std.os.Libc } fails { std.s
 pub fn inspect_workspace_trust(base: str) -> TrustInspection
     needs { std.sys.Env, std.os.Libc, std.sys.Random } fails { ConfigError, std.sys.IoError, std.Malformed } {
     let workspace = canonical_workspace(base)?
-    let (files, config_errors) = collect_repo_trust_files(workspace)?
+    let (files, config_errors) = collect_repo_trust_files(workspace)
     let digest = combined_trust_digest(files)
     let map = load_trust_map()?
     let stored = map.get_cloned_str(workspace) ?? ""
-    let status = if files.is_empty() { "none" }
+    let status = if files.is_empty() && config_errors.is_empty() { "none" }
+        else if !config_errors.is_empty() { if !stored.is_empty() { "changed" } else { "untrusted" } }
         else if !stored.is_empty() && stored == digest { "trusted" }
         else if !stored.is_empty() { "changed" }
         else { "untrusted" }

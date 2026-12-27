@@ -980,19 +980,33 @@ pub fn sandbox_init(args: Vec<str>)
     SandboxSys.quit(code)
 }
 
-priv fn mask_git_secrets(work: std.os.DirFd) needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs }
+priv fn mask_git_secrets(work: std.os.DirFd, dir: str, depth: u64)
+    needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs }
     fails { std.os.Errno, std.sys.IoError } {
-    for e in pinned_list(work, ".")? {
+    if depth > 100 { fail std.sys.io(.Denied, "workspace depth") }
+    let prefix = if dir == "." { "" } else { "$dir/" }
+    for e in pinned_list(work, dir)? {
+        let path = "$prefix${e.name}"
         let lower = std.text.ascii_lower_str(e.name)
-        if lower == ".git" || lower == ".gitattributes" || lower == ".gitmodules" ||
-            lower == ".blood" || lower == ".toolchain" || relative(e.name) { continue }
+        if depth == 0 && (lower == ".git" || lower == ".gitattributes" || lower == ".gitmodules" ||
+            lower == ".blood" || lower == ".toolchain") { continue }
         if e.kind == .Symlink { continue }
-        let raw = beneath(work, e.name, 0x200000, 0)?
-        let fd = std.os.from_raw(raw)
-        defer std.os.close_quiet(move fd)
-        let kind = std.sys.Fs.stat_fd(fd)?.kind
-        if kind == .Dir || kind == .File {
-            mount_fs(if kind == .Dir { "/tmp/empty" } else { "/tmp/blank" }, "/proc/self/fd/$raw", "", 4096, "")?
+        let masked = !relative(path)
+        if !masked && e.kind == .File {
+            let nfd = std.os.from_raw(beneath(work, path, 0x200000, 0)?)
+            defer std.os.close_quiet(move nfd)
+            if std.sys.stat_nlink(nfd.fstat()?) != 1 { masked = true }
+        }
+        if masked {
+            let raw = beneath(work, path, 0x200000, 0)?
+            let fd = std.os.from_raw(raw)
+            defer std.os.close_quiet(move fd)
+            let kind = std.sys.Fs.stat_fd(fd)?.kind
+            if kind == .Dir || kind == .File {
+                mount_fs(if kind == .Dir { "/tmp/empty" } else { "/tmp/blank" }, "/proc/self/fd/$raw", "", 4096, "")?
+            }
+        } else if e.kind == .Dir {
+            mask_git_secrets(work, path, depth + 1)?
         }
     }
 }
@@ -1028,7 +1042,7 @@ priv fn git_child(args: Vec<str>, supervisor: i32) needs { SandboxSys, LinuxFs, 
     {
         let work = root_dir("/tmp/root/work")?
         defer std.os.DirFd.close_quiet(move work)
-        mask_git_secrets(work)?
+        mask_git_secrets(work, ".", 0)?
     }
     mount_fs("", "/tmp/root/work", "", 4096 | 32 | 1 | 2 | 4, "")?
     let _ = SandboxSys.cd(c"/tmp/root")?
@@ -1439,7 +1453,7 @@ pub fn host_lstat(path: str) -> std.sys.Stat needs { std.os.Libc } fails { std.s
 
 pub fn host_read_regular_bytes(path: str, max_bytes: u64) -> Option<Vec<u8>>
     needs { std.os.Libc } fails { std.sys.IoError } {
-    let fd = try { std.os.open(path, std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC, 0)? } catch {
+    let fd = try { std.os.open(path, std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0)? } catch {
         std.os.Errno { code } => {
             if code == std.os.ENOENT { return .None }
             if code == std.os.ELOOP { fail std.sys.io(.Denied, path) }

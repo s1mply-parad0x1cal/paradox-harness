@@ -1,7 +1,7 @@
 # `paradox-harness` (`pdxh`)
 
 `pdxh` is a local-first, kernel-sandboxed coding agent harness written in
-[Blood `0.0.23`](https://github.com/anomalyco/blood/releases/tag/v0.0.23) for `paradox-engine` and
+[Blood `0.0.24`](https://github.com/anomalyco/blood/releases/tag/v0.0.24) for `paradox-engine` and
 OpenAI-compatible `127.0.0.1` streaming inference servers (`llama-server`, `llama-swap`, `vLLM`,
 `SGLang`, `Ollama`).
 
@@ -30,7 +30,7 @@ and runs `pdxh doctor`:
 ./scripts/install.sh
 
 # Pin a specific release tag or custom prefix
-./scripts/install.sh --version v0.9.0 --prefix "$HOME/.local/bin"
+./scripts/install.sh --version v0.9.3 --prefix "$HOME/.local/bin"
 
 # Install offline from a local dist/ folder produced by scripts/package-release.sh
 ./scripts/install.sh --from-dist ./dist
@@ -43,11 +43,11 @@ and runs `pdxh doctor`:
 upgrade. Existing workspace `.pdxh/ledger.db` databases migrate additively inside a `BEGIN IMMEDIATE`
 transaction when opened by a newer release.
 
-### B. Reproducible Source Build (Pinned Blood `0.0.23`)
+### B. Reproducible Source Build (Pinned Blood `0.0.24`)
 
 Requires Linux x86-64, Clang/LLD (`clang`), `curl`, `tar`, `sha256sum`, and `git` for package fetching.
 
-Blood 0.0.23 stores packages and compiler artifacts outside the checkout. If you followed the
+Blood 0.0.24 stores packages and compiler artifacts outside the checkout. If you followed the
 previous build instructions, unset the checkout-local `XDG_CACHE_HOME` before building. Use the
 default user cache or point `BLOOD_CACHE_DIR` at an external directory. Run `blood pkg fetch`
 once to populate the new cache. The old `.blood/` directory is ignored.
@@ -70,7 +70,7 @@ To build a distributable release tarball (`dist/pdxh-<version>-linux-x86_64.tar.
 `dist/SHA256SUMS.txt`) after running all verification gates and ELF `NEEDED` checks:
 
 ```sh
-./scripts/package-release.sh --version v0.9.2
+./scripts/package-release.sh --version v0.9.3
 ```
 
 ### C. Arch Linux Local Package (`PKGBUILD`)
@@ -170,7 +170,7 @@ under 50 ms:
 
 ### Loopback Transport & Residual POSIX Boundaries
 - Inference connects **only** to `http://127.0.0.1:<port>/v1/...` with `http.LiteralLookup`, no
-  redirects, and `http.TlsNone` (Blood `0.0.23`'s userspace `pkg/tls` and `std.crypto` are
+  redirects, and `http.TlsNone` (Blood `0.0.24`'s userspace `pkg/tls` and `std.crypto` are
   unaudited; terminate TLS externally if bridging a remote host).
 - Advisory `flock`/`F_SETLEASE` locks, OverlayFS lower layers, initial secret-mask scans, and
   heuristic credential scrubbing reduce accidental and model-driven hazards but do not defend
@@ -300,7 +300,7 @@ In the `/sessions` (`pdxh -r` / `pdxh resume`) picker: `Enter` resumes, `Ctrl+N`
 | `/tier read\|dry\|chat\|host` | Switch permission tier and clear remembered approval scopes |
 | `/think on\|off\|verifier` | Request model reasoning on all calls, no calls, or verifier calls only |
 | `/skill <name>` | Append a pinned `skills/<name>/SKILL.md` body into Zone 1 |
-| `/prompts` | List discovered zero-Zone-0 Markdown prompt templates (`installed`, `user`, trusted `workspace`) |
+| `/prompts` | List discovered zero-Zone-0 Markdown prompt templates (`system`, `installed`, `user`, trusted `workspace`) |
 | `/<template> [args]` or `/prompt <name> [args]` | Expand `$ARGUMENTS` and `$1`..`$9` (scrubbed & budget-checked) and submit as a Zone 1 user turn (Zone 0 unchanged; cannot shadow built-ins) |
 | `/trust [status\|inspect\|approve\|revoke]` | Inspect, BLAKE3-approve, or revoke repo-local `.pdxh/config.toml`, `pdxh.toml`, and `.pdxh/prompts/*.md` |
 | `/verify [task]` | Run an isolated tool-free receipt verification via `PDXH_VERIFIER_PORT` / `PDXH_VERIFIER_MODEL` |
@@ -348,7 +348,7 @@ and `audit.md`. Built-in slash commands always retain priority and cannot be sha
 | `PDXH_ENGINE_PORTS` | `18080,8080,11434,1234` | Up to 8 comma-separated loopback ports scanned by the model picker |
 | `PDXH_VERIFIER_PORT` | `PDXH_ENGINE_PORT` | Separate loopback port (`1..65535`) for `/verify` & `verify_subagent` to preserve primary KV cache |
 | `PDXH_VERIFIER_MODEL` | Active session model | Exact model ID queried on `PDXH_VERIFIER_PORT` |
-| `PDXH_CONTEXT_LIMIT` | Worker advertised or `32768` | Session context cap (`2048..262144`); smaller worker limit always wins |
+| `PDXH_CONTEXT_LIMIT` / `PDXH_CONTEXT_CAP` | Worker advertised or `32768` | Session context cap (`2048..262144`); smaller worker limit always wins |
 | `PDXH_MAX_TOKENS` | `1024` (`2048` with `/think on`) | Per-request completion token cap (`64..16384`), shrunk dynamically near pressure ceiling |
 | `PDXH_CONTEXT_PRESSURE` | `70,85,95` | Increasing percentages (`10..100`) for warning, auto-compaction, and request stop ceiling |
 | `PDXH_SANDBOX_FS` | `overlay` | `overlay` (zero-copy OverlayFS `userxattr` with `memfd` fallback) or `memfd` (64 MiB/file sealed copy) |

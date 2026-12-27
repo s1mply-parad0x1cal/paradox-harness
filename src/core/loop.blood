@@ -29,7 +29,7 @@ pub fn request(c: Context, model: str) -> str {
     let system = std.json.encode(c.prefix)
     let name = std.json.encode(model)
     let profile = if c.thinking == "on" { "\"enable_thinking\":true," }
-        else if c.thinking != "default" || model == "Qwen3.5-9B-pdx" || model.starts_with("Qwen3.5-9B-idp-") { "\"enable_thinking\":false," } else { "" }
+        else if c.thinking != "default" { "\"enable_thinking\":false," } else { "" }
     "{${profile}\"model\":$name,\"stream\":true,\"temperature\":0,\"stream_options\":{\"include_usage\":true},\"max_tokens\":$output,\"messages\":[{\"role\":\"system\",\"content\":$system}$history],\"tools\":${c.tools}}"
 }
 

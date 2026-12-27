@@ -157,6 +157,7 @@ pub struct DoctorOptions {
     pub binary: str, pub base: str, pub has_db: bool, pub db_open_failed: bool = false,
     pub require_engine: bool, pub port_override: u16 = 0,
     pub config: Option<EffectiveConfig> = .None,
+    pub config_error: str = "",
 }
 
 pub fn run_doctor(opts: DoctorOptions) -> DoctorReport
@@ -166,6 +167,9 @@ pub fn run_doctor(opts: DoctorOptions) -> DoctorReport
     let checks: Vec<DoctorCheck> = []
     let cfg = if opts.config is .Some(eff) { effective_sandbox_config(eff) }
         else { sandbox_config() ?? SandboxConfig { fs: "overlay", profile: "build", cache: true, max_mib: 2048, mask_toolchain: false } }
+    if !opts.config_error.is_empty() {
+        checks.push(DoctorCheck { id: "config.toml", status: "FAIL", detail: opts.config_error.clone(), hint: "fix syntax or disallowed keys in ~/.config/pdxh/config.toml or trusted repo config" })
+    }
     if opts.config is .Some(eff) {
         if !eff.config_notice.is_empty() {
             checks.push(DoctorCheck { id: "workspace.trust", status: "WARN", detail: eff.config_notice.clone(), hint: "run `pdxh trust inspect` then `pdxh trust approve`" })

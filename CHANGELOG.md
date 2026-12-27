@@ -2,6 +2,37 @@
 
 All notable changes to `paradox-harness` (`pdxh`) are documented in this file.
 
+## [v0.9.3] — 2026-12-26 (Blood 0.0.24 & Public Governance)
+
+### Changed
+- Upgraded the pinned compiler and all 22 first-party Blood packages to **Blood `0.0.24`**
+  (`41b020de0f82`, `CACHE_FORMAT` 37), updating pinned release SHA-256 digests in
+  `scripts/bootstrap-toolchain.sh`, CI/release workflows, and public visuals/docs.
+- Hardened `blood --version` validation in `scripts/bootstrap-toolchain.sh`,
+  `scripts/package-release.sh`, and `.github/workflows/ci.yml` to handle Blood `0.0.24`'s Stage-1
+  version output format, and synced `package.blood` `version` enforcement in `package-release.sh`.
+- Updated `packaging/arch/PKGBUILD` to isolate builds via `BLOOD_CACHE_DIR`, run `blood pkg fetch`
+  in `prepare()`, and build offline with `blood pkg fetch --offline` in `build()`.
+
+### Fixed
+- Added `O_NONBLOCK` to `host_read_regular_bytes()` so untrusted repo FIFOs cannot hang startup.
+- Made `mask_git_secrets()` in `__git_sandbox` recursive (up to depth 100, masking nested secrets
+  and hard-linked files) rather than top-level only.
+- Isolated malformed/non-UTF-8/symlink/oversized untrusted repo config and prompt files during
+  workspace trust inspection instead of aborting startup or `pdxh trust inspect`.
+- Surfaced `ConfigError` as a `[FAIL] config.toml` check in `pdxh doctor` (exit `1`) instead of
+  silently falling back to defaults.
+- Aligned `PDXH_BUILD_CACHE=true|false` support in `sandbox_config()` and forwarded `XDG_DATA_DIRS`
+  in `--worktree` sessions.
+- Removed hardcoded private model-alias `enable_thinking` special case from `src/core/loop.blood`.
+
+### Added
+- `ROADMAP.md`, two-tier `AGENTS.md` (`AGENTS.md` + `src/ffi/AGENTS.md`), expanded
+  `CONTRIBUTING.md` (issue-first scope, inbound=outbound MIT + DCO v1.1 provenance attestation,
+  human-accountable AI-assisted contribution policy), and `.github/PULL_REQUEST_TEMPLATE.md`.
+
+---
+
 ## [v0.9.2] — 2026-12-25 (Blood 0.0.23)
 
 ### Changed

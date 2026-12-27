@@ -1,6 +1,6 @@
 # Maintainer: paradox-harness contributors
 pkgname=pdxh
-pkgver=0.9.2
+pkgver=0.9.3
 pkgrel=1
 pkgdesc="Local-first, kernel-sandboxed coding agent harness written in Blood"
 arch=('x86_64')
@@ -18,16 +18,22 @@ sha256sums=('SKIP')
 prepare() {
     cd "${srcdir}/paradox-harness-${pkgver}"
     ./scripts/bootstrap-toolchain.sh
+    export PATH="$PWD/.toolchain:${PATH}"
+    export BLOOD_CC="$(command -v clang)"
+    export BLOOD_CACHE_DIR="${srcdir}/.blood-cache"
+    unset XDG_CACHE_HOME
+    blood pkg fetch
 }
 
 build() {
     cd "${srcdir}/paradox-harness-${pkgver}"
     export PATH="$PWD/.toolchain:${PATH}"
     export BLOOD_CC="$(command -v clang)"
-    export XDG_CACHE_HOME="${srcdir}/.blood-cache"
+    export BLOOD_CACHE_DIR="${srcdir}/.blood-cache"
+    unset XDG_CACHE_HOME
     export BLOOD_CPU=generic
 
-    blood pkg fetch
+    blood pkg fetch --offline
     BLOOD_CPU=generic blood check
     BLOOD_CPU=generic blood build -o ./pdxh
 }
@@ -36,7 +42,8 @@ check() {
     cd "${srcdir}/paradox-harness-${pkgver}"
     export PATH="$PWD/.toolchain:${PATH}"
     export BLOOD_CC="$(command -v clang)"
-    export XDG_CACHE_HOME="${srcdir}/.blood-cache"
+    export BLOOD_CACHE_DIR="${srcdir}/.blood-cache"
+    unset XDG_CACHE_HOME
     export BLOOD_CPU=generic
 
     blood test --engine native

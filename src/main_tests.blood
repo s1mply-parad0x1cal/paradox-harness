@@ -14,3 +14,17 @@ test "main propagates a broken output pipe" {
         assert result.is_err()
     }
 }
+
+test "cli --version and -V report pdxh VERSION and Blood 0.0.24" {
+    provide { std.sys.Host } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let expected = "pdxh $VERSION (Blood 0.0.24)\n"
+        for flag in ["--version", "-V"] {
+            let cmd = std.sys.command(bin)
+            cmd.args = [flag.clone()]
+            let out = std.sys.run_bytes(cmd, 1024)?
+            assert out.status == .Code(0)
+            assert std.text.from_utf8_slice(out.stdout)? == expected
+        }
+    }
+}

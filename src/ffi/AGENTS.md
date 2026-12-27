@@ -21,8 +21,9 @@ gates, context control, and tools must remain safe Blood.
 
 - **Fail Closed:** Never fall back to an unsandboxed host shell when namespace, mount, `pivot_root`,
   `rlimit`, or `seccomp` setup fails.
-- **Process & FD Hygiene:** Detach with `setsid()`, call `close_range(3, ~0U, 0)` before `execve`
-  so parent FDs, locks, and TTY descriptors cannot leak into child processes, and pair
+- **Process & FD Hygiene:** Refuse TTY stdio (`0..2`), isolate via `CLONE_NEWPID` (PID 1 reaps all
+  descendants including ones calling `setsid()`), call `close_range(3, ~0U, 0)` before `execve` so
+  parent FDs, locks, and TTY descriptors cannot leak into child processes, and pair
   `PR_SET_PDEATHSIG(SIGKILL)` with the parent's monotonic `pidfd` deadline supervisor.
 - **Rootfs & Secret Masking:** Mount `/usr` read-only (and `/etc/alternatives` read-only only when
   it exists as a real host directory, leaving the rest of `/etc` unmounted). Bind `0000` masks over
