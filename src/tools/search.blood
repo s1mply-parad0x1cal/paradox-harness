@@ -57,14 +57,22 @@ priv fn scan(fs: OverlayFs, dir: str, mut ignore: walk.Ignore,
     if !rules.is_empty() { ignore.add(dir, rules) }
     let target = if dir == "" { "." } else { dir }
     let entries: Vec<std.sys.DirEntry> = []
-    if (try std.sys.Fs.list(target)) is .Ok(disk_entries) {
-        entries.append_cloned(disk_entries)
+    match try std.sys.Fs.list(target) {
+        .Ok(disk_entries) => entries.append_cloned(disk_entries),
+        .Err(e) => {
+            if e.kind != .NotFound { fail e }
+        },
     }
-    if (try fs.files.list(target)) is .Ok(ovl_entries) {
-        for oe in ovl_entries {
-            let dup = for existing in entries { if existing.name == oe.name { break true } } else { false }
-            if !dup { entries.push(oe.clone()) }
-        }
+    match try fs.files.list(target) {
+        .Ok(ovl_entries) => {
+            for oe in ovl_entries {
+                let dup = for existing in entries { if existing.name == oe.name { break true } } else { false }
+                if !dup { entries.push(oe.clone()) }
+            }
+        },
+        .Err(e) => {
+            if e.kind != .NotFound { fail e }
+        },
     }
     for e in entries {
         if budget == 0 { truncated = true; break }

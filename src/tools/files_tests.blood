@@ -213,6 +213,7 @@ test "fs_edit reports current stamp on stale, matching lines on ambiguous, and a
         let blank_src = "a\n  foo\nb\n"
         assert patch(blank_src, Call { tool: "fs_edit", id: "fb1", tag: stamp(blank_src), old: "  foo  \n", content: "\n", fuzzy: true })? == "a\n\nb\n"
         assert patch(blank_src, Call { tool: "fs_edit", id: "fb2", tag: stamp(blank_src), old: "  foo  \n", content: "", fuzzy: true })? == "a\nb\n"
+        assert patch("  foo\nbar\n", Call { tool: "fs_edit", id: "fb3", tag: stamp("  foo\nbar\n"), old: "  foo  \n", content: "baz", fuzzy: true })? == "bazbar\n"
         assert !schemas().contains("\"background\"")
         let bg = execute(mut run, Call { tool: "shell_exec", id: "s1", command: "true", timeout_ms: 1000, background: true })?
         assert bg.status != 0
@@ -224,5 +225,24 @@ test "fs_edit reports current stamp on stale, matching lines on ambiguous, and a
         assert stw.status == 100
         let ov_search = execute(mut run, Call { tool: "code_search", id: "ov2", pattern: "_hit", path: "ovdir" })?
         assert ov_search.status == 0 && ov_search.output.contains("ovdir/staged.blood:1:fn staged_hit()") && ov_search.output.contains("ovdir/disk.blood:1:fn disk_hit()")
+    }
+}
+
+priv layer DenyDirListFs(blocked: str): std.sys.Fs needs { std.sys.Fs } {
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if path == blocked { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.list(path)?
+    }
+    ..
+}
+
+test "code_search propagates non-NotFound disk list errors instead of returning empty" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        std.sys.Fs.make_dir_all("locked")?
+        std.sys.write_text("locked/a.blood", "fn hit()\n")?
+        provide { DenyDirListFs("locked") } {
+            let res: Option<str> = try code_search_with(overlay(), "hit", SearchOptions { path: "locked" })
+            assert res.is_none()
+        }
     }
 }
