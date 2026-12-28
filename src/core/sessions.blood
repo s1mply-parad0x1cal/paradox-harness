@@ -2,6 +2,7 @@ namespace pdxh
 
 // Only durable conversation state crosses a process boundary. In particular,
 // do not serialize Run, the approval cache, the editor, or the live trace.
+/// Checksummed durable session state (excluding live approval caches, uncommitted `Run` state, and raw reasoning traces).
 @derive(std.Json)
 pub struct ChatSnapshot {
     pub version: u64, pub session: str, pub model: str, pub port: u16,
@@ -133,6 +134,7 @@ priv fn snapshot_write(data: pdxh.ChatSnapshot) -> sql.Query needs { std.sys.Clo
 
 // The first checkpoint and its turn number must survive together. Later
 // checkpoints replace the snapshot atomically and move it up in recency.
+/// Atomically persists the version-2 `ChatSnapshot`, BLAKE3 checksum, and latest committed WAL mutation sequence for `run.session`.
 pub fn checkpoint(run: pdxh.Run, target: pdxh.Model, begin_turn: bool)
     needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if run.turn == 0 { return }
@@ -149,7 +151,7 @@ pub fn checkpoint(run: pdxh.Run, target: pdxh.Model, begin_turn: bool)
         interrupted: run.interrupted, mutation: latest_mutation(session)?,
         parent_session: run.parent_session.clone(), fork_turn: run.fork_turn }
     let write = snapshot_write(data)
-    sql.tx_write(|mut tx: sql.Tx| -> () {
+    sql.tx_write({ mut tx =>
         if begin_turn {
             if turn == 1 { let _ = tx.exec(sql"INSERT OR IGNORE INTO sessions(session) VALUES(${session})")? }
             let _ = tx.exec(sql"INSERT INTO turns(session,turn) VALUES(${session},${turn})")?
@@ -163,7 +165,7 @@ pub fn checkpoint(run: pdxh.Run, target: pdxh.Model, begin_turn: bool)
 pub fn begin_turn_light(session: str, turn: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if turn <= 0 { return }
     let now = std.time.format_rfc3339(std.sys.Clock.wall())
-    sql.tx_write(|mut tx: sql.Tx| -> () {
+    sql.tx_write({ mut tx =>
         if turn == 1 { let _ = tx.exec(sql"INSERT OR IGNORE INTO sessions(session) VALUES(${session})")? }
         let _ = tx.exec(sql"INSERT INTO turns(session,turn) VALUES(${session},${turn})")?
         let _ = tx.exec(sql"UPDATE chat_sessions SET interrupted=1, updated=${now} WHERE session=${session}")?
@@ -212,6 +214,7 @@ priv fn verified_checked(session: str) -> (pdxh.ChatSnapshot, bool)
     (move saved, light_interrupted)
 }
 
+/// Loads and validates a stored `ChatSnapshot` against its BLAKE3 checksum, turn bounds, budget invariants, and compaction projection indices.
 pub fn verified(session: str) -> pdxh.ChatSnapshot
     needs { sql.Db } fails { sql.Error, pdxh.Problem } {
     let (saved, _) = verified_checked(session)?
@@ -220,6 +223,7 @@ pub fn verified(session: str) -> pdxh.ChatSnapshot
 
 priv const LEGACY_PRUNE_NOTICE: str = "Legacy v1 compaction omitted earlier tool and skill outputs. Reload needed skills or re-read files before editing."
 
+/// Restores a verified session checkpoint and appends Zone 1 recovery notices when external WAL mutations or discarded dry-run files occurred.
 pub fn restore(session: str) -> pdxh.ChatSnapshot
     needs { sql.Db } fails { sql.Error, pdxh.Problem } {
     let (saved, light_interrupted) = verified_checked(session)?
@@ -269,12 +273,13 @@ pub fn rename_chat(session: str, title: str) -> str
     let data = verified(session)?
     data.title = clean_title(title)?
     let write = snapshot_write(data)
-    sql.tx_write(|mut tx: sql.Tx| -> () { let _ = tx.exec(write)? })?
+    sql.tx_write({ mut tx => let _ = tx.exec(write)? })?
     data.title.clone()
 }
 
 // Copy the conversation and its turn numbering only. A branch has no claims,
 // approvals, undo rights or read stamps in the parent's ledger.
+/// Branches a new session checkpoint from `parent` without copying read stamps, approval grants, or `/undo` authority.
 pub fn fork_chat(parent: pdxh.ChatSnapshot, title: str, current: pdxh.Run) -> str
     needs { sql.Db, std.sys.Clock } fails { sql.Error, pdxh.Problem } {
     let data = parent.clone()
@@ -290,7 +295,7 @@ pub fn fork_chat(parent: pdxh.ChatSnapshot, title: str, current: pdxh.Run) -> st
     data.read_only = current.tier == .Tier1_ReadOnly || parent.read_only
     data.dry = current.dry || parent.dry
     let write = snapshot_write(data)
-    sql.tx_write(|mut tx: sql.Tx| -> () {
+    sql.tx_write({ mut tx =>
         let _ = tx.exec(sql"INSERT INTO sessions(session) VALUES(${id})")?
         let _ = tx.exec(sql"INSERT INTO turns(session,turn) SELECT ${id},turn FROM turns WHERE session=${parent.session} AND turn>0")?
         let _ = tx.exec(write)?

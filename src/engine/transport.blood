@@ -1,6 +1,7 @@
 namespace pdxh.engine
 
-pub service EngineTransport {
+/// Streaming inference transport boundary returning parsed assistant text, tool-call deltas, reasoning stats, and token usage.
+pub service Transport {
     fn chat(body: str) -> Response fails { Error, std.json.Bad }
 }
 
@@ -30,7 +31,7 @@ pub fn replay(tape: str) -> Response needs { Monitor } fails { Error, std.json.B
     fail .Incomplete
 }
 
-pub layer Tape(tape: str): EngineTransport needs { Monitor } {
+pub layer Tape(tape: str): Transport needs { Monitor } {
     fn chat(body: str) -> Response fails { Error, std.json.Bad } {
         let _ = body
         replay(tape)?
@@ -45,7 +46,8 @@ priv fn retry_delay_ms(attempt: u64, retry_after: Option<str>) -> u64 {
     if attempt == 0 { 250 } else if attempt == 1 { 500 } else { 1000 }
 }
 
-pub layer Loopback(port: u16): EngineTransport needs {
+/// Connects exclusively to `http://127.0.0.1:<port>/v1/chat/completions` (`LiteralLookup`, no redirects, `TlsNone`) with bounded `429`/`503` backoff.
+pub layer Loopback(port: u16): Transport needs {
     Monitor, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock
 } {
     fn chat(body: str) -> Response fails { Error, std.json.Bad } {

@@ -1,0 +1,55 @@
+name: Specification Proposal (Tier-1 Intake)
+description: Propose a feature, contract change, or invariant enhancement for agent implementation
+title: "[Spec]: "
+labels: ["spec-proposal"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `paradox-harness` (`pdxh`) operates under a **Hybrid AI-Only Contribution Policy**
+        (`CONTRIBUTING.md` §3): unsolicited external code PRs are not merged directly. Submit
+        human-authored engineering specifications here; approved specs are implemented by the
+        approved agent harness roster with your attribution in `Human-Spec-Author:`.
+
+        For security vulnerabilities, use **GitHub Private Vulnerability Reporting** (`SECURITY.md`).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement & motivation
+      description: What concrete operational gap, failure mode, or workflow constraint does this solve? Confirm alignment with `ROADMAP.md` (and Explicit Non-Goals).
+    validations:
+      required: true
+
+  - type: textarea
+    id: contract
+    attributes:
+      label: Proposed behavior & interface contract
+      description: Specify exact CLI flags/modes, slash commands, `config.toml` keys, NDJSON events, receipt statuses, or VFS/sandbox semantics, including fail-closed error behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: invariants
+    attributes:
+      label: Security, Zone-0 KV-prefix & WAL invariants
+      description: Explain how this preserves `127.0.0.1` `http.TlsNone`, `openat2` confinement, namespace/seccomp isolation, frozen Zone 0 prefix stability, and additive SQLite WAL compatibility.
+    validations:
+      required: true
+
+  - type: textarea
+    id: verification
+    attributes:
+      label: Offline deterministic verification criteria
+      description: List the required `*_tests.blood` unit/PTY assertions, `pkg/verify` `*_spec.blood` properties, or sanitized `fixtures/*.sse` replay scenarios (100% offline, zero `Clock.sleep`, zero live GPU workers).
+    validations:
+      required: true
+
+  - type: input
+    id: spec_author
+    attributes:
+      label: Human-Spec-Author attribution & MIT/DCO v1.1 affirmation
+      description: "Provide `Name <email>` (or `@github-handle`) for the `Human-Spec-Author:` commit trailer, confirming your specification is contributed under the repository's MIT License (DCO v1.1)."
+      placeholder: "Jane Doe <jane@example.com>"
+    validations:
+      required: true

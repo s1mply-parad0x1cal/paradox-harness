@@ -181,25 +181,25 @@ pub struct DoctorOptions {
     pub config_error: str = "",
 }
 
-pub fn run_doctor(opts: DoctorOptions) -> DoctorReport
+pub fn run_doctor(options: DoctorOptions) -> DoctorReport
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, LinuxFs, SandboxSys, sql.Db,
         http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll } {
     let start = std.sys.Clock.now()
     let checks: Vec<DoctorCheck> = []
-    let cfg = if opts.config is .Some(eff) { effective_sandbox_config(eff) }
+    let cfg = if options.config is .Some(eff) { effective_sandbox_config(eff) }
         else { sandbox_config() ?? SandboxConfig { fs: "overlay", profile: "build", cache: true, max_mib: 2048, mask_toolchain: false } }
-    if !opts.config_error.is_empty() {
-        checks.push(DoctorCheck { id: "config.toml", status: "FAIL", detail: opts.config_error.clone(), hint: "fix syntax or disallowed keys in ~/.config/pdxh/config.toml or trusted repo config" })
+    if !options.config_error.is_empty() {
+        checks.push(DoctorCheck { id: "config.toml", status: "FAIL", detail: options.config_error.clone(), hint: "fix syntax or disallowed keys in ~/.config/pdxh/config.toml or trusted repo config" })
     }
-    if opts.config is .Some(eff) {
+    if options.config is .Some(eff) {
         if !eff.config_notice.is_empty() {
             checks.push(DoctorCheck { id: "workspace.trust", status: "WARN", detail: eff.config_notice.clone(), hint: "run `pdxh trust inspect` then `pdxh trust approve`" })
         }
     }
-    doctor_host_checks(opts.base, cfg, mut checks)
-    probe_sandbox(opts.binary, opts.base, cfg.profile, mut checks)
-    probe_ledger_and_cache(opts, mut checks)
-    probe_engine(opts, mut checks)
+    doctor_host_checks(options.base, cfg, mut checks)
+    probe_sandbox(options.binary, options.base, cfg.profile, mut checks)
+    probe_ledger_and_cache(options, mut checks)
+    probe_engine(options, mut checks)
     let passed = 0u64
     let warnings = 0u64
     let failed = 0u64

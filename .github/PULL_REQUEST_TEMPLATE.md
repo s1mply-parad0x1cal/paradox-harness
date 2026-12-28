@@ -1,37 +1,36 @@
 ## Summary
 
-- What changed and why:
-- Linked Issue (required for new CLI flags, tools, `config.toml` keys, schema changes, or protocol changes): `#`
+- Specification / Bug Issue: `#`
+- Behavioral & contract changes:
 
-## Scope & Architecture Impact
+## Scope, Architecture & Test Delta
 
-- [ ] Change fits [ROADMAP.md](ROADMAP.md) scope (no Non-Goals crossed)
-- [ ] Frozen Zone 0 (`Context.prefix` / `Context.tools`) unchanged mid-session
-- [ ] Security boundaries preserved (`127.0.0.1` `http.TlsNone`, `openat2` VFS, fail-closed sandbox/approvals, no `allow_ffi` outside `src/ffi/`)
-- [ ] Any `.pdxh/ledger.db` schema change is additive inside `BEGIN IMMEDIATE` (or N/A)
-- [ ] Diff checked for zero personal `/home/<user>` paths, hostnames, or private model aliases
+- [ ] Fits [ROADMAP.md](ROADMAP.md) scope (no Explicit Non-Goals crossed)
+- [ ] Frozen Zone 0 (`Context.prefix` / `Context.tools`) never mutates mid-session
+- [ ] Security & VFS boundaries preserved (`127.0.0.1` `http.TlsNone`, `openat2` VFS, fail-closed sandbox/approvals, no `allow_ffi` outside `src/ffi/`)
+- [ ] `.pdxh/ledger.db` schema untouched or migrated additively inside `BEGIN IMMEDIATE`
+- [ ] Production `src/**/*.blood` changes include `*_tests.blood` / `*_spec.blood` / `tests/*.blood` coverage (or explicit `[no-test-delta: <reason>]` commit justification)
+- [ ] Zero personal `/home/<user>` paths, workstation hostnames, or private model aliases in diff
 
-## Local Verification Receipts (Blood `0.0.25`, Offline)
+## Hybrid AI-Only Provenance Trailers (Required on Every Non-Merge Commit)
 
-- [ ] `BLOOD_CPU=generic blood check` -> `ok: check`
-- [ ] `BLOOD_CPU=generic blood build -o ./pdxh` (run **before** native tests)
-- [ ] `blood test --engine native` -> `failed=0 skipped=0 refused=0`
-- [ ] `blood lint src tests` -> `0 lint findings`
-- [ ] `readelf -d ./pdxh | grep NEEDED` -> `libc.so.6` and `libm.so.6` only
-- [ ] `PDXH_ENGINE_PORT=1 ./pdxh doctor` (`FAIL 0`) and `./pdxh replay fixtures/inspect.sse`
+- `Agent-Harness`: *(one of `pdxh`, `antigravity`, `codex-cli`, `pi`, `hermes`, `opencode`, optional `/<version>`)*
+- `Agent-Model`: *(exact model identifier)*
+- `Human-Spec-Author`: *(Name `<email>`)*
+- `Verification-Receipt`: *(summary of passing offline local CI gate)*
+- `Signed-off-by`: *(Name `<email>` — Inbound=Outbound MIT + DCO v1.1 attestation)*
+
+## Local Verification Receipts (Blood `0.0.25`, 100% Offline)
+
+- [ ] `./scripts/check-pins-and-provenance.sh --pins --self-test`
+- [ ] `./scripts/check-pins-and-provenance.sh --provenance --base origin/main --head HEAD`
+- [ ] `./scripts/ci_local.sh --docker` (or `./scripts/ci_local.sh --native` when Docker is unavailable) -> `0` test failures, `0` lint findings, `libc.so.6` + `libm.so.6` only
 
 <details>
-<summary>Paste local verification output</summary>
+<summary>Paste local CI & provenance receipt</summary>
 
 ```text
-# Output from blood --version, blood test --engine native, blood lint src tests, and readelf -d ./pdxh | grep NEEDED
+# Output from ./scripts/ci_local.sh and ./scripts/check-pins-and-provenance.sh --provenance
 ```
 
 </details>
-
-## License, Provenance & AI-Assistance Attestation
-
-- [ ] **Inbound=Outbound MIT & DCO v1.1 Provenance (Required):** I certify that this contribution is submitted under [LICENSE](LICENSE) (MIT), is my original work or submitted under a compatible license right, and contains no unattributed or copyleft-incompatible code (`git commit -s` / `Signed-off-by:` encouraged)
-- [ ] **Human Review & Verification Accountability (Required):** I have personally read and understood every changed line, ran the local verification gates above (receipts pasted), and disclosed any AI/agent assistance below
-
-Assisted-by: *(none, or tool/model name)*

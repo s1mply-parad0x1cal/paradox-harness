@@ -4,10 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${ROOT_DIR}/dist"
 VERSION=""
+SKIP_CHECKS=0
 
 usage() {
     cat <<'EOF'
-Usage: scripts/package-release.sh [--version vX.Y.Z] [--out-dir DIR]
+Usage: scripts/package-release.sh [--version vX.Y.Z] [--out-dir DIR] [--skip-checks]
 
 Builds a portable Linux x86-64 release binary (BLOOD_CPU=generic), runs
 blood check, native tests, blood lint, and dynamic linkage verification
@@ -18,6 +19,9 @@ blood check, native tests, blood lint, and dynamic linkage verification
 Options:
   --version VERSION  Release version tag (default: git exact tag or v0.9.4)
   --out-dir DIR      Output directory (default: <repo>/dist)
+  --skip-checks      Skip re-running blood test and blood lint when CI already
+                     validated them (still builds/verifies ./pdxh, --version,
+                     and ELF NEEDED linkage)
   -h, --help         Show this help text
 EOF
 }
@@ -33,6 +37,10 @@ while [[ $# -gt 0 ]]; do
             [[ $# -ge 2 ]] || { echo "error: --out-dir requires a path" >&2; exit 2; }
             OUT_DIR="$2"
             shift 2
+            ;;
+        --skip-checks)
+            SKIP_CHECKS=1
+            shift
             ;;
         -h|--help)
             usage
@@ -64,7 +72,7 @@ if [[ -x "${ROOT_DIR}/.toolchain/blood" ]]; then
 fi
 export BLOOD_CC="${BLOOD_CC:-$(command -v clang)}"
 
-for req in LICENSE THIRD-PARTY-NOTICES.md README.md templates; do
+for req in LICENSE THIRD-PARTY-NOTICES.md README.md docs/architecture.md docs/reference.md templates; do
     if [[ ! -e "${ROOT_DIR}/${req}" ]]; then
         echo "error: missing required release asset '${req}'" >&2
         exit 1
@@ -78,8 +86,12 @@ if [[ -z "$PIN" || ( "$COMPILER" != "blood $PIN" && "$COMPILER" != "blood $PIN "
     echo "error: expected Blood $PIN from package.blood" >&2
     exit 1
 fi
-echo "==> Building portable binary (BLOOD_CPU=generic; includes full type/access check)..."
-BLOOD_CPU=generic blood build -o ./pdxh
+if [[ "$SKIP_CHECKS" -eq 1 && -x "${ROOT_DIR}/pdxh" ]]; then
+    echo "==> Reusing prebuilt ./pdxh (--skip-checks)..."
+else
+    echo "==> Building portable binary (BLOOD_CPU=generic; includes full type/access check)..."
+    BLOOD_CPU=generic blood build -o ./pdxh
+fi
 
 ACTUAL_VER="$(./pdxh --version)"
 if [[ "$ACTUAL_VER" != *" (Blood $PIN)" ]]; then
@@ -115,11 +127,15 @@ if [[ "$VERSION" != ci-* ]]; then
     fi
 fi
 
-echo "==> Running native test suite..."
-blood test --engine native
+if [[ "$SKIP_CHECKS" -eq 0 ]]; then
+    echo "==> Running native test suite..."
+    blood test --engine native
 
-echo "==> Running blood lint..."
-blood lint src tests
+    echo "==> Running blood lint..."
+    blood lint src tests
+else
+    echo "==> Skipping blood test and blood lint (--skip-checks)..."
+fi
 
 echo "==> Auditing ELF dynamic dependencies (libc.so.6 + libm.so.6 only)..."
 NEEDED_LIBS="$(readelf -d ./pdxh | awk '/\(NEEDED\)/ { gsub(/\[|\]/, "", $NF); print $NF }' | LC_ALL=C sort)"
@@ -139,11 +155,14 @@ cleanup() {
 trap cleanup EXIT
 
 BUNDLE_DIR="${STAGE_TMP}/${PKG_STEM}"
-mkdir -p "${BUNDLE_DIR}"
+mkdir -p "${BUNDLE_DIR}" "${BUNDLE_DIR}/docs"
 install -m 0755 "${ROOT_DIR}/pdxh" "${BUNDLE_DIR}/pdxh"
 install -m 0644 "${ROOT_DIR}/LICENSE" "${BUNDLE_DIR}/LICENSE"
 install -m 0644 "${ROOT_DIR}/THIRD-PARTY-NOTICES.md" "${BUNDLE_DIR}/THIRD-PARTY-NOTICES.md"
 install -m 0644 "${ROOT_DIR}/README.md" "${BUNDLE_DIR}/README.md"
+for md in "${ROOT_DIR}"/docs/*.md; do
+    install -m 0644 "$md" "${BUNDLE_DIR}/docs/$(basename "$md")"
+done
 cp -R "${ROOT_DIR}/templates" "${BUNDLE_DIR}/templates"
 find "${BUNDLE_DIR}/templates" -type d -exec chmod 0755 {} +
 find "${BUNDLE_DIR}/templates" -type f -exec chmod 0644 {} +

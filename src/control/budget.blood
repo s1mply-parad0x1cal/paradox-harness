@@ -40,6 +40,7 @@ priv fn configure_budget(mut c: Context) needs { std.sys.Env } fails { Problem }
     c.limit = effective_limit(c.budget)
 }
 
+/// Resolves effective context window capacity (`32768` default), clamping requested session caps to the smaller worker-advertised limit.
 pub fn effective_limit(b: ContextBudget) -> u64 {
     if b.requested == 0 { return if b.worker == 0 { 32768 } else { b.worker } }
     if b.worker == 0 { return b.requested }
@@ -139,6 +140,7 @@ pub fn reduced_credit(raw_saved: u64, prompt: u64, local_anchor: u64) -> u64 {
     std.num.min(raw_saved, scaled_saved)
 }
 
+/// Estimates current prompt tokens from the latest worker `u.prompt` anchor (adjusted by post-anchor messages and scaled compaction credits) or local projection cost.
 pub fn estimate(c: Context) -> u64 {
     if c.metrics.usage is .Some(u) {
         if c.metrics.messages <= c.messages.len() && c.metrics.reductions <= c.reductions.len() &&
@@ -167,6 +169,7 @@ pub fn desired_output(c: Context) -> u64 {
     4096
 }
 
+/// Computes per-request `max_tokens` headroom below the `stop` pressure ceiling (`0` when context + reserve exceeds ceiling).
 pub fn output_budget(c: Context, used: u64) -> u64 {
     let ceiling = c.limit*c.budget.stop/100
     if used+reserve(c)+64 > ceiling { return 0 }

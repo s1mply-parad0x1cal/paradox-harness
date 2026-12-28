@@ -76,6 +76,11 @@ priv fn handle_plain_command(mut run: Run, mut active: Model, input: str) -> boo
     let n = input.find_from(" ", 0) ?? input.len()
     let cmd = input[0..n]
     let arg = input[n..input.len()].trim()
+    if cmd == "/help" {
+        if !arg.is_empty() { fail .Invalid }
+        std.sys.Stdio.write_out("/help   /quit   /sessions   /model [id|list]   /think [on|off|auto|default|verifier]\n/title <text>   /rename <text>   /undo [turn]   /rewind <turn> [--note \"...\"]\n/export [md|jsonl|json] [path]   /verify [task]   /stats   /pending [clear]\n/prompts   /prompt <name> [args]   /<template> [args]   /trust [status|inspect|approve|revoke]\n!<cmd>   !!<cmd>\n")?
+        return true
+    }
     if cmd == "/undo" {
         if run.dry || run.tier == .Tier1_ReadOnly { fail .Denied }
         let target_turn = if arg.is_empty() { run.turn } else {
@@ -184,7 +189,7 @@ priv fn handle_plain_command(mut run: Run, mut active: Model, input: str) -> boo
 }
 
 pub fn live(model: str, prompt: str, mode: str)
-    needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
+    needs { Changes, engine.Transport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
         std.sys.Random, std.os.Libc, SandboxSys, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
     fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
     let port = engine_port(std.sys.Env.var("PDXH_ENGINE_PORT"))?
@@ -194,8 +199,9 @@ pub fn live(model: str, prompt: str, mode: str)
     }
 }
 
-pub fn live_with(model: str, prompt: str, mode: str, cfg: EffectiveConfig, max_turns: u64, run_verify: bool) -> i32
-    needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
+/// Runs non-TUI execution modes (`chat --plain`, `read`, `dry`, `run`, `socket`, `headless`, `host`, `smoke`) and returns deterministic exit codes `0..5`.
+pub fn live_with(model: str, prompt: str, mode: str, config: EffectiveConfig, max_turns: u64, run_verify: bool) -> i32
+    needs { Changes, engine.Transport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
         std.sys.Random, std.os.Libc, SandboxSys, EventSink, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
     fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
     let smoke = mode == "smoke"
@@ -203,14 +209,14 @@ pub fn live_with(model: str, prompt: str, mode: str, cfg: EffectiveConfig, max_t
         else if mode == "host" { gate.Tier.Tier3_HostPrivileged } else { gate.Tier.Tier2_WorkspaceWrite }
     let session = std.sys.Env.var("PDXH_WORKTREE_SESSION") ?? "s${std.sys.Clock.now()}"
     let run = Run { session: session.clone(), turn: 0, tier, dry: mode == "dry", smoke,
-        config: cfg.clone(), max_turns, fs: overlay(), context: freeze() }
-    configure_budget_with(mut run.context, cfg)?
-    let active = Model { id: model.clone(), port: cfg.engine_port }
+        config: config.clone(), max_turns, fs: overlay(), context: freeze() }
+    configure_budget_with(mut run.context, config)?
+    let active = Model { id: model.clone(), port: config.engine_port }
     live_session(mut run, mut active, prompt, mode, run_verify)?
 }
 
 pub fn live_resumed(saved: ChatSnapshot, prompt: str)
-    needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
+    needs { Changes, engine.Transport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
         std.sys.Random, std.os.Libc, SandboxSys, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
     fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
     provide { SilentEvents } {
@@ -218,8 +224,8 @@ pub fn live_resumed(saved: ChatSnapshot, prompt: str)
     }
 }
 
-pub fn live_resumed_with(saved: ChatSnapshot, prompt: str, cfg: EffectiveConfig)
-    needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
+pub fn live_resumed_with(saved: ChatSnapshot, prompt: str, config: EffectiveConfig)
+    needs { Changes, engine.Transport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
         std.sys.Random, std.os.Libc, SandboxSys, EventSink, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
     fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
     let run = Run {
@@ -227,15 +233,15 @@ pub fn live_resumed_with(saved: ChatSnapshot, prompt: str, cfg: EffectiveConfig)
         prompts: saved.prompts.clone(), parent_session: saved.parent_session.clone(),
         fork_turn: saved.fork_turn,
         tier: if saved.read_only { gate.Tier.Tier1_ReadOnly } else { gate.Tier.Tier2_WorkspaceWrite },
-        dry: saved.dry, config: cfg.clone(), fs: overlay(), context: saved.context.clone(), interrupted: saved.interrupted,
+        dry: saved.dry, config: config.clone(), fs: overlay(), context: saved.context.clone(), interrupted: saved.interrupted,
     }
-    configure_budget_with(mut run.context, cfg)?
+    configure_budget_with(mut run.context, config)?
     let active = Model { id: saved.model.clone(), port: saved.port }
     let _ = live_session(mut run, mut active, prompt, "chat", false)?
 }
 
 priv fn live_session(mut run: Run, mut active: Model, prompt: str, mode: str, run_verify: bool) -> i32
-    needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
+    needs { Changes, engine.Transport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
         std.sys.Random, std.os.Libc, SandboxSys, EventSink, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
     fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
     let persist_chat = mode == "chat"
@@ -355,7 +361,7 @@ priv fn live_session(mut run: Run, mut active: Model, prompt: str, mode: str, ru
 }
 
 priv fn run_turn(mut run: Run, model: str, mode: str)
-    needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio }
+    needs { Changes, engine.Transport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
     provide { SilentEvents } {
         let _ = run_turn_ev(mut run, model, mode, false)?
@@ -363,7 +369,7 @@ priv fn run_turn(mut run: Run, model: str, mode: str)
 }
 
 priv fn run_turn_ev(mut run: Run, model: str, mode: str, run_verify: bool) -> i32
-    needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, EventSink }
+    needs { Changes, engine.Transport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, EventSink }
     fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
     let smoke = run.smoke
     let session = run.session.clone()
@@ -457,6 +463,7 @@ priv fn run_turn_ev(mut run: Run, model: str, mode: str, run_verify: bool) -> i3
     fail engine.Error.Limit
 }
 
+/// Ensures `.pdxh/` exists as a mode-`0700` directory free of symlinks; fails closed with `Problem.Outside` on unsafe permissions or links.
 pub fn prepare() needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     if !std.sys.Fs.exists(".pdxh")? { std.sys.Fs.create_dir_mode(".pdxh", 448)? }
     let info = std.sys.Fs.lstat(".pdxh")?

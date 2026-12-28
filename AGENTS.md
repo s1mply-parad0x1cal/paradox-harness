@@ -3,6 +3,9 @@
 Ask the user for approval before starting any live inference run (including local smoke tests and
 verifier calls). Keep automated tests strictly offline and CPU-only.
 
+Read [docs/blood-cheatsheet.md](docs/blood-cheatsheet.md) first for Blood `0.0.25` syntax/effect
+deltas, `provide { ... }` / `SimClock` test patterns, and `blood show --sig --docs` discovery.
+
 ## Project & Toolchain
 
 - Single Blood `0.0.25` package (`package.blood`) with modules under `src/` and unit/spec tests in
@@ -28,6 +31,7 @@ Use a two-speed verification loop to avoid redundant full native rebuilds during
   ```sh
   if [ -x .toolchain/blood ]; then export PATH="$PWD/.toolchain:$PATH"; fi
   export BLOOD_CC="$(command -v clang)"
+  ./scripts/check-pins-and-provenance.sh --pins --self-test
   BLOOD_CPU=generic blood check
   BLOOD_CPU=generic blood build -o ./pdxh
   blood test --engine native
@@ -44,8 +48,9 @@ refused=0`) and `0` lint findings before advancing or handing off.
 
 - **Mandatory Pre-Push Local CI Gate:** Always validate against local CI **before every `git push`
   or PR update**—never push to remote GitHub Actions as the first validation pass. Run:
-  - `./scripts/ci_local.sh --docker` (mandatory before push/PR/release when Docker is available: exact Ubuntu 24.04 `paradox-ci-noble:host` Clang 18 / lld / glibc 2.39 parity, `151/151` tests, lint, ELF check, and `package-release.sh` + `install.sh` + `pdxh doctor` smoke without dirtying the checkout)
+  - `./scripts/ci_local.sh --docker` (mandatory before push/PR/release when Docker is available: exact Ubuntu 24.04 `paradox-ci-noble:host` Clang 18 / lld / glibc 2.39 parity, pin/provenance self-test, native tests, lexicon lint, ELF check, and `package-release.sh --skip-checks` + `install.sh` + `pdxh doctor` smoke without dirtying the checkout)
   - `./scripts/ci_local.sh` (fast native equivalent when Docker is unavailable or during inner-loop checks)
+  - `./scripts/check-pins-and-provenance.sh --provenance --base <base-sha> --head HEAD` (validates Hybrid AI-only commit trailers and production-to-test delta before opening/updating a PR)
 
 ## Module Map
 
@@ -73,8 +78,9 @@ refused=0`) and `0` lint findings before advancing or handing off.
   and require matching status-`0` receipts for completion claims.
 - **Additive Ledger Migrations:** Any `.pdxh/ledger.db` schema change must be additive inside a
   `BEGIN IMMEDIATE` transaction and preserve compatibility with prior ledgers.
-- **Zero `Clock.sleep` in Tests:** `sleep_in_test` lint is enforced. Synchronize via `pidfd`,
-  socket/PTY EOF, or explicit frame events—never wall-clock sleeps.
+- **Zero `Clock.sleep` in Tests:** `sleep_in_test` lint is enforced against real wall-clock sleeps.
+  Intercept virtual time via `SimClock` / `std.sys.Clock.Test` (`Clock.Fixed`) in simulated tests,
+  and synchronize native subprocesses via `pidfd`, socket/PTY EOF, or explicit frame events.
 - **Offline Tests Only:** Never start live GPU inference workers during automated test suites.
 - **Sanitization & Repo Hygiene:** Keep `src/`, `tests/`, and docs free of personal `/home/...`
   paths, machine hostnames, and private model aliases. Keep `.toolchain/`, `.blood/`, `.pdxh/`,

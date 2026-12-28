@@ -23,6 +23,7 @@ pub struct Run {
     pub fs: OverlayFs, pub context: Context,
 }
 
+/// Pre-classifies a decoded tool call as `"allow"`, `"ask"`, or `"deny"` under the active run tier, dry-run flag, and relative workspace path boundary.
 pub fn tool_gate_label(run: Run, call: Call) -> str {
     let edit = call.tool == "fs_edit"
     let write = call.tool == "fs_write"
@@ -54,6 +55,7 @@ pub fn tool_gate_label(run: Run, call: Call) -> str {
     }
 }
 
+/// Constructs an initial fail-closed (`status: 1`) `gate.ToolReceipt` with scrubbed target metadata before authorization or execution.
 pub fn receipt(run: Run, call: Call) -> gate.ToolReceipt {
     let target = if call.tool == "shell_exec" { scrub(call.command).trim() }
         else if call.tool == "code_search" { scrub(call.pattern).trim() }
@@ -221,6 +223,7 @@ priv fn preflight(img: ledger.Image) needs { std.sys.Fs } fails { Problem, std.s
     if exists != img.existed || (exists && std.sys.Fs.read(img.path)? != img.original) { fail .Stale }
 }
 
+/// Re-verifies live disk pre-images, prompts approval per file, and commits staged `status: 100` dry-run mutations through the SQLite WAL ledger.
 pub fn flush(mut run: Run) needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.Db }
     fails { Problem, std.sys.IoError, sql.Error } {
     if run.tier != .Tier2_WorkspaceWrite && run.tier != .Tier3_HostPrivileged { fail .Denied }
@@ -254,6 +257,7 @@ pub fn flush(mut run: Run) needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.D
     run.fs = overlay()
 }
 
+/// Routes one tool call through `gate.pre_execute`, scrubbing/spill `post_execute`, and WAL publication (`0` committed, `1` failed/rejected, `100` dry-staged, `102` abandoned).
 pub fn execute_ev(mut run: Run, call: Call) -> gate.ToolReceipt
     needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.Db, Shell, Verifier, EventSink }
     fails { Problem, std.sys.IoError, sql.Error } {
@@ -353,6 +357,7 @@ pub fn execute_ev(mut run: Run, call: Call) -> gate.ToolReceipt
     move r
 }
 
+/// Executes a tool call through `execute_ev` with `SilentEvents` bound.
 pub fn execute(mut run: Run, call: Call) -> gate.ToolReceipt
     needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.Db, Shell, Verifier }
     fails { Problem, std.sys.IoError, sql.Error } {

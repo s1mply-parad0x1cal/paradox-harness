@@ -1,7 +1,8 @@
 namespace pdxh.ledger
 
+/// Initializes `.pdxh/ledger.db` schema and applies additive `BEGIN IMMEDIATE` column migrations while enforcing the `only_pending` WAL intent index.
 pub fn init() needs { sql.Db } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> () {
+    sql.tx_write({ mut tx =>
         let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS model_default(slot INTEGER PRIMARY KEY CHECK(slot=1), port INTEGER NOT NULL, id TEXT NOT NULL)")?
         let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS sessions(session TEXT PRIMARY KEY)")?
         let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS chat_sessions(seq INTEGER PRIMARY KEY, session TEXT UNIQUE NOT NULL REFERENCES sessions, model TEXT NOT NULL, port INTEGER NOT NULL, turn INTEGER NOT NULL, title TEXT NOT NULL, updated TEXT NOT NULL, interrupted INTEGER NOT NULL, snapshot TEXT NOT NULL, checksum TEXT NOT NULL, parent_session TEXT NOT NULL DEFAULT '', fork_turn INTEGER NOT NULL DEFAULT 0, last_tokens INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0)")?
@@ -36,6 +37,7 @@ pub fn ensure_turn(session: str, turn: i64) needs { sql.Db } fails { sql.Error }
     let _ = sql.exec("INSERT OR IGNORE INTO turns VALUES(?,?)", [sql.text(session), sql.int(turn)])?
 }
 
+/// Inserts a completed (`0`), failed/denied (`1`), or staged (`100`) `ToolReceipt` row for `(session, turn, call_id)`.
 pub fn record(r: pdxh.gate.ToolReceipt) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("INSERT INTO tool_receipts VALUES(?,?,?,?,?,?,?)",
         [sql.text(r.session), sql.int(r.turn), sql.text(r.call_id), sql.text(r.tool),
@@ -59,6 +61,7 @@ pub struct TurnBlob {
     pub turn: i64, pub call_id: str, pub path: str, pub existed: bool, pub original: Vec<u8>, pub expected: Vec<u8>,
 }
 
+/// Stores pre-image (`original`, `existed`) and post-image (`expected`) bytes in `undo_blobs` before disk publication or dry-run staging.
 pub fn save(r: pdxh.gate.ToolReceipt, image: Image) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("INSERT INTO undo_blobs(session,turn,call_id,path,existed,original,expected) VALUES(?,?,?,?,?,?,?)",
         [sql.text(r.session), sql.int(r.turn), sql.text(r.call_id), sql.text(image.path),
@@ -67,6 +70,7 @@ pub fn save(r: pdxh.gate.ToolReceipt, image: Image) needs { sql.Db } fails { sql
 
 // A pending WAL mutation owns its receipt until resolution, including when
 // non-dry execution unwinds after publication or a failed directory sync.
+/// Transitions an unpublished `status = 100` staged receipt to `status = 102` iff no `PENDING` WAL `mutation_intent` owns it.
 pub fn abandon(r: pdxh.gate.ToolReceipt) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("UPDATE tool_receipts SET status=102 WHERE session=? AND turn=? AND call_id=? AND status=100 AND NOT EXISTS(SELECT 1 FROM mutation_intents m WHERE m.state='PENDING' AND m.session=tool_receipts.session AND m.turn=tool_receipts.turn AND m.call_id=tool_receipts.call_id)",
         [sql.text(r.session), sql.int(r.turn), sql.text(r.call_id)])?
@@ -80,6 +84,7 @@ pub fn pending(r: pdxh.gate.ToolReceipt) -> bool needs { sql.Db } fails { sql.Er
     false
 }
 
+/// Returns `status = 0` committed `fs_edit`/`fs_write` `Image` pre-images for `(session, turn)` in reverse commit order (`seq DESC`) for `/undo` and `/rewind`.
 pub fn committed(session: str, turn: i64) -> Vec<Image> needs { sql.Db } fails { sql.Error } {
     sql.query_as<Image>("SELECT u.call_id,u.path,u.existed,u.original,u.expected FROM undo_blobs u JOIN tool_receipts r ON r.session=u.session AND r.turn=u.turn AND r.call_id=u.call_id AND r.target=u.path WHERE u.session=? AND u.turn=? AND r.status=0 AND r.tool IN ('fs_edit','fs_write') ORDER BY u.seq DESC",
         [sql.text(session), sql.int(turn)])?
@@ -111,6 +116,7 @@ pub fn used(session: str, turn: i64, id: str) -> bool needs { sql.Db } fails { s
         [sql.text(session), sql.int(turn), sql.text(id)])? != 0
 }
 
+/// Verifies that the latest `status = 0` file receipt for `(session, target)` carries the caller-supplied `b3-...` whole-file stamp.
 pub fn observed(r: pdxh.gate.ToolReceipt, tag: str) -> bool needs { sql.Db } fails { sql.Error } {
     let prior = sql.query_opt<pdxh.gate.ToolReceipt>(
         "SELECT * FROM tool_receipts WHERE session=? AND tool IN ('fs_read','fs_edit','fs_write') AND target=? AND status=0 ORDER BY rowid DESC LIMIT 1",

@@ -40,9 +40,9 @@ pub layer PosixShell: Shell needs { std.sys.Process, std.sys.Env, std.os.Libc, L
     }
 }
 
-pub layer PosixShellConfig(cfg: SandboxConfig): Shell needs { std.sys.Process, std.os.Libc, LinuxFs } {
+pub layer PosixShellConfig(config: SandboxConfig): Shell needs { std.sys.Process, std.os.Libc, LinuxFs } {
     fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError } {
-        shell_exec_with("/proc/self/exe", ".", command, timeout_ms, background, cfg)?
+        shell_exec_with("/proc/self/exe", ".", command, timeout_ms, background, config)?
     }
     fn git(args: Vec<str>) -> ShellResult fails { std.sys.IoError } {
         git_exec_at("/proc/self/exe", "", args)?
@@ -76,11 +76,11 @@ pub fn shell_exec(command: str, timeout_ms: u64, background: bool) -> ShellResul
     shell_exec_at("/proc/self/exe", ".", command, timeout_ms, background)?
 }
 
-pub fn shell_exec_with(binary: str, cwd: str, command: str, timeout_ms: u64, background: bool, cfg: SandboxConfig) -> ShellResult
+pub fn shell_exec_with(binary: str, cwd: str, command: str, timeout_ms: u64, background: bool, config: SandboxConfig) -> ShellResult
     needs { std.sys.Process, std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     let base = if cwd.is_empty() { "." } else { cwd.clone() }
-    if prepare_shell_cache(base, cfg)? is .Some(quota_err) { return move quota_err }
-    launch_with(binary, cwd, command, timeout_ms, background, cfg.fs, cfg.profile, cfg.cache, cfg.mask_toolchain)?
+    if prepare_shell_cache(base, config)? is .Some(quota_err) { return move quota_err }
+    launch_with(binary, cwd, command, timeout_ms, background, config.fs, config.profile, config.cache, config.mask_toolchain)?
 }
 
 pub fn shell_exec_at(binary: str, cwd: str, command: str, timeout_ms: u64, background: bool) -> ShellResult
@@ -198,11 +198,11 @@ pub layer InteractiveShell: Shell needs { std.sys.Process, std.sys.Env, std.sys.
     }
 }
 
-pub layer InteractiveShellConfig(cfg: SandboxConfig): Shell needs { std.sys.Process, std.sys.Clock, Console, std.os.Libc, LinuxFs } {
+pub layer InteractiveShellConfig(config: SandboxConfig): Shell needs { std.sys.Process, std.sys.Clock, Console, std.os.Libc, LinuxFs } {
     fn git(args: Vec<str>) -> ShellResult fails { std.sys.IoError } {
         git_exec_at("/proc/self/exe", "", args)?
     }
     fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult fails { std.sys.IoError } {
-        run_interactive_shell(command, timeout_ms, background, cfg)?
+        run_interactive_shell(command, timeout_ms, background, config)?
     }
 }

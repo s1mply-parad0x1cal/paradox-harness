@@ -2,7 +2,7 @@ namespace pdxh
 
 // Each request owns a fresh nonblocking loopback socket. Dropping it also
 // discards any unterminated tool calls when the operator interrupts a turn.
-pub layer Interactive(port: u16): engine.EngineTransport needs {
+pub layer Interactive(port: u16): engine.Transport needs {
     Console, std.sys.Net, std.sys.Clock, engine.Monitor
 } {
     fn chat(body: str) -> engine.Response fails { engine.Error, std.json.Bad } {
@@ -137,7 +137,7 @@ priv fn run_interactive_split_verify(state: std.sync.Mutex<InteractiveSplitState
     let start = std.sys.Clock.now()
     let body = verifier_body(cfg.model, task, evidence, enable_thinking)
     let reply: Option<engine.Response> = provide { Interactive(cfg.port) } {
-        try engine.EngineTransport.chat(body)
+        try engine.Transport.chat(body)
     }
     let now = std.sys.Clock.now()
     let elapsed_ns = if now > start { now - start } else { 0 }

@@ -209,6 +209,16 @@ for doc in LICENSE THIRD-PARTY-NOTICES.md README.md; do
         install -m 0644 "${BUNDLE_DIR}/${doc}" "${DATA_ABS}/${doc}"
     fi
 done
+if [[ -d "${BUNDLE_DIR}/docs" ]]; then
+    rm -rf "${DATA_ABS}/docs.tmp.$$"
+    mkdir -p "${DATA_ABS}/docs.tmp.$$"
+    for md in "${BUNDLE_DIR}"/docs/*.md; do
+        [[ -f "$md" ]] && install -m 0644 "$md" "${DATA_ABS}/docs.tmp.$$/$(basename "$md")"
+    done
+    chmod 0755 "${DATA_ABS}/docs.tmp.$$"
+    rm -rf "${DATA_ABS}/docs"
+    mv -f "${DATA_ABS}/docs.tmp.$$" "${DATA_ABS}/docs"
+fi
 if [[ -d "${BUNDLE_DIR}/templates" ]]; then
     rm -rf "${DATA_ABS}/templates.tmp.$$"
     cp -R "${BUNDLE_DIR}/templates" "${DATA_ABS}/templates.tmp.$$"

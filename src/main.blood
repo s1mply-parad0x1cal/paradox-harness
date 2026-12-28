@@ -227,6 +227,52 @@ priv fn exit_reason(code: i32) -> str {
     else { "usage, config, or workspace error" }
 }
 
+priv fn cli_usage() -> str {
+    """
+Usage: pdxh [FLAGS] [MODE|COMMAND] [ARGS...]
+
+Modes:
+  chat [MODEL] [PROMPT]       Interactive TUI or --plain chat (default on TTY)
+  read <MODEL> <PROMPT>       Tier 1 read-only turn (in-memory DB)
+  dry <MODEL> <PROMPT>        Tier 2 turn staging file edits in memory
+  run <MODEL> <PROMPT>        Single Tier 2 turn with terminal approval
+  socket <MODEL> <PROMPT>     Tier 2 turn via .pdxh/approve.sock
+  headless <MODEL> <PROMPT>   Tier 2 fail-closed turn (rejects prompts)
+  host <MODEL> <PROMPT>       Tier 3 auto-approved sandboxed turn
+  replay <TAPE> [--fault]     Tier 0 offline SSE simulation
+
+Commands:
+  -c, --continue [MODEL]      Continue latest workspace session
+  -r, --resume [PREFIX]       Open session picker or resume by prefix
+  sessions                    List saved workspace sessions
+  export [SESSION] [--format md|jsonl|json] [--out PATH]
+  /undo <SESSION> [TURN]      Verify bytes and reverse committed turn
+  trust [status|inspect|approve|revoke]
+  cache [status|clean]        Inspect or clean .pdxh/build-cache
+  doctor [--require-engine]   Verify host kernel, sandbox, VFS, and ledger
+  --worktree <MODE> ...       Run inside isolated detached-HEAD worktree
+
+Flags:
+  --plain                     Line-oriented console mode (no full-screen TUI)
+  --json                      Emit NDJSON events (run, read, headless, dry, replay, doctor)
+  --max-turns <1..64>         Maximum model rounds per turn
+  --verify                    Run isolated receipt verifier after turn
+  --verbose-thinking          Include thinking text in --json summaries
+  --model <ID>                Default/override model ID
+  --engine-port, --port <N>   Primary 127.0.0.1 worker port (1..65535)
+  --verifier-port <N>         Split verifier 127.0.0.1 port (1..65535)
+  --verifier-model <ID>       Split verifier model ID
+  --sandbox-profile <P>       Sandbox rlimit profile (build|strict)
+  --sandbox-fs <FS>           Sandbox rootfs mode (overlay|memfd)
+  --build-cache <BOOL>        Mount isolated build cache (on|off|true|false)
+  --cache-max-mib <N>         Build cache quota in MiB (1..1048576)
+  --think <MODE>              Reasoning policy (off|on|auto|default|verifier)
+  --context-cap <N>           Session context token cap (2048..262144)
+  -V, --version               Print version and pinned Blood toolchain
+  -h, --help                  Print this help text
+"""
+}
+
 priv fn write_stdout_line(text: str) -> i32 needs { std.sys.Stdio } {
     if (try std.sys.Stdio.write_out(text)).is_err() {
         std.sys.Stdio.eprintln("error: stdout write failed")
@@ -236,7 +282,7 @@ priv fn write_stdout_line(text: str) -> i32 needs { std.sys.Stdio } {
 }
 
 priv fn run_live_guarded(model: str, prompt: str, mode: str, eff: EffectiveConfig, max_turns: u64, run_verify: bool, mut reason: str) -> i32
-    needs { Changes, engine.EngineTransport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
+    needs { Changes, engine.Transport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
         std.sys.Random, std.os.Libc, SandboxSys, EventSink, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll } {
     try { live_with(model, prompt, mode, eff, max_turns, run_verify)? } catch {
         Problem.Denied => { reason = "permission or approval gate rejected"; 2i32 },
@@ -255,8 +301,12 @@ priv fn run_cli(raw_args: Vec<str>) -> i32
         std.sys.Process, std.sys.Random, std.sys.Poll, std.os.Libc, LinuxFs, SandboxSys,
         terminal.HostSys, std.os.ExitCleanup }
     fails { sql.Error } {
-    if !raw_args.is_empty() && (raw_args[0] == "--version" || raw_args[0] == "-V") && raw_args.len() == 1 {
+    if raw_args.len() == 1 && (raw_args[0] == "--version" || raw_args[0] == "-V") {
         return write_stdout_line("pdxh $VERSION (Blood 0.0.25)\n")
+    }
+    if raw_args.len() == 1 && (raw_args[0] == "--help" || raw_args[0] == "-h") {
+        let h = cli_usage()
+        return write_stdout_line(if h.ends_with("\n") { h } else { "$h\n" })
     }
     let want_json = for a in raw_args { if a == "--json" { break true } } else { false }
     let parsed_res = try parse_cli_opts(raw_args)
@@ -537,7 +587,7 @@ priv fn run_cli(raw_args: Vec<str>) -> i32
                             let pv = raw.context.metrics.verifier.clone()
                             raw.context.metrics = engine.Metrics { verifier: move pv }
                             let write = ledger.snapshot_write_meta(raw, estimate(raw.context).to_i64())
-                            sql.tx_write(|mut tx: sql.Tx| -> () { let _ = tx.exec(write)? })?
+                            sql.tx_write({ mut tx => let _ = tx.exec(write)? })?
                             ledger.remember_model(Model { id: override_model.clone(), port: saved.port })?
                             saved.model = override_model
                             let pv2 = saved.context.metrics.verifier.clone()

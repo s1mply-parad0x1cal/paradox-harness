@@ -18,6 +18,18 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify version pins and provenance self-test
+        run: ./scripts/check-pins-and-provenance.sh --pins --self-test
+
+      - name: Verify Hybrid AI-only commit provenance on pull requests
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: ./scripts/check-pins-and-provenance.sh --provenance --base "$PR_BASE_SHA" --head "$PR_HEAD_SHA"
 
       - name: Install native toolchain prerequisites
         run: |
@@ -68,10 +80,12 @@ jobs:
 
       - name: Smoke-test release packaging and installer
         run: |
-          ./scripts/package-release.sh --version ci-smoke
+          ./scripts/package-release.sh --skip-checks --version ci-smoke
           ./scripts/install.sh --from-dist dist --prefix /tmp/pdxh-ci/bin
           /tmp/pdxh-ci/bin/pdxh --version
           /tmp/pdxh-ci/bin/pdxh doctor
+          test -f /tmp/pdxh-ci/share/pdxh/docs/architecture.md
+          test -f /tmp/pdxh-ci/share/pdxh/docs/reference.md
           test -f /tmp/pdxh-ci/share/pdxh/templates/prompts/review.md
           test -f /tmp/pdxh-ci/share/pdxh/templates/prompts/commit-msg.md
           test -f /tmp/pdxh-ci/share/pdxh/templates/prompts/audit.md

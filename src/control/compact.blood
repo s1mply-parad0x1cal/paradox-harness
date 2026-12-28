@@ -99,6 +99,7 @@ priv fn select_changes(options: Vec<PruneCandidate>, goal: u64) -> Vec<Omission>
     move result
 }
 
+/// Plans a non-destructive, BLAKE3-checksummed Zone 1 `Reduction` replacing closed-turn `status == 0` non-protected tool outputs with compact markers.
 pub fn plan_reduction(run: Run, mode: str, id: str) -> Option<Reduction>
     needs { sql.Db } fails { sql.Error } {
     let messages = projected(run.context)
@@ -126,6 +127,7 @@ pub fn plan_reduction(run: Run, mode: str, id: str) -> Option<Reduction>
         checksum: projection_digest(messages, messages.len()), omitted: move items })
 }
 
+/// Applies an `"auto"` Zone 1 reduction when context pressure reaches `budget.auto`, reverting if the token estimate does not strictly decrease.
 pub fn auto_compact(mut run: Run) -> bool needs { sql.Db } fails { sql.Error } {
     let prior = estimate(run.context)
     if pressure(run.context, prior) < run.context.budget.auto { return false }

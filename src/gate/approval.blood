@@ -9,6 +9,7 @@ pub struct Request {
     pub preview: str = "", pub workspace: str = "", pub nonce: str = "",
 }
 
+/// Capability boundary for interactive TTY, Unix socket, or headless fail-closed tool approval prompts.
 pub service ApprovalGate {
     fn ask(request: Request) -> Reply;
 }
@@ -34,6 +35,7 @@ pub layer TuiApprovalGate: ApprovalGate needs { std.sys.Stdio } {
 // Strip only the trailing ` timeout_ms=<digits>` metadata appended by execute.blood
 // right before ` background=(true|false)` so raising/lowering a timeout reuses an
 // AllowScope grant without ever stripping command payload text.
+/// Canonicalizes `shell_exec` scope keys by stripping only trailing `timeout_ms=<digits>` metadata while preserving exact command payloads.
 pub fn normalize_scope_key(scope: str) -> str {
     if !scope.starts_with("shell_exec ") { return scope.clone() }
     let bg = if scope.ends_with(" background=false") { " background=false" }
@@ -54,6 +56,7 @@ pub fn normalize_scope_key(scope: str) -> str {
 }
 
 // Scope grants bind the exact rendered proposal, including its pre/post stamps.
+/// Enforces `classify` and `ApprovalGate.ask` before tool execution, caching BLAKE3-bound `(normalized_scope, preview)` grants only on non-destructive `AllowScope`.
 pub fn pre_execute(tier: Tier, action: Action, request: Request, mut scopes: Vec<str>) -> Outcome needs { ApprovalGate } {
     let d = classify(tier, action)
     if d != .Ask || action == .Outside { return resolve(action, d, .Reject) }

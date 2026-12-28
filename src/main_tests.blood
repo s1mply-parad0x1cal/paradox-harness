@@ -28,3 +28,26 @@ test "cli --version and -V report pdxh VERSION and Blood 0.0.25" {
         }
     }
 }
+
+test "cli --help, -h, and --plain /help print usage without network access" {
+    provide { std.sys.Host } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        for flag in ["--help", "-h"] {
+            let cmd = std.sys.command(bin)
+            cmd.args = [flag.clone()]
+            let out = std.sys.run_bytes(cmd, 8192)?
+            assert out.status == .Code(0)
+            let txt = std.text.from_utf8_slice(out.stdout)?
+            assert txt.contains("Usage: pdxh") && txt.contains("doctor") && txt.contains("--plain") && txt.contains("--help")
+        }
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let sh = std.sys.command("/bin/sh")
+        sh.cwd = tmp.path()
+        sh.args = ["-c", "printf '/help\\n/quit\\n' | \"$$1\" --plain chat offline", "--", bin]
+        let plain_out = std.sys.run_bytes(sh, 8192)?
+        assert plain_out.status == .Code(0)
+        let plain_txt = std.text.from_utf8_slice(plain_out.stdout)?
+        assert plain_txt.contains("/help") && plain_txt.contains("/undo") && plain_txt.contains("/trust") && plain_txt.contains("!<cmd>")
+    }
+}

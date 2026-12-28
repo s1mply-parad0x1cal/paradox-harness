@@ -28,6 +28,7 @@ pub fn schemas() -> str {
 
 @derive(std.Json)
 pub struct Skill { pub name: str, pub summary: str, pub path: str, pub digest: Option<str> = .None }
+/// Three-zone prompt state keeping Zone 0 (`prefix`, `tools`) frozen per session and appending dynamic turns, skills, and reductions in Zone 1.
 @derive(std.Json)
 pub struct Context {
     pub budget: ContextBudget = ContextBudget {}, pub metrics: engine.Metrics = engine.Metrics {},
@@ -64,6 +65,7 @@ pub fn skill(text: str, path: str) -> Option<Skill> {
     .Some(Skill { name: move name, summary: move summary, path: path.clone(), digest: .Some(ledger.digest(std.bytes.of_str(text))) })
 }
 
+/// Builds the immutable Zone 0 prefix once at session start from `RUNTIME`, scrubbed startup docs (`MEMORY.md` capped at 150 lines), sorted skill summaries, and tool schemas.
 pub fn freeze() -> Context needs { std.sys.Fs } {
     let fs = overlay()
     let c = Context { prefix: RUNTIME, tools: schemas() }
@@ -102,6 +104,7 @@ pub fn freeze() -> Context needs { std.sys.Fs } {
     move c
 }
 
+/// Reads a pinned `skills/<name>/SKILL.md` body into Zone 1, failing closed with `Problem.Stale` if bytes drifted from the frozen Zone 0 digest.
 pub fn load_skill(c: Context, fs: OverlayFs, name: str) -> str needs { std.sys.Fs }
     fails { Problem, std.sys.IoError, std.Malformed } {
     for info in c.skills {
