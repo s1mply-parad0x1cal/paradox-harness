@@ -84,12 +84,15 @@ test "AllowScope normalizes timeout_ms out of shell_exec key while preserving co
     let k2 = normalize_scope_key("shell_exec blood check timeout_ms=60000 background=false")
     let k3 = normalize_scope_key("shell_exec blood build timeout_ms=30000 background=false")
     let k4 = normalize_scope_key("shell_exec blood check timeout_ms=30000 background=true")
-    assert k1 == k2 && k1 != k3 && k1 != k4
+    let k5 = normalize_scope_key("shell_exec env timeout_ms=1 ./check timeout_ms=30000 background=false")
+    let k6 = normalize_scope_key("shell_exec env timeout_ms=2 ./check timeout_ms=30000 background=false")
+    let k7 = normalize_scope_key("shell_exec env timeout_ms=1 ./check timeout_ms=90000 background=false")
+    assert k1 == k2 && k1 != k3 && k1 != k4 && k5 != k6 && k5 == k7
     provide { std.sys.Stdio.Capture, TuiApprovalGate } {
         let scopes: Vec<str> = []
         std.sys.Stdio.Capture.feed_text("scope\n")
-        assert pre_execute(.Tier2_WorkspaceWrite, .Shell, Request { session: "s", turn: 1, call_id: "1", scope: "shell_exec blood check timeout_ms=30000 background=false" }, mut scopes) == .Commit
-        assert pre_execute(.Tier2_WorkspaceWrite, .Shell, Request { session: "s", turn: 1, call_id: "2", scope: "shell_exec blood check timeout_ms=90000 background=false" }, mut scopes) == .Commit
-        assert pre_execute(.Tier2_WorkspaceWrite, .Shell, Request { session: "s", turn: 1, call_id: "3", scope: "shell_exec blood lint timeout_ms=30000 background=false" }, mut scopes) == .Rejected
+        assert pre_execute(.Tier2_WorkspaceWrite, .Shell, Request { session: "s", turn: 1, call_id: "1", scope: "shell_exec env timeout_ms=1 ./check timeout_ms=30000 background=false" }, mut scopes) == .Commit
+        assert pre_execute(.Tier2_WorkspaceWrite, .Shell, Request { session: "s", turn: 1, call_id: "2", scope: "shell_exec env timeout_ms=1 ./check timeout_ms=90000 background=false" }, mut scopes) == .Commit
+        assert pre_execute(.Tier2_WorkspaceWrite, .Shell, Request { session: "s", turn: 1, call_id: "3", scope: "shell_exec env timeout_ms=2 ./check timeout_ms=30000 background=false" }, mut scopes) == .Rejected
     }
 }

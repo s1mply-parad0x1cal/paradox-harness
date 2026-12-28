@@ -55,7 +55,17 @@ priv fn scan(fs: OverlayFs, dir: str, mut ignore: walk.Ignore,
     let prefix = if dir == "" { "" } else { "$dir/" }
     let rules = read(fs, "${prefix}.gitignore") ?? ""
     if !rules.is_empty() { ignore.add(dir, rules) }
-    let entries = std.sys.Fs.list(if dir == "" { "." } else { dir })?
+    let target = if dir == "" { "." } else { dir }
+    let entries: Vec<std.sys.DirEntry> = []
+    if (try std.sys.Fs.list(target)) is .Ok(disk_entries) {
+        entries.append_cloned(disk_entries)
+    }
+    if (try fs.files.list(target)) is .Ok(ovl_entries) {
+        for oe in ovl_entries {
+            let dup = for existing in entries { if existing.name == oe.name { break true } } else { false }
+            if !dup { entries.push(oe.clone()) }
+        }
+    }
     for e in entries {
         if budget == 0 { truncated = true; break }
         budget -= 1
@@ -98,16 +108,23 @@ priv fn scoped_paths(fs: OverlayFs, raw_path: str, mut truncated: bool) -> Vec<s
     let paths: Vec<str> = []
     if !target.is_empty() {
         if !relative(target) { fail .Outside }
-        if fs.files.exists(target)? {
-            if !terminal.has_term_hazard(target) { paths.push(target) }
-            return move paths
+        let ovl_dir = false
+        if (try fs.files.stat(target)) is .Ok(ometa) {
+            if ometa.kind == .File {
+                if !terminal.has_term_hazard(target) { paths.push(target) }
+                return move paths
+            }
+            if ometa.kind != .Dir { fail .Outside }
+            ovl_dir = true
         }
-        let meta = std.sys.Fs.lstat(target)?
-        if meta.kind == .File {
-            if !terminal.has_term_hazard(target) { paths.push(target) }
-            return move paths
+        if !ovl_dir {
+            let meta = std.sys.Fs.lstat(target)?
+            if meta.kind == .File {
+                if !terminal.has_term_hazard(target) { paths.push(target) }
+                return move paths
+            }
+            if meta.kind != .Dir { fail .Outside }
         }
-        if meta.kind != .Dir { fail .Outside }
     }
     let ignore = walk.Ignore.empty()
     load_ancestor_ignores(fs, target, mut ignore)

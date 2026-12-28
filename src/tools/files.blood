@@ -171,7 +171,7 @@ pub fn patch(text: str, edit: Call) -> str fails { Problem } {
     let edited: Vec<str> = []
     for i in 0..rows.len() {
         if i == at {
-            if !(had_trailing_nl && norm_rep.is_empty()) {
+            if !(had_trailing_nl && replacement.is_empty()) {
                 edited.push(norm_rep.clone())
             }
         }
