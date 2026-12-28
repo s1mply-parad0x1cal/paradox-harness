@@ -37,3 +37,22 @@ test "zone zero remains byte identical for ten turns with dynamic skills and nes
         }
     }
 }
+
+test "freeze sorts skills deterministically regardless of creation order" {
+    let first = provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("skills/zeta")?
+        std.sys.write_text("skills/zeta/SKILL.md", "---\nname: zeta\ndescription: token budgeting\ntriggers: [zeta]\n---\nZ")?
+        std.sys.Fs.make_dir_all("skills/alpha")?
+        std.sys.write_text("skills/alpha/SKILL.md", "---\nname: alpha\ndescription: secret hygiene\ntriggers: [alpha]\n---\nA")?
+        freeze()
+    }
+    let second = provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("skills/alpha")?
+        std.sys.write_text("skills/alpha/SKILL.md", "---\nname: alpha\ndescription: secret hygiene\ntriggers: [alpha]\n---\nA")?
+        std.sys.Fs.make_dir_all("skills/zeta")?
+        std.sys.write_text("skills/zeta/SKILL.md", "---\nname: zeta\ndescription: token budgeting\ntriggers: [zeta]\n---\nZ")?
+        freeze()
+    }
+    assert first.skills.len() == 2 && first.skills[0].name == "alpha" && first.skills[1].name == "zeta"
+    assert first.prefix == second.prefix && zone0_hash(first) == zone0_hash(second)
+}

@@ -170,6 +170,16 @@ priv fn handle_plain_command(mut run: Run, mut active: Model, input: str) -> boo
         std.sys.Stdio.write_out("${format_prompts_list(list)}\n")?
         return true
     }
+    if cmd == "/think" {
+        if arg.is_empty() {
+            std.sys.Stdio.write_out("Thinking ${run.context.thinking}\n")?
+            return true
+        }
+        let .Some(norm) = normalize_thinking_mode(arg) else { fail .Invalid }
+        run.context.thinking = norm.clone()
+        std.sys.Stdio.write_out("Thinking $norm\n")?
+        return true
+    }
     false
 }
 

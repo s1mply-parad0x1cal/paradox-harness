@@ -45,7 +45,7 @@ impl verify.Model<WindowState, u8> for WindowModel {
         if s.reduced && (!s.complete || s.protected || s.status != 0) {
             broken.push(verify.FailureId.invariant("retention", .Custom("protected evidence lost")))
         }
-        if s.checked && s.output != 0 && (s.output < 64 || s.output > 1024 || s.used+s.output+256 > 3891) {
+        if s.checked && s.output != 0 && (s.output < 64 || s.output > 4096 || s.used+s.output+256 > 3891) {
             broken.push(verify.FailureId.invariant("capacity", .Custom("reserve lost")))
         }
     }

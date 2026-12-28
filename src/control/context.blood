@@ -83,9 +83,14 @@ pub fn freeze() -> Context needs { std.sys.Fs } {
     if (try std.sys.Fs.lstat("skills")) is .Ok(meta) {
         if meta.kind != .Dir { return move c }
         let folders: Vec<std.sys.DirEntry> = std.sys.Fs.list("skills") ?? []
+        let names: Vec<str> = []
         for e in folders {
-            if e.kind != .Dir || c.skills.len() >= 64 { continue }
-            let path = "skills/${e.name}/SKILL.md"
+            if e.kind == .Dir { names.push(e.name.clone()) }
+        }
+        names.sort()
+        for name in names {
+            if c.skills.len() >= 64 { break }
+            let path = "skills/$name/SKILL.md"
             if skill(read(fs, path) ?? "", path) is .Some(info) {
                 if c.prefix.len()+info.summary.len() > 65536 || scrub(info.summary).trim() != info.summary { continue }
                 c.prefix.push("\n${info.summary}\n")

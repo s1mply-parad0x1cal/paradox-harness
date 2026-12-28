@@ -17,6 +17,7 @@ pub struct Run {
     pub interactive: bool = false, pub dry: bool = false, pub scopes: Vec<str> = [], pub smoke: bool = false, pub phase: u8 = 0,
     pub config: EffectiveConfig = EffectiveConfig {},
     pub max_turns: u64 = 12, pub event_turn: i64 = 0,
+    pub emit_ctx_footer: bool = true,
     pub gate_denied: bool = false, pub verifier_ran: bool = false, pub verifier_hold: bool = false,
     pub fs: OverlayFs, pub context: Context,
 }
@@ -268,12 +269,16 @@ pub fn execute_ev(mut run: Run, call: Call) -> gate.ToolReceipt
         attach(mut run.context, run.fs, call.path)
     } else { "" }
     let spill = run.tier != .Tier1_ReadOnly && !(call.tool == "fs_read" && scratch(call.path))
+    let est = estimate(run.context)
+    let show_ctx = run.emit_ctx_footer && pressure(run.context, est) >= 50
+    let ctx_est = if show_ctx { est } else { 0 }
+    let ctx_lim = if show_ctx { run.context.limit } else { 0 }
     let already_scrubbed = (r.status == 0 || r.status == 100) &&
         (call.tool == "fs_read" || call.tool == "code_search" || call.tool == "fs_edit" || call.tool == "fs_write")
     if already_scrubbed {
-        post_execute_clean(mut r, result, true, estimate(run.context), run.context.limit, spill, rules)?
+        post_execute_clean(mut r, result, true, ctx_est, ctx_lim, spill, rules)?
     } else {
-        post_execute(mut r, result, estimate(run.context), run.context.limit, spill, rules)?
+        post_execute(mut r, result, ctx_est, ctx_lim, spill, rules)?
     }
     if r.status == 100 && (call.tool == "fs_write" || call.tool == "fs_edit") {
         // Preflight and journal creation can both fail before the WAL takes

@@ -193,6 +193,16 @@ priv fn parse_cli_opts(raw_args: Vec<str>) -> CliOpts fails { ConfigError } {
                 raw_args[i - 1].clone()
             } else { i += 1; a[16..a.len()].clone() }
             opts.cli_cfg.cache_max_mib = .Some(parse_cli_u64("--cache-max-mib", val, 1, 1048576)?)
+        } else if a == "--think" || a.starts_with("--think=") {
+            let val = if a == "--think" {
+                if i + 1 >= raw_args.len() { fail ConfigError { detail: "CLI --think requires off|on|auto|default|verifier" } }
+                i += 2
+                raw_args[i - 1].clone()
+            } else { i += 1; a[8..a.len()].clone() }
+            let .Some(norm) = normalize_thinking_mode(val) else {
+                fail ConfigError { detail: "CLI --think must be off, on, auto, default, or verifier" }
+            }
+            opts.cli_cfg.thinking = .Some(move norm)
         } else if a == "--context-cap" || a.starts_with("--context-cap=") {
             let val = if a == "--context-cap" {
                 if i + 1 >= raw_args.len() { fail ConfigError { detail: "CLI --context-cap requires integer in 2048..262144" } }
