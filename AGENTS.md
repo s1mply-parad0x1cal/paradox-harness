@@ -42,6 +42,11 @@ Use a two-speed verification loop to avoid redundant full native rebuilds during
 Check `executed`, `passed`, `failed`, `skipped`, and `refused` counts (require `failed=0 skipped=0
 refused=0`) and `0` lint findings before advancing or handing off.
 
+- **Mandatory Pre-Push Local CI Gate:** Always validate against local CI **before every `git push`
+  or PR update**—never push to remote GitHub Actions as the first validation pass. Run:
+  - `./scripts/ci_local.sh --docker` (mandatory before push/PR/release when Docker is available: exact Ubuntu 24.04 `paradox-ci-noble:host` Clang 18 / lld / glibc 2.39 parity, `151/151` tests, lint, ELF check, and `package-release.sh` + `install.sh` + `pdxh doctor` smoke without dirtying the checkout)
+  - `./scripts/ci_local.sh` (fast native equivalent when Docker is unavailable or during inner-loop checks)
+
 ## Module Map
 
 - `src/core/` — Session loop, SQLite WAL ledger, transcript persistence, `/undo`, and `/rewind`.
