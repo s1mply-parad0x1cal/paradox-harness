@@ -112,21 +112,59 @@ data: [DONE]
 }
 
 test "light turn start avoids rewriting snapshot until turn end and recovers cleanly if interrupted" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
         ledger.init()?
         let run = saved_run("light")
+        run.prompts.push(0)
+        sync_token_cache(mut run.context)
         let target = Model { id: "local", port: 8123 }
         ledger.checkpoint(run, target, true)?
         let before_snap = sql.scalar<str>("SELECT snapshot FROM chat_sessions WHERE session='light'", [])?
         ledger.begin_turn_light("light", 2)?
         let mid_snap = sql.scalar<str>("SELECT snapshot FROM chat_sessions WHERE session='light'", [])?
         assert mid_snap == before_snap
+        // Simulate crash after begin_turn_light(2) and resume into turn 3 without PK collision.
         let recovered = ledger.restore("light")?
-        assert recovered.interrupted && recovered.turn == 1
-        run.turn = 2
-        run.interrupted = false
-        ledger.checkpoint(run, target, false)?
+        assert recovered.interrupted && recovered.turn == 2 && recovered.prompts.len() == 2
+        let resumed = Run {
+            session: recovered.session.clone(), turn: recovered.turn, title: recovered.title.clone(),
+            prompts: recovered.prompts.clone(), fs: overlay(), context: recovered.context.clone(),
+            interrupted: true,
+        }
+        resumed.turn += 1
+        resumed.prompts.push(resumed.context.messages.len())
+        resumed.context.messages.push(message("user", "next prompt after crash"))
+        sync_token_cache(mut resumed.context)
+        ledger.begin_turn_light(resumed.session, resumed.turn)?
+        resumed.interrupted = false
+        ledger.checkpoint(resumed, target, false)?
         let final_snap = ledger.restore("light")?
-        assert !final_snap.interrupted && final_snap.turn == 2
+        assert !final_snap.interrupted && final_snap.turn == 3 && final_snap.prompts.len() == 3
+
+        // Verify /rewind invalidates cached msg_tokens and keeps estimate accurate.
+        let w = execute(mut resumed, Call { id: "rw1", tool: "fs_write", path: "f.txt", content: "v1\n" })?
+        assert w.status == 0
+        resumed.context.messages.push(message("assistant", "long response text for turn 3"))
+        sync_token_cache(mut resumed.context)
+        ledger.checkpoint(resumed, target, false)?
+        let child_id = rewind_session(mut resumed, target, 1, "reset")?
+        let child = ledger.restore(child_id)?
+        assert child.context.msg_tokens.len() == child.context.messages.len()
+        let cached_est = estimate(child.context)
+        child.context.msg_tokens.clear()
+        assert cached_est == estimate(child.context)
+    }
+}
+
+test "secret-like filenames are scrubbed in code_search and fs_write/fs_edit diff headers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
+        ledger.init()?
+        ledger.begin("secpath", 1)?
+        let run = Run { session: "secpath", turn: 1, fs: overlay(), context: freeze() }
+        let fname = "api_key=supersecret.txt"
+        let w = execute(mut run, Call { id: "w1", tool: "fs_write", path: fname, content: "hello world\n" })?
+        assert w.status == 0 && !w.output.contains("supersecret") && w.output.contains("[redacted]")
+        let s = execute(mut run, Call { id: "s1", tool: "code_search", pattern: "hello" })?
+        assert s.status == 0 && !s.output.contains("supersecret") && s.output.contains("[redacted]:1:hello world")
     }
 }

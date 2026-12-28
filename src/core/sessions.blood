@@ -185,7 +185,10 @@ pub fn verified(session: str) -> pdxh.ChatSnapshot
         (saved.turn != max_turn && !light_interrupted) {
         fail pdxh.Problem.Invalid
     }
-    if light_interrupted { saved.interrupted = true }
+    if light_interrupted {
+        saved.interrupted = true
+        saved.turn = max_turn
+    }
     let previous = 0u64
     for cut in saved.context.reductions {
         if cut.turn <= 0 || cut.turn > saved.turn { fail pdxh.Problem.Invalid }
@@ -200,6 +203,13 @@ pub fn verified(session: str) -> pdxh.ChatSnapshot
     for index in saved.prompts {
         if index < previous || index >= saved.context.messages.len() { fail pdxh.Problem.Invalid }
         previous = index+1
+    }
+    if saved.interrupted && saved.prompts.len() < saved.turn.to_u64() {
+        while saved.prompts.len() < saved.turn.to_u64() {
+            saved.prompts.push(saved.context.messages.len())
+            saved.context.messages.push(pdxh.message("user", "Turn ${saved.prompts.len()} was interrupted before completion."))
+        }
+        pdxh.sync_token_cache(mut saved.context)
     }
     move saved
 }
@@ -239,6 +249,13 @@ pub fn restore(session: str) -> pdxh.ChatSnapshot
     }
     if saved.staged {
         saved.context.messages.push(pdxh.message("user", "Unflushed dry-run files were discarded. Read the workspace again before editing."))
+    }
+    if saved.interrupted && saved.prompts.len() < saved.turn.to_u64() {
+        while saved.prompts.len() < saved.turn.to_u64() {
+            saved.prompts.push(saved.context.messages.len())
+            saved.context.messages.push(pdxh.message("user", "Turn ${saved.prompts.len()} was interrupted before completion."))
+        }
+        pdxh.sync_token_cache(mut saved.context)
     }
     move saved
 }

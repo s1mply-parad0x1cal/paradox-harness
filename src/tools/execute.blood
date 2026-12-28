@@ -172,7 +172,8 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
     let after = if edit { patch(before, call)? }
         else { call.content.clone() }
     if after.len() > 1048576 { fail .TooLarge }
-    let delta = diff.format_unified(scrub(before), scrub(after), call.path, call.path, 3).to_str()?
+    let safe_path = strip_trailing_nl(scrub(call.path))
+    let delta = diff.format_unified(scrub(before), scrub(after), safe_path, safe_path, 3).to_str()?
     if run.tier != .Tier0_PureSim {
         if !run.dry { review_file(mut run, r, call.tool, before, after, exists)? }
         let img = ledger.Image { path: call.path.clone(), existed: exists,

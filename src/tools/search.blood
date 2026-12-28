@@ -42,6 +42,7 @@ pub fn code_search(fs: OverlayFs, pattern: str) -> str needs { std.sys.Fs }
     for path in workspace_paths(fs)? {
         let text: Option<str> = try read(fs, path)
         if text is .Some(body) {
+            let safe_path = strip_trailing_nl(scrub(path))
             let n = 0u64
             let pem = false
             for line in body.lines() {
@@ -52,10 +53,10 @@ pub fn code_search(fs: OverlayFs, pattern: str) -> str needs { std.sys.Fs }
                     pem = true
                 }
                 if pem {
-                    if matcher.is_match_bytes_at("[redacted]", 0) { result.push("$path:$n:[redacted]\n") }
+                    if matcher.is_match_bytes_at("[redacted]", 0) { result.push("$safe_path:$n:[redacted]\n") }
                 } else if matcher.is_match_bytes_at(line, 0) {
                     let clean = strip_trailing_nl(scrub(line))
-                    if matcher.is_match_bytes_at(clean, 0) { result.push("$path:$n:$clean\n") }
+                    if matcher.is_match_bytes_at(clean, 0) { result.push("$safe_path:$n:$clean\n") }
                 }
                 if has_dashes && lower_dash.contains("-----end") && lower_dash.contains("private key") {
                     pem = false

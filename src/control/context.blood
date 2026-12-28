@@ -120,9 +120,10 @@ pub fn attach(mut c: Context, fs: OverlayFs, path: str) -> str needs { std.sys.F
         if c.seen.contains(file) { continue }
         let body = read(fs, file) ?? ""
         if !body.is_empty() {
-            let rule = "\n[$file]\n${scrub(body)}"
+            let safe_file = strip_trailing_nl(scrub(file))
+            let rule = "\n[$safe_file]\n${scrub(body)}"
             if result.len()+rule.len() > 4096 {
-                if result.len()+file.len() < 4000 { result.push("\n[Read $file separately]\n") }
+                if result.len()+safe_file.len() < 4000 { result.push("\n[Read $safe_file separately]\n") }
                 continue
             }
             result.push(rule)
