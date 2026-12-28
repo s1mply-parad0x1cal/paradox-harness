@@ -217,9 +217,12 @@ test "fs_edit reports current stamp on stale, matching lines on ambiguous, and a
         let bg = execute(mut run, Call { tool: "shell_exec", id: "s1", command: "true", timeout_ms: 1000, background: true })?
         assert bg.status != 0
         // Dry-run / Tier-0 overlay directories must traverse instead of being treated as a single file.
+        std.sys.Fs.make_dir_all("ovdir")?
+        std.sys.write_text("ovdir/disk.blood", "fn disk_hit()\n")?
         run.dry = true
-        let _ = execute(mut run, Call { tool: "fs_write", id: "ov1", path: "ovdir/staged.blood", content: "fn staged_hit()\n" })?
-        let ov_search = execute(mut run, Call { tool: "code_search", id: "ov2", pattern: "staged_hit", path: "ovdir" })?
-        assert ov_search.status == 0 && ov_search.output.contains("ovdir/staged.blood:1:fn staged_hit()")
+        let stw = execute(mut run, Call { tool: "fs_write", id: "ov1", path: "ovdir/staged.blood", content: "fn staged_hit()\n" })?
+        assert stw.status == 100
+        let ov_search = execute(mut run, Call { tool: "code_search", id: "ov2", pattern: "_hit", path: "ovdir" })?
+        assert ov_search.status == 0 && ov_search.output.contains("ovdir/staged.blood:1:fn staged_hit()") && ov_search.output.contains("ovdir/disk.blood:1:fn disk_hit()")
     }
 }
