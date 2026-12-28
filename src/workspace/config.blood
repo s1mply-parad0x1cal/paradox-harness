@@ -133,6 +133,7 @@ pub fn trust_ledger_path() -> Option<str> needs { std.sys.Env } {
     .Some("$dir/trust.toml")
 }
 
+/// Parses up to 64 KiB of TOML into a `ConfigLayer`, failing closed on unknown keys, out-of-range ports/quotas, or disallowed overrides.
 pub fn parse_config_toml(path: str, text: str) -> ConfigLayer fails { ConfigError } {
     if text.len() > 65536 { fail cfg_err("$path: config file exceeds 64 KiB limit") }
     let doc = try { toml.parse(text)? } catch {
@@ -246,7 +247,7 @@ pub fn env_config_layer() -> (ConfigLayer, bool) needs { std.sys.Env } fails { C
     if std.sys.Env.var("PDXH_BUILD_CACHE") is .Some(raw) {
         if raw == "on" || raw == "true" { layer.build_cache = .Some(true) }
         else if raw == "off" || raw == "false" { layer.build_cache = .Some(false) }
-        else { fail cfg_err("env PDXH_BUILD_CACHE: must be on or off") }
+        else { fail cfg_err("env PDXH_BUILD_CACHE: must be on, off, true, or false") }
     }
     if std.sys.Env.var("PDXH_CACHE_MAX_MIB") is .Some(raw) {
         layer.cache_max_mib = .Some(parse_u64_strict("PDXH_CACHE_MAX_MIB", raw, 1, 1048576)?)
@@ -287,31 +288,31 @@ pub fn merge_config(xdg: ConfigLayer, repo: ConfigLayer, env: ConfigLayer, cli: 
     }
 }
 
-pub fn effective_sandbox_config(cfg: EffectiveConfig) -> SandboxConfig {
+pub fn effective_sandbox_config(config: EffectiveConfig) -> SandboxConfig {
     SandboxConfig {
-        fs: cfg.sandbox_fs.clone(),
-        profile: cfg.sandbox_profile.clone(),
-        cache: cfg.build_cache,
-        max_mib: cfg.cache_max_mib,
-        mask_toolchain: cfg.mask_toolchain,
+        fs: config.sandbox_fs.clone(),
+        profile: config.sandbox_profile.clone(),
+        cache: config.build_cache,
+        max_mib: config.cache_max_mib,
+        mask_toolchain: config.mask_toolchain,
     }
 }
 
-pub fn effective_sandbox_badge(cfg: EffectiveConfig) -> str {
-    let short = if cfg.sandbox_fs == "memfd" { "memfd" } else { "ovl" }
-    "$short:${cfg.sandbox_profile}"
+pub fn effective_sandbox_badge(config: EffectiveConfig) -> str {
+    let short = if config.sandbox_fs == "memfd" { "memfd" } else { "ovl" }
+    "$short:${config.sandbox_profile}"
 }
 
-pub fn effective_verifier_config(cfg: EffectiveConfig, primary_port: u16, primary_model: str) -> VerifierConfig {
-    let port = if cfg.verifier_port_set { cfg.verifier_port } else { primary_port }
-    let model = if cfg.verifier_model_set { cfg.verifier_model.clone() } else { primary_model.clone() }
-    VerifierConfig { port, model: move model, custom_port: cfg.verifier_port_set, custom_model: cfg.verifier_model_set }
+pub fn effective_verifier_config(config: EffectiveConfig, primary_port: u16, primary_model: str) -> VerifierConfig {
+    let port = if config.verifier_port_set { config.verifier_port } else { primary_port }
+    let model = if config.verifier_model_set { config.verifier_model.clone() } else { primary_model.clone() }
+    VerifierConfig { port, model: move model, custom_port: config.verifier_port_set, custom_model: config.verifier_model_set }
 }
 
-pub fn configure_budget_with(mut c: Context, cfg: EffectiveConfig) needs { std.sys.Env } fails { Problem } {
-    if cfg.thinking_set { c.thinking = cfg.thinking.clone() }
-    if cfg.context_cap > 0 { c.budget.requested = cfg.context_cap }
-    let cap_opt: Option<str> = if cfg.context_cap > 0 { .Some("${cfg.context_cap}") } else { .None }
+pub fn configure_budget_with(mut c: Context, config: EffectiveConfig) needs { std.sys.Env } fails { Problem } {
+    if config.thinking_set { c.thinking = config.thinking.clone() }
+    if config.context_cap > 0 { c.budget.requested = config.context_cap }
+    let cap_opt: Option<str> = if config.context_cap > 0 { .Some("${config.context_cap}") } else { .None }
     c.budget = settings(c.budget, cap_opt, std.sys.Env.var("PDXH_MAX_TOKENS"),
         std.sys.Env.var("PDXH_CONTEXT_PRESSURE"))?
     c.limit = effective_limit(c.budget)
@@ -472,6 +473,7 @@ pub fn canonical_workspace(base: str) -> str needs { std.os.Libc } fails { std.s
     host_resolve(base)?
 }
 
+/// Computes the canonical workspace `realpath` and combined BLAKE3 manifest digest across repo config and `.pdxh/prompts/*.md` against `trust.toml`.
 pub fn inspect_workspace_trust(base: str) -> TrustInspection
     needs { std.sys.Env, std.os.Libc, std.sys.Random } fails { ConfigError, std.sys.IoError, std.Malformed } {
     let workspace = canonical_workspace(base)?
@@ -494,6 +496,7 @@ pub fn inspect_workspace_trust(base: str) -> TrustInspection
     }
 }
 
+/// Validates repo config/prompts without following symlinks and atomically records the workspace BLAKE3 digest in `0600` `trust.toml`.
 pub fn approve_workspace_trust(base: str) -> TrustInspection
     needs { std.sys.Env, std.sys.Random, std.os.Libc, SandboxSys }
     fails { ConfigError, std.sys.IoError, std.Malformed } {
@@ -530,6 +533,7 @@ pub fn revoke_workspace_trust(base: str) -> bool
     removed
 }
 
+/// Merges `CLI > env > trusted repo > XDG > defaults`, ignoring untrusted or modified repo config/prompts with an explicit `config_notice`.
 pub fn load_effective_config(base: str, cli: ConfigLayer) -> EffectiveConfig
     needs { std.sys.Env, std.os.Libc, std.sys.Random } fails { ConfigError, std.sys.IoError, std.Malformed } {
     let xdg_layer = ConfigLayer {}

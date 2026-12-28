@@ -40,15 +40,34 @@ jobs:
             sudo sysctl -w kernel.unprivileged_userns_clone=1
           fi
 
+      - name: Cache Blood toolchain and package store
+        uses: actions/cache@v4
+        id: blood-cache
+        with:
+          path: |
+            .toolchain
+            ${{ runner.temp }}/blood/v1/pkgs
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('scripts/bootstrap-toolchain.sh', 'package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
+
       - name: Bootstrap pinned Blood toolchain
         run: |
-          ./scripts/bootstrap-toolchain.sh --version "${BLOOD_VERSION}"
+          VER_OUT="$(NO_COLOR=1 .toolchain/blood --version 2>/dev/null || true)"
+          if [ ! -x ".toolchain/blood" ] || { [ "$VER_OUT" != "blood ${BLOOD_VERSION}" ] && [[ "$VER_OUT" != "blood ${BLOOD_VERSION} "* ]]; }; then
+            ./scripts/bootstrap-toolchain.sh --version "${BLOOD_VERSION}"
+          fi
           echo "$PWD/.toolchain" >> "$GITHUB_PATH"
           echo "BLOOD_CC=$(command -v clang)" >> "$GITHUB_ENV"
           echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood" >> "$GITHUB_ENV"
 
+      - name: Verify toolchain and version pins
+        run: ./scripts/check-pins-and-provenance.sh --pins
+
       - name: Fetch Blood dependencies
-        run: blood pkg fetch
+        run: |
+          blood pkg fetch
+          blood pkg fetch --offline
 
       - name: Build, verify, and package release archive
         run: ./scripts/package-release.sh --version "${GITHUB_REF_NAME}"
@@ -58,6 +77,8 @@ jobs:
           ./scripts/install.sh --from-dist dist --version "${GITHUB_REF_NAME}" --prefix /tmp/pdxh-rel/bin
           /tmp/pdxh-rel/bin/pdxh --version
           /tmp/pdxh-rel/bin/pdxh doctor
+          test -f /tmp/pdxh-rel/share/pdxh/docs/architecture.md
+          test -f /tmp/pdxh-rel/share/pdxh/docs/reference.md
           rm -rf /tmp/pdxh-rel
 
       - name: Publish GitHub Release assets

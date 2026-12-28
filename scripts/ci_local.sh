@@ -13,14 +13,14 @@ usage() {
 Usage: scripts/ci_local.sh [OPTIONS]
 
 Run the exact .github/workflows/ci.yml verification sequence locally:
-  1. Verify pinned Blood toolchain (from package.blood)
+  1. Verify pinned Blood toolchain and pdxh version pins + provenance self-test
   2. blood pkg fetch --offline (falling back to online fetch if empty)
   3. BLOOD_CPU=generic blood check
   4. BLOOD_CPU=generic blood build -o ./pdxh
   5. blood test --engine native
   6. blood lint src tests
   7. Dynamic linkage audit (libc.so.6 + libm.so.6 only)
-  8. Release packaging + install + pdxh --version / doctor / template smoke
+  8. Release packaging (--skip-checks) + install + pdxh --version / doctor / docs & template smoke
 
 Options:
   --native               Run directly on the host toolchain (default)
@@ -171,6 +171,9 @@ run_ci_body() {
     unset XDG_CACHE_HOME || true
 
     echo "==> Toolchain: $(NO_COLOR=1 blood --version) | CC: $BLOOD_CC ($("$BLOOD_CC" --version | head -n 1))"
+    echo "==> Verifying toolchain/version pins and provenance gate self-test"
+    ./scripts/check-pins-and-provenance.sh --pins --self-test
+
     if ! blood pkg fetch --offline 2>/dev/null; then
         blood pkg fetch
         blood pkg fetch --offline
@@ -202,10 +205,12 @@ run_ci_body() {
         echo "==> Smoke-testing release packaging and installer"
         local dist_dir="$work/dist"
         local prefix_dir="$work/install-prefix"
-        ./scripts/package-release.sh --version ci-smoke --out-dir "$dist_dir"
+        ./scripts/package-release.sh --skip-checks --version ci-smoke --out-dir "$dist_dir"
         ./scripts/install.sh --from-dist "$dist_dir" --prefix "$prefix_dir/bin"
         "$prefix_dir/bin/pdxh" --version
         "$prefix_dir/bin/pdxh" doctor
+        test -f "$prefix_dir/share/pdxh/docs/architecture.md"
+        test -f "$prefix_dir/share/pdxh/docs/reference.md"
         test -f "$prefix_dir/share/pdxh/templates/prompts/review.md"
         test -f "$prefix_dir/share/pdxh/templates/prompts/commit-msg.md"
         test -f "$prefix_dir/share/pdxh/templates/prompts/audit.md"
@@ -277,6 +282,9 @@ else
 
             echo "==> Container OS: $(. /etc/os-release && echo "$PRETTY_NAME") | glibc: $(ldd --version | head -n 1)"
             echo "==> Toolchain: $(NO_COLOR=1 blood --version) | CC: $(clang --version | head -n 1)"
+            echo "==> Verifying toolchain/version pins and provenance gate self-test"
+            ./scripts/check-pins-and-provenance.sh --pins --self-test
+
             if ! blood pkg fetch --offline 2>/dev/null; then
                 blood pkg fetch
                 blood pkg fetch --offline
@@ -305,10 +313,12 @@ else
 
             if [[ "$SKIP_PACKAGE" -eq 0 ]]; then
                 echo "==> Smoke-testing release packaging and installer"
-                ./scripts/package-release.sh --version ci-smoke --out-dir /work/dist
+                ./scripts/package-release.sh --skip-checks --version ci-smoke --out-dir /work/dist
                 ./scripts/install.sh --from-dist /work/dist --prefix /work/install-prefix/bin
                 /work/install-prefix/bin/pdxh --version
                 /work/install-prefix/bin/pdxh doctor
+                test -f /work/install-prefix/share/pdxh/docs/architecture.md
+                test -f /work/install-prefix/share/pdxh/docs/reference.md
                 test -f /work/install-prefix/share/pdxh/templates/prompts/review.md
                 test -f /work/install-prefix/share/pdxh/templates/prompts/commit-msg.md
                 test -f /work/install-prefix/share/pdxh/templates/prompts/audit.md

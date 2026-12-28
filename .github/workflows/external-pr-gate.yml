@@ -1,0 +1,37 @@
+name: External PR Intake Gate
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  tier1-spec-intake-gate:
+    if: >-
+      github.event.pull_request.user.login != github.repository_owner &&
+      github.event.pull_request.author_association != 'OWNER' &&
+      github.event.pull_request.author_association != 'MEMBER' &&
+      github.event.pull_request.author_association != 'COLLABORATOR'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Explain Tier-1 Spec-Issue Intake and close external code PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file - <<'EOF'
+          Thank you for your interest in `paradox-harness` (`pdxh`).
+
+          Per our **Hybrid AI-Only Contribution Policy** (`CONTRIBUTING.md` §3), `paradox-harness` maintains 100% agent-authored code and tests generated from reviewed human specifications under verified provenance trailers (`Agent-Harness`, `Agent-Model`, `Human-Spec-Author`, `Verification-Receipt`, `Signed-off-by`). Unsolicited external code pull requests are never executed in CI or merged directly.
+
+          **How to contribute (Tier-1 External Spec-Issue Intake):**
+          1. Open a **Specification Proposal** (`.github/ISSUE_TEMPLATE/spec_proposal.yml`) or **Bug Report** (`.github/ISSUE_TEMPLATE/bug_report.yml`) describing the contract, invariants, and offline verification criteria.
+          2. Once maintainers approve the specification, it will be implemented via the approved harness roster with full credit to you in the `Human-Spec-Author:` commit trailer.
+
+          Closing this pull request automatically.
+          EOF
+          gh pr close "$PR_NUMBER" --repo "$REPO"

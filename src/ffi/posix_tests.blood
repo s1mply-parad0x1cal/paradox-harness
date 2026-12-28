@@ -178,6 +178,33 @@ test "git sandbox masks secret directories including .env.local directories" {
     }
 }
 
+test "sandbox_init and env_config_layer accept true and false for PDXH_BUILD_CACHE" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let ws = tmp.path()
+        let _ = prepare_build_cache_bytes_at(ws, 2147483648)?
+        let cmd_true = std.sys.command(bin)
+        cmd_true.cwd = ws.clone()
+        cmd_true.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "PDXH_BUILD_CACHE=true"])
+        cmd_true.args = ["__sandbox_init", "5000", "overlay", "test -d /cache/xdg && test \"$$BLOOD_CACHE_DIR\" = /cache/xdg/blood"]
+        assert std.sys.run_bytes(cmd_true, 4096)?.status == .Code(0)
+        let cmd_false = std.sys.command(bin)
+        cmd_false.cwd = ws.clone()
+        cmd_false.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "PDXH_BUILD_CACHE=false"])
+        cmd_false.args = ["__sandbox_init", "5000", "overlay", "test ! -e /cache"]
+        assert std.sys.run_bytes(cmd_false, 4096)?.status == .Code(0)
+        let cmd_bad = std.sys.command(bin)
+        cmd_bad.cwd = ws
+        cmd_bad.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "PDXH_BUILD_CACHE=maybe"])
+        cmd_bad.args = ["cache", "status"]
+        let bad_out = std.sys.run_bytes(cmd_bad, 4096)?
+        assert bad_out.status == .Code(1)
+        assert std.text.from_utf8_slice(bad_out.stderr)?.contains("on, off, true, or false")
+    }
+}
+
 namespace pdxh
 
 pub fn test_ready(fd: std.os.Fd) -> bool needs { std.os.Libc } {

@@ -1,5 +1,6 @@
 namespace pdxh.gate
 
+/// Capability authorization tier (`Tier0_PureSim` in-memory replay through `Tier3_HostPrivileged` auto-approved sandboxed writes).
 @derive(Copy, Eq, Hash, Ord)
 pub enum Tier { Tier0_PureSim, Tier1_ReadOnly, Tier2_WorkspaceWrite, Tier3_HostPrivileged }
 @derive(Copy, Eq, Hash, Ord)
@@ -11,6 +12,7 @@ pub enum Outcome { Rejected, ReadOnly, Staged, Commit }
 @derive(Copy, Eq, Hash, Ord)
 pub enum Completion { Hold, Pass }
 
+/// Pure tier-to-action policy matrix returning `Allow`, `Ask`, or fail-closed `Deny` without side effects.
 pub fn classify(tier: Tier, action: Action) -> Decision {
     if action == .Read { return .Allow }
     if action == .Simulate { return if tier == .Tier1_ReadOnly { .Deny } else { .Allow } }
@@ -22,6 +24,7 @@ pub fn classify(tier: Tier, action: Action) -> Decision {
     }
 }
 
+/// Maps `(Action, Decision, Reply)` to an execution outcome, failing closed (`Rejected`) on `Outside`, `Deny`, or `Reject`.
 pub fn resolve(action: Action, decision: Decision, reply: Reply) -> Outcome {
     if decision == .Deny || (decision == .Ask && reply == .Reject) { return .Rejected }
     match action {
@@ -34,12 +37,14 @@ pub fn resolve(action: Action, decision: Decision, reply: Reply) -> Outcome {
     }
 }
 
+/// Durable SQLite receipt binding `(session, turn, call_id, tool, target)` with status `0` (ok), `1` (error/denied), `100` (staged), `101` (undone), or `102` (abandoned).
 @derive(Eq, sql.Row)
 pub struct ToolReceipt {
     pub session: str, pub turn: i64, pub call_id: str, pub tool: str,
     pub target: str, pub status: i64, pub output: str,
 }
 
+/// Verifies completion claims strictly against a matching `status == 0` receipt, returning `Hold` on missing or mismatched evidence.
 pub fn complete(claim: ToolReceipt, evidence: Option<ToolReceipt>) -> Completion {
     let .Some(r) = evidence else { return .Hold }
     if r.status == 0 && r.session == claim.session && r.turn == claim.turn &&

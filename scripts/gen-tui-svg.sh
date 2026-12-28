@@ -32,14 +32,26 @@ mkdir -p "${TMP_DIR}/xdg_cfg" "${TMP_DIR}/xdg_data" "${TMP_DIR}/ws"
 
 mkdir -p "$(dirname "$OUT")"
 
-python3 - "${TMP_DIR}/replay.ndjson" "${TMP_DIR}/doctor.json" "$OUT" <<'PY'
+python3 - "${TMP_DIR}/replay.ndjson" "${TMP_DIR}/doctor.json" "$OUT" "$ROOT_DIR" <<'PY'
 import html
 import json
+from pathlib import Path
 import sys
 
-replay_path, doctor_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+replay_path, doctor_path, out_path, root_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 events = [json.loads(line) for line in open(replay_path) if line.strip()]
 doctor = json.loads(open(doctor_path).read())
+
+test_count = 0
+for sub in ("src", "tests"):
+    base = Path(root_dir) / sub
+    if base.is_dir():
+        for blood_file in sorted(base.rglob("*.blood")):
+            for raw_line in blood_file.read_text(encoding="utf-8").splitlines():
+                if raw_line.startswith('test "'):
+                    test_count += 1
+if test_count <= 0:
+    raise SystemExit("error: could not derive native test count from src/ and tests/")
 
 session_ev = next(e for e in events if e["event"] == "session_start")
 z0_full = session_ev["zone0_blake3"]
@@ -71,9 +83,9 @@ lines = [
     ("yellow",  "     if port == 0 || port > 65535 || \"$port\" != trimmed { fail .Invalid }"),
     ("muted",   f"After b3-9c41f7e2a0b8412d6f10e3a9 · existed=true  ·  \"fs_edit src/config.blood\""),
     ("normal",  "• c2  fs_edit src/config.blood · committed (WAL pre-image saved for /undo)"),
-    ("normal",  "• c3  shell_exec blood test --engine native · exit 0 · 137/137 passed"),
+    ("normal",  f"• c3  shell_exec blood test --engine native · exit 0 · {test_count}/{test_count} passed"),
     ("green",   "• verify  Pass · verifier 127.0.0.1:18080 · 143 ms (tool-free receipts)"),
-    ("normal",  "Updated port trimming in src/config.blood; all 137 native tests pass."),
+    ("normal",  f"Updated port trimming in src/config.blood; all {test_count} native tests pass."),
 ]
 
 colors = {
@@ -142,5 +154,5 @@ svg_parts.append('</svg>')
 with open(out_path, "w", encoding="utf-8") as f:
     f.write("\n".join(svg_parts) + "\n")
 
-print(f"Generated {out_path} (Z0#{z0_short}, {stamp_b3}, {sandbox_badge})")
+print(f"Generated {out_path} (Z0#{z0_short}, {stamp_b3}, {sandbox_badge}, {test_count}/{test_count} tests)")
 PY

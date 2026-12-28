@@ -148,7 +148,7 @@ priv fn redirect_turn(mut run: Run) needs { Console, std.sys.Fs }
 }
 
 priv fn conversation(mut run: Run, target: Model, input: str)
-    needs { Console, Changes, engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db, std.sys.Clock,
+    needs { Console, Changes, engine.Transport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db, std.sys.Clock,
         http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
     fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, std.Malformed, sql.Error } {
     probe_budget(mut run, target)
@@ -401,17 +401,17 @@ pub fn chat_ui(model: str, port: u16, prompt: str, resume: Option<str>)
     chat_ui_with(model, port, prompt, resume, cfg)?
 }
 
-pub fn chat_ui_with(model: str, port: u16, prompt: str, resume: Option<str>, cfg: EffectiveConfig)
+pub fn chat_ui_with(model: str, port: u16, prompt: str, resume: Option<str>, config: EffectiveConfig)
     needs { Changes, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs,
         std.sys.Clock, std.sys.Random, sql.Db, std.os.Libc, LinuxFs, SandboxSys, terminal.HostSys, std.os.ExitCleanup, engine.Monitor,
         http.HostLookup, http.Tls, std.sys.Poll }
     fails { sql.Error, Problem } {
     let tree = std.sys.Env.var("PDXH_WORKTREE_SESSION")
-    let fs = effective_sandbox_badge(cfg)
+    let fs = effective_sandbox_badge(config)
     let initial = Panel { model: model.clone(), port, fs, worktree: tree.is_some(), prefix: "" }
-    provide { Dashboard(initial), InteractiveShellConfig(effective_sandbox_config(cfg)), gate.MuxApprovalGate } {
+    provide { Dashboard(initial), InteractiveShellConfig(effective_sandbox_config(config)), gate.MuxApprovalGate } {
         let active = Model { id: model.clone(), port }
-        let run = Run { session: "", turn: 0, config: cfg.clone(), fs: overlay(), context: Context { prefix: "", tools: "" } }
+        let run = Run { session: "", turn: 0, config: config.clone(), fs: overlay(), context: Context { prefix: "", tools: "" } }
         let action = if model.is_empty() { Selection.Models } else { Selection.Fresh }
         if resume is .Some(id) { action = if id.is_empty() { Selection.History } else { Selection.Resume(id.clone()) } }
         loop {
@@ -437,7 +437,7 @@ pub fn chat_ui_with(model: str, port: u16, prompt: str, resume: Option<str>, cfg
                 let id = if first && tree.is_some() { tree.clone() ?? "" } else { "s${std.sys.Clock.wall().ns}" }
                 run = Run { interactive: true, session: move id, turn: 0,
                     tier: if read_only { gate.Tier.Tier1_ReadOnly } else { gate.Tier.Tier2_WorkspaceWrite },
-                    dry: run.dry, config: cfg.clone(), fs: overlay(), context: freeze() }
+                    dry: run.dry, config: config.clone(), fs: overlay(), context: freeze() }
                 configure_budget_with(mut run.context, run.config)?
                 activate(run, active, initial, if first { prompt } else { "" })
             } else if action is .Resume(id) {
@@ -467,7 +467,7 @@ pub fn chat_ui_with(model: str, port: u16, prompt: str, resume: Option<str>, cfg
                         prompts: saved.prompts.clone(),
                         parent_session: saved.parent_session.clone(), fork_turn: saved.fork_turn,
                         tier: if read_only || saved.read_only { gate.Tier.Tier1_ReadOnly } else { gate.Tier.Tier2_WorkspaceWrite },
-                        dry: run.dry || saved.dry, config: cfg.clone(), fs: overlay(), context: saved.context.clone(), interrupted: saved.interrupted }
+                        dry: run.dry || saved.dry, config: config.clone(), fs: overlay(), context: saved.context.clone(), interrupted: saved.interrupted }
                     configure_budget_with(mut run.context, run.config)?
                     activate(run, active, initial, "")
                 }

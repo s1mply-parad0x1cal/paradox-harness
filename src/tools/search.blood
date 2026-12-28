@@ -154,18 +154,18 @@ priv fn strip_trailing_nl(s: str) -> str {
     if s.ends_with("\n") { s[0..s.len() - 1].clone() } else { s.clone() }
 }
 
-pub fn code_search_with(fs: OverlayFs, pattern: str, opts: SearchOptions) -> str needs { std.sys.Fs }
+pub fn code_search_with(fs: OverlayFs, pattern: str, options: SearchOptions) -> str needs { std.sys.Fs }
     fails { std.sys.IoError, Problem } {
-    if pattern.len() > 1024 || pattern.is_empty() || opts.glob.len() > 256 { fail .Invalid }
+    if pattern.len() > 1024 || pattern.is_empty() || options.glob.len() > 256 { fail .Invalid }
     let .Ok(matcher) = try regex.Matcher.compile(pattern, .{}) else { fail .Invalid }
     let tree_truncated = false
-    let paths = scoped_paths(fs, opts.path, mut tree_truncated)?
+    let paths = scoped_paths(fs, options.path, mut tree_truncated)?
     let result = ""
     let matches = 0u64
     let cap_hit = false
     let byte_hit = false
     for path in paths {
-        if !glob_matches(opts.glob, path) { continue }
+        if !glob_matches(options.glob, path) { continue }
         let text: Option<str> = try read(fs, path)
         if text is .Some(body) {
             let safe_path = strip_trailing_nl(scrub(path))
@@ -188,18 +188,18 @@ pub fn code_search_with(fs: OverlayFs, pattern: str, opts: SearchOptions) -> str
                     pem = false
                 }
                 if matched_line is .Some(clean_line) {
-                    let row = if opts.files_only { "$safe_path\n" } else { "$safe_path:$n:$clean_line\n" }
+                    let row = if options.files_only { "$safe_path\n" } else { "$safe_path:$n:$clean_line\n" }
                     if result.len() + row.len() > 65536 {
                         byte_hit = true
                         break
                     }
                     result.push(row)
                     matches += 1
-                    if opts.max_results > 0 && matches >= opts.max_results {
+                    if options.max_results > 0 && matches >= options.max_results {
                         cap_hit = true
                         break
                     }
-                    if opts.files_only { break }
+                    if options.files_only { break }
                 }
             }
             if cap_hit || byte_hit { break }
@@ -208,7 +208,7 @@ pub fn code_search_with(fs: OverlayFs, pattern: str, opts: SearchOptions) -> str
     if byte_hit {
         result.push("[truncated: 65536-byte output limit reached; narrow with path, glob, or max_results]\n")
     } else if cap_hit {
-        result.push("[truncated: reached max_results (${opts.max_results})]\n")
+        result.push("[truncated: reached max_results (${options.max_results})]\n")
     } else if tree_truncated {
         result.push("[truncated: workspace entry cap reached; narrow with path]\n")
     }

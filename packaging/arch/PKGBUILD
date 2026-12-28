@@ -56,6 +56,9 @@ package() {
     install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
     install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
     install -Dm644 THIRD-PARTY-NOTICES.md "${pkgdir}/usr/share/doc/${pkgname}/THIRD-PARTY-NOTICES.md"
+    for md in docs/*.md; do
+        install -Dm644 "$md" "${pkgdir}/usr/share/doc/${pkgname}/docs/$(basename "$md")"
+    done
 
     install -dm755 "${pkgdir}/usr/share/${pkgname}"
     cp -R templates "${pkgdir}/usr/share/${pkgname}/templates"

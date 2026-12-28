@@ -173,7 +173,7 @@ pub fn rewind_session(mut run: Run, target: Model, target_turn: i64, note: str) 
     }
     let write = ledger.snapshot_write_meta(snap, estimate(snap.context).to_i64())
     let parent_id = run.session.clone()
-    sql.tx_write(|mut tx: sql.Tx| -> () {
+    sql.tx_write({ mut tx =>
         let _ = tx.exec(sql"INSERT INTO sessions(session) VALUES(${child_id})")?
         let _ = tx.exec(sql"INSERT INTO turns(session,turn) SELECT ${child_id},turn FROM turns WHERE session=${parent_id} AND turn>0 AND turn<=${target_turn}")?
         let _ = tx.exec(write)?

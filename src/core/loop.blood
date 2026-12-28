@@ -22,6 +22,7 @@ priv fn wire_messages(entries: Vec<str>) -> str {
     ",${std.text.join(out, ",")}"
 }
 
+/// Serializes the OpenAI-compatible streaming chat payload from frozen Zone 0 (`prefix` + `tools`), projected Zone 1 history, and `output_budget`; returns `""` when budget is exhausted.
 pub fn request(c: Context, model: str) -> str {
     let output = output_budget(c, estimate(c))
     if output == 0 { return "" }
@@ -59,13 +60,14 @@ pub fn decode_call(d: engine.Delta) -> Call fails { std.json.Bad, Problem } {
     move c
 }
 
+/// Executes one streaming model round and its tool batch, rolling back in-memory Zone 1 messages on batch failure while preserving committed WAL receipts.
 pub fn exchange_ev(mut run: Run, model: str) -> Option<str>
-    needs { Changes, engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db, EventSink }
+    needs { Changes, engine.Transport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db, EventSink }
     fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
     let ev_t = if run.event_turn > 0 { run.event_turn } else { run.turn }
     let body = request(run.context, model)
     if body.is_empty() { fail engine.Error.Limit }
-    let reply = engine.EngineTransport.chat(body)?
+    let reply = engine.Transport.chat(body)?
     let prev_verifier = run.context.metrics.verifier.clone()
     run.context.metrics = reply.metrics.clone()
     run.context.metrics.verifier = move prev_verifier
@@ -133,29 +135,29 @@ pub fn exchange_ev(mut run: Run, model: str) -> Option<str>
 }
 
 pub fn exchange(mut run: Run, model: str) -> Option<str>
-    needs { Changes, engine.EngineTransport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db }
+    needs { Changes, engine.Transport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db }
     fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
     provide { SilentEvents } { exchange_ev(mut run, model)? }
 }
 
-pub fn replay_run_with(tape: str, max_turns: u64, cfg: EffectiveConfig) -> str
+pub fn replay_run_with(tape: str, max_turns: u64, config: EffectiveConfig) -> str
     needs { Changes, std.sys.Fs, sql.Db, gate.ApprovalGate, Shell, Verifier, engine.Monitor, EventSink }
     fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
     ledger.init()?
-    let run = Run { session: "replay", turn: 1, tier: .Tier0_PureSim, config: cfg.clone(), max_turns, fs: overlay(), context: freeze() }
-    if cfg.thinking_set { run.context.thinking = cfg.thinking.clone() }
-    if cfg.context_cap > 0 {
-        run.context.budget.requested = cfg.context_cap
+    let run = Run { session: "replay", turn: 1, tier: .Tier0_PureSim, config: config.clone(), max_turns, fs: overlay(), context: freeze() }
+    if config.thinking_set { run.context.thinking = config.thinking.clone() }
+    if config.context_cap > 0 {
+        run.context.budget.requested = config.context_cap
         run.context.limit = effective_limit(run.context.budget)
     }
     ledger.begin("replay", 1)?
     run.prompts.push(0)
     run.context.messages.push(message("user", "Replay the recorded task."))
     sync_token_cache(mut run.context)
-    if !cfg.config_notice.is_empty() {
-        EventSink.config_notice(cfg.workspace_realpath, cfg.trust_status, cfg.config_notice)
+    if !config.config_notice.is_empty() {
+        EventSink.config_notice(config.workspace_realpath, config.trust_status, config.config_notice)
     }
-    EventSink.session_start(run.session, "replay", tier_name(run.tier), "replay", 0, zone0_hash(run.context), cfg.config_notice)
+    EventSink.session_start(run.session, "replay", tier_name(run.tier), "replay", 0, zone0_hash(run.context), config.config_notice)
     let answer: Option<str> = .None
     let step = 0i64
     for part in tape.replace("\r\n", "\n").split("\n---\n") {
@@ -182,16 +184,17 @@ pub fn replay_run(tape: str) -> str needs { Changes, std.sys.Fs, sql.Db, gate.Ap
     provide { SilentEvents } { replay_run_with(tape, 64, EffectiveConfig {})? }
 }
 
-pub fn simulate_with(tape: str, fault: bool, max_turns: u64, cfg: EffectiveConfig) -> str needs { sql.Db, EventSink }
+/// Runs deterministic Tier 0 offline SSE replay against `MemFs` (or fault-injected `SimFs`) with shell, verifier, and disk writes hard-disabled.
+pub fn simulate_with(tape: str, fault: bool, max_turns: u64, config: EffectiveConfig) -> str needs { sql.Db, EventSink }
     fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
     provide { gate.HeadlessFailClosedGate, NoChanges, NoShell, DisabledVerifier, engine.Silent } {
         if fault {
             provide { std.sim.SimDisk(), std.sys.SimFs } {
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1, space: 65536 })
-                replay_run_with(tape, max_turns, cfg)?
+                replay_run_with(tape, max_turns, config)?
             }
         } else {
-            provide { std.sys.MemFs } { replay_run_with(tape, max_turns, cfg)? }
+            provide { std.sys.MemFs } { replay_run_with(tape, max_turns, config)? }
         }
     }
 }

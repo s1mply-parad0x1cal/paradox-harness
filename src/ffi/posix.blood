@@ -114,6 +114,7 @@ priv fn socket_prompt(input: Request, start: u64) -> Reply
     await_approval(listener, uid, request, start)?
 }
 
+/// Prompts same-UID local peers over mode-`0700` `.pdxh/approve.sock` with `SO_PEERCRED` check, 32-byte nonce, and 30s fail-closed deadline.
 pub layer SocketApprovalGate: ApprovalGate needs { std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Poll } {
     fn ask(request: Request) -> Reply {
         provide { PollPeer } { socket_prompt(request, std.sys.Clock.now()) ?? Reply.Reject }
@@ -557,6 +558,7 @@ priv fn os_text(path: std.path.OsPath) -> str fails { std.sys.IoError } {
     try { path.to_str()? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "path") }
 }
 
+/// Publishes or reverses `ledger.Image` file mutations beneath a pinned `DirFd` using `openat2`, `F_SETLEASE`/`statx` pre-image checks, `.pdxh/stage/`, and `renameat2`.
 pub layer WorkspaceChanges(base: str): Changes needs { std.sys.Fs, std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     let root: std.os.DirFd = root_dir(base)?
     defer std.os.DirFd.close_quiet(move root)
@@ -566,6 +568,7 @@ pub layer WorkspaceChanges(base: str): Changes needs { std.sys.Fs, std.os.Libc, 
     }
 }
 
+/// Confines `std.sys.Fs` calls to single-link regular files and directories beneath `base` via `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV)`, denying unpinned path operations.
 pub layer WorkspaceFs(base: str): std.sys.Fs needs { std.sys.Fs, std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     let root: std.os.DirFd = root_dir(base)?
     defer std.os.DirFd.close_quiet(move root)
@@ -955,6 +958,7 @@ priv fn watch(pid: i32, deadline: u64) -> i32 needs { std.sys.Clock, SandboxSys,
 
 // Called only in the separately exec'd trampoline, before opening a ledger.
 // PID 1 owns the process tree. Killing it also ends descendants that setsid.
+/// Entrypoint for `pdxh __sandbox_init`; unshares `user`/`mnt`/`pid`/`net`/`ipc`/`uts` namespaces, masks secrets, installs x86-64 seccomp-BPF, supervises via `pidfd`, and `_exit`s.
 pub fn sandbox_init(args: Vec<str>)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, SandboxSys, LinuxFs } {
     let code = try {
@@ -966,7 +970,7 @@ pub fn sandbox_init(args: Vec<str>)
         let prof_var = std.sys.Env.var("PDXH_SANDBOX_PROFILE") ?? "build"
         if prof_var != "build" && prof_var != "strict" { fail std.os.Errno { code: 22 } }
         let cache_var = std.sys.Env.var("PDXH_BUILD_CACHE") ?? "off"
-        if cache_var != "on" && cache_var != "off" { fail std.os.Errno { code: 22 } }
+        if cache_var != "on" && cache_var != "off" && cache_var != "true" && cache_var != "false" { fail std.os.Errno { code: 22 } }
         let mask_var = std.sys.Env.var("PDXH_MASK_TOOLCHAIN") ?? "0"
         if mask_var != "0" && mask_var != "1" { fail std.os.Errno { code: 22 } }
         let deadline = std.sys.Clock.now() + ms * 1000000
@@ -980,7 +984,7 @@ pub fn sandbox_init(args: Vec<str>)
         let pid = SandboxSys.fork()?
         if pid == 0 {
             try {
-                sandbox_child(args[3], mode, prof_var == "strict", cache_var == "on", mask_var == "1", supervisor)?
+                sandbox_child(args[3], mode, prof_var == "strict", cache_var == "on" || cache_var == "true", mask_var == "1", supervisor)?
             } catch {
                 std.os.Errno { code: err } => std.sys.Stdio.eprintln("sandbox setup errno $err"),
                 std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("sandbox setup refused ${terminal.sanitize_visible(path)}"),
@@ -1110,6 +1114,7 @@ priv fn git_child(args: Vec<str>, supervisor: i32) needs { SandboxSys, LinuxFs, 
     }
 }
 
+/// Entrypoint for `pdxh __git_sandbox`; mounts workspace read-only with recursive secret masks, disables Git hooks/protocols/helpers, installs seccomp-BPF, and execs `/usr/bin/git`.
 pub fn git_sandbox_init(args: Vec<str>)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, SandboxSys, LinuxFs } {
     let code = try {
@@ -1310,7 +1315,7 @@ priv fn host_exec_ok(path: str) -> bool needs { std.os.Libc } {
     false
 }
 
-pub fn doctor_host_checks(base: str, cfg: SandboxConfig, mut checks: Vec<DoctorCheck>)
+pub fn doctor_host_checks(base: str, config: SandboxConfig, mut checks: Vec<DoctorCheck>)
     needs { std.os.Libc, LinuxFs, SandboxSys, std.sys.Fs } {
     let opened = try root_dir(base)
     let .Ok(root) = move opened else {
@@ -1445,7 +1450,7 @@ pub fn doctor_host_checks(base: str, cfg: SandboxConfig, mut checks: Vec<DoctorC
         if std.sys.stat_meta(tc_st).kind == .Symlink {
             checks.push(DoctorCheck { id: "tools.blood", status: "WARN", detail: ".toolchain is a symlink (skipped by sandbox)", hint: "unpack Blood release into a real .toolchain/ directory" })
         } else if has_real_subdir(root, ".toolchain", dev) && host_exec_ok("$base/.toolchain/blood") {
-            let state = if cfg.mask_toolchain { "masked by PDXH_MASK_TOOLCHAIN=1" } else { "read-only passthrough active" }
+            let state = if config.mask_toolchain { "masked by PDXH_MASK_TOOLCHAIN=1" } else { "read-only passthrough active" }
             checks.push(DoctorCheck { id: "tools.blood", status: "PASS", detail: ".toolchain/blood detected ($state)" })
         } else {
             checks.push(DoctorCheck { id: "tools.blood", status: "PASS", detail: ".toolchain/blood not bundled (optional)" })
