@@ -130,6 +130,54 @@ test "shell compiles in private work and reaps a detached namespace at its deadl
     }
 }
 
+test "memfd copy_sealed revalidates parent against workspace root after host rename" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let ws = tmp.join("ws")?
+        let out_dir = tmp.join("out")?
+        let moved = tmp.join("moved")?
+        std.sys.Fs.make_dir_all("$ws/sub")?
+        std.sys.Fs.make_dir_all("$ws/stay")?
+        std.sys.Fs.make_dir_all(out_dir)?
+        std.sys.write_text("$ws/sub/secret.txt", "escape-payload")?
+        std.sys.write_text("$ws/stay/ok.txt", "safe-payload")?
+        let root = root_dir(ws)?
+        defer std.os.DirFd.close_quiet(move root)
+        let cached_sub = beneath_dir(root, "sub")?
+        defer std.os.DirFd.close_quiet(move cached_sub)
+        std.sys.Fs.rename("$ws/sub", moved)?
+        // Even while cached_sub remains open, root-relative copy_sealed must refuse the moved subtree.
+        let blocked: Option<()> = try copy_sealed(root, "sub/secret.txt", "$out_dir/secret.txt")
+        assert blocked.is_none() && !std.sys.Fs.exists("$out_dir/secret.txt")?
+        copy_sealed(root, "stay/ok.txt", "$out_dir/ok.txt")?
+        assert std.sys.Fs.read_text("$out_dir/ok.txt")? == "safe-payload"
+    }
+}
+
+test "git sandbox masks secret directories including .env.local directories" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let ws = tmp.path()
+        let git_init = std.sys.command("git")
+        git_init.cwd = ws.clone()
+        git_init.args = ["init", "-q"]
+        assert std.sys.run_bytes(git_init, 4096)?.status == .Code(0)
+        std.sys.Fs.make_dir_all("$ws/.env.local")?
+        std.sys.write_text("$ws/.env.local/creds.txt", "SECRET_DIR_LEAK")?
+        std.sys.write_text("$ws/visible.txt", "ok\n")?
+        let cmd = std.sys.command(std.sys.Fs.resolve("pdxh")?)
+        cmd.cwd = ws
+        cmd.args = ["__git_sandbox", "status", "--short", "--untracked-files=all"]
+        cmd.timeout_ns = 8000000000
+        let out = std.sys.run_bytes(cmd, 8192)?
+        assert out.status == .Code(0)
+        let txt = std.text.from_utf8_slice(out.stdout)?
+        assert txt.contains("visible.txt") && !txt.contains("creds.txt") && !txt.contains("SECRET_DIR_LEAK")
+    }
+}
+
 namespace pdxh
 
 pub fn test_ready(fd: std.os.Fd) -> bool needs { std.os.Libc } {
