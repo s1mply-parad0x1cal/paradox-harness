@@ -123,23 +123,33 @@ test "light turn start avoids rewriting snapshot until turn end and recovers cle
         ledger.begin_turn_light("light", 2)?
         let mid_snap = sql.scalar<str>("SELECT snapshot FROM chat_sessions WHERE session='light'", [])?
         assert mid_snap == before_snap
-        // Simulate crash after begin_turn_light(2) and resume into turn 3 without PK collision.
-        let recovered = ledger.restore("light")?
-        assert recovered.interrupted && recovered.turn == 2 && recovered.prompts.len() == 2
+        // Simulate crash in turn 2 -> resume -> crash in turn 3 -> rename/fork keep prompt boundaries -> resume into turn 4.
+        let recovered2 = ledger.restore("light")?
+        assert recovered2.interrupted && recovered2.turn == 2 && recovered2.prompts.len() == 2
+        ledger.begin_turn_light("light", 3)?
+        let verified3 = ledger.verified("light")?
+        assert verified3.interrupted && verified3.turn == 3 && verified3.prompts.len() == 3
+        let renamed = ledger.rename_chat("light", "recovered chat")?
+        assert renamed == "recovered chat"
+        let after_rename = ledger.verified("light")?
+        assert after_rename.turn == 3 && after_rename.prompts.len() == 3
+        let forked_id = ledger.fork_chat(after_rename, "forked", run)?
+        let forked = ledger.restore(forked_id)?
+        assert forked.turn == 3 && forked.prompts.len() == 3
         let resumed = Run {
-            session: recovered.session.clone(), turn: recovered.turn, title: recovered.title.clone(),
-            prompts: recovered.prompts.clone(), fs: overlay(), context: recovered.context.clone(),
+            session: after_rename.session.clone(), turn: after_rename.turn, title: after_rename.title.clone(),
+            prompts: after_rename.prompts.clone(), fs: overlay(), context: after_rename.context.clone(),
             interrupted: true,
         }
         resumed.turn += 1
         resumed.prompts.push(resumed.context.messages.len())
-        resumed.context.messages.push(message("user", "next prompt after crash"))
+        resumed.context.messages.push(message("user", "next prompt after double crash"))
         sync_token_cache(mut resumed.context)
-        ledger.begin_turn_light(resumed.session, resumed.turn)?
+        ledger.checkpoint(resumed, target, true)?
         resumed.interrupted = false
         ledger.checkpoint(resumed, target, false)?
         let final_snap = ledger.restore("light")?
-        assert !final_snap.interrupted && final_snap.turn == 3 && final_snap.prompts.len() == 3
+        assert !final_snap.interrupted && final_snap.turn == 4 && final_snap.prompts.len() == 4
 
         // Verify /rewind invalidates cached msg_tokens and keeps estimate accurate.
         let w = execute(mut resumed, Call { id: "rw1", tool: "fs_write", path: "f.txt", content: "v1\n" })?

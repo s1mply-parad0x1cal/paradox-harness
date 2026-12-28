@@ -177,17 +177,13 @@ priv fn verified_checked(session: str) -> (pdxh.ChatSnapshot, bool)
     if digest(std.bytes.of_str(record.snapshot)) != record.checksum { fail pdxh.Problem.Invalid }
     let .Ok(saved) = try std.json.decode<pdxh.ChatSnapshot>(record.snapshot) else { fail pdxh.Problem.Invalid }
     let max_turn = sql.scalar<i64>("SELECT COALESCE(MAX(turn),0) FROM turns WHERE session=?", [sql.text(session)])?
-    let light_interrupted = record.interrupted && saved.turn + 1 == max_turn
+    let light_interrupted = record.interrupted && saved.turn < max_turn
     if (saved.version != 1 && saved.version != 2) || saved.session != session || saved.turn <= 0 ||
         saved.port == 0 || saved.model.is_empty() || saved.context.limit == 0 || saved.context.limit > 262144 ||
         !pdxh.valid_budget(saved.context.budget) || !pdxh.valid_metrics(saved.context.metrics) ||
         !pdxh.valid_projection(saved.context) ||
         (saved.turn != max_turn && !light_interrupted) {
         fail pdxh.Problem.Invalid
-    }
-    if light_interrupted {
-        saved.interrupted = true
-        saved.turn = max_turn
     }
     let previous = 0u64
     for cut in saved.context.reductions {
@@ -203,6 +199,15 @@ priv fn verified_checked(session: str) -> (pdxh.ChatSnapshot, bool)
     for index in saved.prompts {
         if index < previous || index >= saved.context.messages.len() { fail pdxh.Problem.Invalid }
         previous = index+1
+    }
+    if light_interrupted {
+        saved.interrupted = true
+        saved.turn = max_turn
+        while saved.prompts.len() < saved.turn.to_u64() {
+            saved.prompts.push(saved.context.messages.len())
+            saved.context.messages.push(pdxh.message("user", "Turn ${saved.prompts.len()} was interrupted before completion."))
+        }
+        pdxh.sync_token_cache(mut saved.context)
     }
     (move saved, light_interrupted)
 }
@@ -248,13 +253,6 @@ pub fn restore(session: str) -> pdxh.ChatSnapshot
     }
     if saved.staged {
         saved.context.messages.push(pdxh.message("user", "Unflushed dry-run files were discarded. Read the workspace again before editing."))
-    }
-    if light_interrupted && saved.prompts.len() < saved.turn.to_u64() {
-        while saved.prompts.len() < saved.turn.to_u64() {
-            saved.prompts.push(saved.context.messages.len())
-            saved.context.messages.push(pdxh.message("user", "Turn ${saved.prompts.len()} was interrupted before completion."))
-        }
-        pdxh.sync_token_cache(mut saved.context)
     }
     move saved
 }

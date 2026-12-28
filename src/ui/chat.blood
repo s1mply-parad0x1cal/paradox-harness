@@ -182,7 +182,7 @@ priv fn conversation(mut run: Run, target: Model, input: str)
         }
         if round == 0 && run.turn == 1 && run.title.is_empty() { run.title = derive_session_title(input) }
         if round == 0 {
-            if run.turn == 1 {
+            if run.turn == 1 || prior_interrupted {
                 ledger.checkpoint(run, target, true)?
             } else {
                 ledger.begin_turn_light(run.session, run.turn)?
