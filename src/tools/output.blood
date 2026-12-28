@@ -139,6 +139,11 @@ priv fn is_type_annotation_val(val: str) -> bool {
         val == "struct" || val == "undefined" || val == "null" || val == "none"
 }
 
+priv fn is_generic_type_val(val: str) -> bool {
+    val.starts_with("option<") || val.starts_with("result<") || val.starts_with("vec<") ||
+        val.starts_with("map<") || val.starts_with("list<") || val.starts_with("set<")
+}
+
 priv fn is_pure_digits(val: str) -> bool {
     if val.is_empty() { return false }
     for i in 0..val.len() {
@@ -150,8 +155,10 @@ priv fn is_pure_digits(val: str) -> bool {
 
 priv fn has_secret_assignment(lower: str) -> bool {
     let keys: Vec<str> = [
+        "aws_secret_access_key", "aws_session_token", "secret_access_key",
         "password", "passwd", "api_key", "api-key", "apikey",
-        "private_key", "access_token", "auth_token", "refresh_token",
+        "private_key", "secret_key", "signing_key", "encryption_key", "master_key",
+        "access_token", "auth_token", "refresh_token",
         "client_secret", "secret", "token",
     ]
     let n = lower.len()
@@ -206,13 +213,14 @@ priv fn has_secret_assignment(lower: str) -> bool {
             if val.is_empty() { continue }
             // Quoted credential assignments are always redacted regardless of value length or word.
             if quote != 0 { return true }
-            if has_code_punct { continue }
+            // Explicit credential keys redact unquoted values including punctuation
+            // (e.g. password=correct[horse]battery), skipping only type annotations after `:`.
             if !bare_generic {
-                if sep == 58 && is_type_annotation_val(val) { continue }
+                if sep == 58 && (is_type_annotation_val(val) || is_generic_type_val(val)) { continue }
                 return true
             }
             // Generic `secret` / `token` unquoted: redact assignments unless clearly type/code/numeric metadata.
-            if is_type_annotation_val(val) || val == "true" || val == "false" || is_pure_digits(val) { continue }
+            if has_code_punct || is_type_annotation_val(val) || val == "true" || val == "false" || is_pure_digits(val) { continue }
             if sep == 58 && (val.len() < 6 || !has_secret_sig) { continue }
             return true
         }
