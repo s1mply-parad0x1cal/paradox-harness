@@ -153,13 +153,28 @@ priv fn is_pure_digits(val: str) -> bool {
     true
 }
 
-priv fn has_secret_assignment(lower: str) -> bool {
+priv fn is_camel_boundary_before(line: str, idx: u64) -> bool {
+    if idx == 0 { return true }
+    let prev = line.byte(idx - 1)
+    if !is_alnum_byte(prev) { return true }
+    let cur = line.byte(idx)
+    prev >= 97 && prev <= 122 && cur >= 65 && cur <= 90
+}
+
+priv fn has_secret_assignment(line: str, lower: str) -> bool {
     let keys: Vec<str> = [
-        "aws_secret_access_key", "aws_session_token", "secret_access_key",
-        "password", "passwd", "api_key", "api-key", "apikey",
-        "private_key", "secret_key", "signing_key", "encryption_key", "master_key",
-        "access_token", "auth_token", "refresh_token",
-        "client_secret", "secret", "token",
+        "aws_secret_access_key", "awssecretaccesskey", "aws_session_token", "awssessiontoken",
+        "secret_access_key", "secretaccesskey",
+        "password", "passwd", "dbpassword", "userpassword", "adminpassword",
+        "api_key", "api-key", "apikey",
+        "private_key", "privatekey", "secret_key", "secretkey",
+        "signing_key", "signingkey", "encryption_key", "encryptionkey", "master_key", "masterkey",
+        "access_token", "accesstoken", "auth_token", "authtoken",
+        "refresh_token", "refreshtoken", "session_token", "sessiontoken",
+        "id_token", "idtoken", "bearer_token", "bearertoken", "oauth_token", "oauthtoken",
+        "client_secret", "clientsecret", "jwt_secret", "jwtsecret",
+        "app_secret", "appsecret", "webhook_secret", "webhooksecret",
+        "secret", "token",
     ]
     let n = lower.len()
     for key in keys {
@@ -168,7 +183,7 @@ priv fn has_secret_assignment(lower: str) -> bool {
         while pos < n {
             let .Ok(idx) = try lower.find_from(key, pos) else { break }
             pos = idx + key.len()
-            if idx > 0 && is_alnum_byte(lower.byte(idx - 1)) { continue }
+            if !is_camel_boundary_before(line, idx) { continue }
             let after = idx + key.len()
             if after < n && (is_alnum_byte(lower.byte(after)) || lower.byte(after) == 95 || lower.byte(after) == 45) {
                 continue
@@ -230,7 +245,7 @@ priv fn has_secret_assignment(lower: str) -> bool {
 
 priv fn line_has_secret(line: str, lower: str) -> bool {
     has_prefixed_secret(line) || has_url_userinfo(line) ||
-        has_auth_or_bearer(lower) || has_secret_assignment(lower)
+        has_auth_or_bearer(lower) || has_secret_assignment(line, lower)
 }
 
 // Drop whole lines containing structured credential material, including multiline PEM keys.

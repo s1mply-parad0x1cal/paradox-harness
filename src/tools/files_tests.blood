@@ -71,7 +71,7 @@ test "scrub secrets before saving a long log" {
 }
 
 test "structured scrub preserves docs and code identifiers while redacting real credentials" {
-    let benign = "pub fn token_cost() -> u64\nlet secret_count = 1\nkeep secrets out of the transcript\ntoken budgeting and asia region\ndisk-cache and hf_cache\ntoken: Option<str>\nsecret: bool\n\"prompt_tokens\": [342]\n\"first_divergence_token\": 17\nsk- short\nRootfs & Secret Masking\ncontact alice@example.com\nhttps://example.com/alice@example.com\n"
+    let benign = "pub fn token_cost() -> u64\nlet secret_count = 1\nkeep secrets out of the transcript\ntoken budgeting and asia region\ndisk-cache and hf_cache\ntoken: Option<str>\nsecret: bool\n\"prompt_tokens\": [342]\n\"promptTokens\": [342]\n\"first_divergence_token\": 17\nsk- short\nRootfs & Secret Masking\ncontact alice@example.com\nhttps://example.com/alice@example.com\n"
     assert scrub(benign) == benign
     let secrets: Vec<str> = [
         "ghp_1234567890abcdef1234567890abcdef1234",
@@ -95,6 +95,11 @@ test "structured scrub preserves docs and code identifiers while redacting real 
         "aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
         "AWS_SECRET_ACCESS_KEY=\"abc12\"",
         "\"aws_secret_access_key\": \"short\"",
+        "\"accessToken\": \"0123456789abcdef\"",
+        "clientSecret=\"abc12\"",
+        "apiKey=short",
+        "refreshToken: xyz",
+        "\"myCustomSecret\": \"opaquevalue123\"",
         "https://user:pass@example.com/repo",
         "https://0123456789abcdef@example.com/repo",
     ]
