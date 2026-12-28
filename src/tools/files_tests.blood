@@ -158,3 +158,97 @@ test "undo preflights all paths and reverses multiple edits and a creation" {
         assert ledger.check_claim(first)? == .Hold
     }
 }
+
+test "scoped code_search filters path glob max_results files_only and reports truncation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
+        ledger.init()?
+        ledger.begin("s", 1)?
+        std.sys.Fs.make_dir_all("src/a")?
+        std.sys.Fs.make_dir_all("src/b")?
+        std.sys.write_text("src/a/one.blood", "fn target_one()\nfn target_two()\n")?
+        std.sys.write_text("src/a/notes.md", "fn target_doc()\n")?
+        std.sys.write_text("src/b/two.blood", "fn target_three()\n")?
+        let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
+        let scoped = execute(mut run, Call { tool: "code_search", id: "1", pattern: "fn target_", path: "src/a", glob: "*.blood" })?
+        assert scoped.status == 0
+        assert scoped.output.contains("src/a/one.blood:1:")
+        assert !scoped.output.contains("notes.md") && !scoped.output.contains("two.blood")
+        let capped = execute(mut run, Call { tool: "code_search", id: "2", pattern: "fn target_", max_results: 1 })?
+        assert capped.status == 0 && capped.output.contains("[truncated: reached max_results (1)]")
+        let files = execute(mut run, Call { tool: "code_search", id: "3", pattern: "fn target_", glob: "*.blood", files_only: true })?
+        assert files.status == 0 && files.output.contains("src/a/one.blood\n") && !files.output.contains(":1:")
+        let bad = execute(mut run, Call { tool: "code_search", id: "4", pattern: "x", path: "../etc" })?
+        assert bad.status != 0
+        let ok_paths: Vec<str> = [".", "./", "src/", "./src/"]
+        for oi in 0..ok_paths.len() {
+            let c = Call { tool: "code_search", id: "ok-$oi", pattern: "fn target_", path: ok_paths[oi].clone() }
+            assert tool_gate_label(run, c) == "allow"
+            let res = execute(mut run, c)?
+            assert res.status == 0 && res.output.contains("src/a/one.blood:1:")
+        }
+        let bad_paths: Vec<str> = ["../etc", "/etc", ".git/", "./../etc", ".//etc"]
+        for bi in 0..bad_paths.len() {
+            let c = Call { tool: "code_search", id: "bad-$bi", pattern: "x", path: bad_paths[bi].clone() }
+            assert tool_gate_label(run, c) == "deny"
+            assert execute(mut run, c)?.status != 0
+        }
+    }
+}
+
+test "fs_edit reports current stamp on stale, matching lines on ambiguous, and allows fuzzy trailing newline" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
+        ledger.init()?
+        ledger.begin("s", 1)?
+        let initial = "timeout = 30\nmid\ntimeout = 30\nfn foo() {\n  1\n}\n"
+        std.sys.write_text("cfg.txt", initial)?
+        let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
+        let cur = stamp(initial)
+        let _ = execute(mut run, Call { tool: "fs_read", id: "r1", path: "cfg.txt" })?
+        let stale = execute(mut run, Call { tool: "fs_edit", id: "e1", path: "cfg.txt", tag: "b3-000000000000000000000000", old: "mid", content: "m2" })?
+        assert stale.status != 0 && stale.output.contains("current: $cur")
+        let amb = execute(mut run, Call { tool: "fs_edit", id: "e2", path: "cfg.txt", tag: cur.clone(), old: "timeout = 30", content: "timeout = 45" })?
+        assert amb.status != 0 && amb.output.contains("matched at lines 1, 3")
+        let ok = execute(mut run, Call { tool: "fs_edit", id: "e3", path: "cfg.txt", tag: cur, old: "fn foo() {\n    1\n}\n", content: "fn foo() {\n  2\n}\n", fuzzy: true })?
+        assert ok.status == 0 && std.sys.Fs.read_text("cfg.txt")?.contains("fn foo() {\n  2\n}\n")
+        let blank_src = "a\n  foo\nb\n"
+        assert patch(blank_src, Call { tool: "fs_edit", id: "fb1", tag: stamp(blank_src), old: "  foo  \n", content: "\n", fuzzy: true })? == "a\n\nb\n"
+        assert patch(blank_src, Call { tool: "fs_edit", id: "fb2", tag: stamp(blank_src), old: "  foo  \n", content: "", fuzzy: true })? == "a\nb\n"
+        assert patch("  foo\nbar\n", Call { tool: "fs_edit", id: "fb3", tag: stamp("  foo\nbar\n"), old: "  foo  \n", content: "baz", fuzzy: true })? == "bazbar\n"
+        assert patch("  foo", Call { tool: "fs_edit", id: "fb4", tag: stamp("  foo"), old: "foo\n", content: "bar\n", fuzzy: true })? == "bar\n"
+        assert patch("a\n  foo", Call { tool: "fs_edit", id: "fb5", tag: stamp("a\n  foo"), old: "foo\n", content: "bar\n", fuzzy: true })? == "a\nbar\n"
+        assert patch("keep\n  remove", Call { tool: "fs_edit", id: "fb6", tag: stamp("keep\n  remove"), old: "remove\n", content: "", fuzzy: true })? == "keep\n"
+        assert patch("keep\n  remove", Call { tool: "fs_edit", id: "fb7", tag: stamp("keep\n  remove"), old: "   remove", content: "", fuzzy: true })? == "keep\n"
+        assert patch("  remove", Call { tool: "fs_edit", id: "fb8", tag: stamp("  remove"), old: "remove\n", content: "", fuzzy: true })? == ""
+        assert patch("  remove", Call { tool: "fs_edit", id: "fb9", tag: stamp("  remove"), old: "   remove", content: "", fuzzy: true })? == ""
+        assert !schemas().contains("\"background\"")
+        let bg = execute(mut run, Call { tool: "shell_exec", id: "s1", command: "true", timeout_ms: 1000, background: true })?
+        assert bg.status != 0
+        // Dry-run / Tier-0 overlay directories must traverse instead of being treated as a single file.
+        std.sys.Fs.make_dir_all("ovdir")?
+        std.sys.write_text("ovdir/disk.blood", "fn disk_hit()\n")?
+        run.dry = true
+        let stw = execute(mut run, Call { tool: "fs_write", id: "ov1", path: "ovdir/staged.blood", content: "fn staged_hit()\n" })?
+        assert stw.status == 100
+        let ov_search = execute(mut run, Call { tool: "code_search", id: "ov2", pattern: "_hit", path: "ovdir" })?
+        assert ov_search.status == 0 && ov_search.output.contains("ovdir/staged.blood:1:fn staged_hit()") && ov_search.output.contains("ovdir/disk.blood:1:fn disk_hit()")
+    }
+}
+
+priv layer DenyDirListFs(blocked: str): std.sys.Fs needs { std.sys.Fs } {
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if path == blocked { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.list(path)?
+    }
+    ..
+}
+
+test "code_search propagates non-NotFound disk list errors instead of returning empty" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        std.sys.Fs.make_dir_all("locked")?
+        std.sys.write_text("locked/a.blood", "fn hit()\n")?
+        provide { DenyDirListFs("locked") } {
+            let res: Option<str> = try code_search_with(overlay(), "hit", SearchOptions { path: "locked" })
+            assert res.is_none()
+        }
+    }
+}

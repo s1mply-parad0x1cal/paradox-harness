@@ -167,7 +167,7 @@ priv fn run_interactive_shell(command: str, timeout_ms: u64, background: bool, c
             std.sys.IoChild.abort(move child)
             return ShellResult { status: 124, output: "timeout" }
         }
-        let read = try child.read_stdout_within(mut bytes, 30000000)
+        let read = try child.read_stdout_within(mut bytes, 80000000)
         if read is .Err(err) {
             if err.kind == .TimedOut { continue }
             std.sys.IoChild.abort(move child)

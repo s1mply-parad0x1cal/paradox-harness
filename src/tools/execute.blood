@@ -3,7 +3,8 @@ namespace pdxh
 pub struct Call {
     pub tool: str, pub id: str, pub path: str = "", pub first: u64 = 1, pub last: u64 = 0,
     pub tag: str = "", pub old: str = "", pub content: str = "", pub fuzzy: bool = false,
-    pub pattern: str = "", pub action: str = "", pub name: str = "",
+    pub pattern: str = "", pub glob: str = "", pub max_results: u64 = 0, pub files_only: bool = false,
+    pub action: str = "", pub name: str = "",
     pub op: str = "", pub rev: str = "", pub staged: bool = false, pub limit: u64 = 10,
     pub command: str = "", pub timeout_ms: u64 = 0, pub background: bool = false,
 }
@@ -32,7 +33,11 @@ pub fn tool_gate_label(run: Run, call: Call) -> str {
     let shell = call.tool == "shell_exec"
     let git_tool = call.tool == "git_inspect"
     if git_tool && (!call.path.is_empty() && !relative(call.path) || run.tier == .Tier0_PureSim) { return "deny" }
-    if shell && run.dry { return "deny" }
+    if call.tool == "code_search" {
+        let sp = normalize_search_path(call.path)
+        if !sp.is_empty() && !relative(sp) { return "deny" }
+    }
+    if shell && (run.dry || call.background) { return "deny" }
     if run.smoke && ((file && call.path != "value.txt") || write ||
         (shell && (call.command != "grep -qx green value.txt" || call.background)) ||
         (!file && !shell)) { return "deny" }
@@ -94,6 +99,10 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
     let shell = call.tool == "shell_exec"
     let git_tool = call.tool == "git_inspect"
     if git_tool && !call.path.is_empty() && !relative(call.path) { action = .Outside }
+    if call.tool == "code_search" {
+        let sp = normalize_search_path(call.path)
+        if !sp.is_empty() && !relative(sp) { action = .Outside }
+    }
     if shell { action = .Shell }
     if ctl && (call.action == "undo_turn" || call.action == "verify_subagent") { action = .Destructive }
     if run.smoke && ((file && call.path != "value.txt") || write ||
@@ -115,8 +124,9 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
         return out.output.clone()
     }
     if shell {
+        if call.background { fail .Invalid }
         if outcome != .Commit { fail .Denied }
-        let out = Shell.run(call.command, call.timeout_ms, call.background)?
+        let out = Shell.run(call.command, call.timeout_ms, false)?
         r.status = out.status
         return out.output.clone()
     }
@@ -156,7 +166,16 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
         run.context.reductions.push(move cut)
         return "pruned"
     }
-    if call.tool == "code_search" { return code_search(run.fs, call.pattern)? }
+    if call.tool == "code_search" {
+        let sp = normalize_search_path(call.path)
+        if sp.is_empty() && call.glob.is_empty() && call.max_results == 0 && !call.files_only {
+            return code_search(run.fs, call.pattern)?
+        }
+        return code_search_with(run.fs, call.pattern, SearchOptions {
+            path: move sp, glob: call.glob.clone(),
+            max_results: call.max_results, files_only: call.files_only,
+        })?
+    }
     if call.tool == "harness_ctl" && call.action == "load_skill" {
         return load_skill(run.context, run.fs, call.name)?
     }
@@ -248,8 +267,29 @@ pub fn execute_ev(mut run: Run, call: Call) -> gate.ToolReceipt
         r.status = 0
         plan(mut run, call, mut r)?
     } catch {
-        Problem.Stale => { r.status = 1; "error: stale stamp" },
-        Problem.Ambiguous => { r.status = 1; "error: ambiguous hunk" },
+        Problem.Stale => {
+            r.status = 1
+            if call.tool == "fs_edit" && relative(call.path) {
+                let cur_opt: Option<str> = try read(run.fs, call.path)
+                if cur_opt is .Some(cur) {
+                    "error: stale stamp (current: ${stamp(cur)})"
+                } else { "error: stale stamp" }
+            } else { "error: stale stamp" }
+        },
+        Problem.Ambiguous => {
+            r.status = 1
+            if call.tool == "fs_edit" && relative(call.path) {
+                let cur_opt: Option<str> = try read(run.fs, call.path)
+                if cur_opt is .Some(cur) {
+                    let nums = ambiguous_lines(cur, call)
+                    if !nums.is_empty() {
+                        let parts: Vec<str> = []
+                        for n in nums { parts.push("$n") }
+                        "error: ambiguous hunk (matched at lines ${std.text.join(parts, ", ")})"
+                    } else { "error: ambiguous hunk" }
+                } else { "error: ambiguous hunk" }
+            } else { "error: ambiguous hunk" }
+        },
         Problem.Denied => { run.gate_denied = true; r.status = 1; "error: rejected" },
         Problem.Missing => { r.status = 1; "error: not found" },
         Problem.Outside => { r.status = 1; "error: outside workspace" },

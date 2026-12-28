@@ -82,7 +82,7 @@ priv fn loopback_get(port: u16, path: str) -> str
         .Ok(r) => move r,
         .Err(_) => http.ClientRequest.get("http://127.0.0.1:$port$path"),
     }
-    req.timeout = http.ClientTimeout { connect_ms: 150, headers_ms: 400, idle_ms: 250, total_ms: 550 }
+    req.timeout = http.ClientTimeout { connect_ms: 80, headers_ms: 250, idle_ms: 180, total_ms: 350 }
     let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(524288) }
     let stream = http.HttpStream.open(req, config)?
     defer http.HttpStream.close(move stream)
@@ -200,7 +200,10 @@ priv fn probe_budget(mut run: Run, target: Model)
 pub fn discover_entries(ports: Vec<u16>) -> Vec<ModelEntry>
     needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let entries: Vec<ModelEntry> = []
+    let seen: Vec<u16> = []
     for port in ports {
+        if seen.contains(port) { continue }
+        seen.push(port)
         let result = try model_list(port)
         if result is .Ok(text) {
             if (try catalog_entries(text, port)) is .Ok(items) { entries.append_cloned(items) }

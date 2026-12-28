@@ -97,6 +97,43 @@ pub fn lines(text: str, first: u64, last: u64) -> str fails { Problem } {
     result
 }
 
+priv fn line_number_at(text: str, pos: u64) -> u64 {
+    let line = 1u64
+    let i = 0u64
+    while i < pos && i < text.len() {
+        if text.byte(i) == 10 { line += 1 }
+        i += 1
+    }
+    line
+}
+
+pub fn ambiguous_lines(text: str, edit: Call) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    let old = edit.old
+    if old.is_empty() { return move hits }
+    let pos = 0u64
+    while pos < text.len() && hits.len() < 16 {
+        let .Ok(idx) = try text.find_from(old, pos) else { break }
+        hits.push(line_number_at(text, idx))
+        pos = idx + 1
+    }
+    if hits.len() >= 2 || !edit.fuzzy { return move hits }
+    hits.clear()
+    let norm_old = if old.ends_with("\n") { old[0..old.len() - 1].clone() } else { old.clone() }
+    if norm_old.trim().is_empty() { return move hits }
+    let rows = text.split("\n")
+    let wanted = norm_old.split("\n")
+    if wanted.len() > 32 || rows.len() > 16384 { return move hits }
+    for i in 0..rows.len() {
+        if i + wanted.len() > rows.len() || hits.len() >= 16 { break }
+        let ok = for j in 0..wanted.len() {
+            if rows[i+j].trim() != wanted[j].trim() { break false }
+        } else { true }
+        if ok { hits.push(i + 1) }
+    }
+    move hits
+}
+
 // Fuzzy mode permits only boundary whitespace changes on up to 32 whole lines.
 pub fn patch(text: str, edit: Call) -> str fails { Problem } {
     let tag = edit.tag
@@ -110,10 +147,12 @@ pub fn patch(text: str, edit: Call) -> str fails { Problem } {
         if (try text.find_from(old, pos + 1)).is_ok() { fail .Ambiguous }
         return text.replace(old, replacement)
     }
-    if !fuzzy || old.ends_with("\n") { fail .Missing }
+    if !fuzzy { fail .Missing }
+    let had_trailing_nl = old.ends_with("\n")
+    let norm_old = if had_trailing_nl { old[0..old.len() - 1].clone() } else { old.clone() }
     let rows = text.split("\n")
-    let wanted = old.split("\n")
-    if wanted.len() > 32 || rows.len() > 16384 || old.trim().is_empty() { fail .Invalid }
+    let wanted = norm_old.split("\n")
+    if wanted.len() > 32 || rows.len() > 16384 || norm_old.trim().is_empty() { fail .Invalid }
     let hit: Option<u64> = .None
     for i in 0..rows.len() {
         if i + wanted.len() > rows.len() { break }
@@ -126,10 +165,29 @@ pub fn patch(text: str, edit: Call) -> str fails { Problem } {
         }
     }
     let .Some(at) = hit else { fail .Missing }
+    let has_next_row = at + wanted.len() < rows.len()
+    let norm_rep = if had_trailing_nl && has_next_row && replacement.ends_with("\n") {
+        replacement[0..replacement.len() - 1].clone()
+    } else { replacement.clone() }
     let edited: Vec<str> = []
-    for i in 0..rows.len() {
-        if i == at { edited.push(replacement.clone()) }
-        if i < at || i >= at + wanted.len() { edited.push(rows[i].clone()) }
+    let merge_next = had_trailing_nl && has_next_row && !replacement.is_empty() && !replacement.ends_with("\n")
+    let i = 0u64
+    while i < rows.len() {
+        if i == at {
+            if merge_next {
+                let next_idx = at + wanted.len()
+                edited.push("${replacement}${rows[next_idx]}")
+                i = next_idx + 1
+                continue
+            }
+            if !(had_trailing_nl && has_next_row && replacement.is_empty()) {
+                edited.push(norm_rep.clone())
+            }
+            i = at + wanted.len()
+            continue
+        }
+        edited.push(rows[i].clone())
+        i += 1
     }
     std.text.join(edited, "\n")
 }
