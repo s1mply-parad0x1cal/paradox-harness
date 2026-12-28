@@ -277,15 +277,26 @@ priv fn live_session(mut run: Run, mut active: Model, prompt: str, mode: str, ru
                 }
                 run.prompts.push(run.context.messages.len())
                 run.context.messages.push(message("user", input))
+                sync_token_cache(mut run.context)
+                let was_interrupted = run.interrupted
                 run.turn += 1
                 run.interrupted = true
                 if run.turn == 1 && run.title.is_empty() {
                     run.title = derive_session_title(input)
                 }
                 if persist_chat {
-                    ledger.checkpoint(run, active, true)?
+                    if run.turn == 1 || was_interrupted {
+                        ledger.checkpoint(run, active, true)?
+                    } else {
+                        ledger.begin_turn_light(run.session, run.turn)?
+                    }
                 } else {
                     ledger.begin(run.session, run.turn)?
+                }
+                errdefer {
+                    if persist_chat && run.turn > 1 {
+                        let _ = (try ledger.checkpoint(run, active, false)).is_ok()
+                    }
                 }
                 let code = run_turn_ev(mut run, active.id, mode, run_verify)?
                 run.interrupted = false

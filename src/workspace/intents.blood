@@ -80,7 +80,7 @@ pub fn reconcile() needs { std.sys.Fs, sql.Db } fails { sql.Error, Problem, std.
 }
 
 pub fn open_ledger() needs { std.sys.Fs, sql.Db } fails { sql.Error, Problem, std.sys.IoError } {
-    sql.exec_script("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?
+    sql.exec_script("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?
     if sql.scalar<str>("PRAGMA journal_mode", [])? != "wal" ||
         sql.scalar<i64>("PRAGMA synchronous", [])? != 2 { fail .Denied }
     ledger.init()?

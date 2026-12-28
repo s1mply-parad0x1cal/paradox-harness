@@ -74,7 +74,7 @@ priv fn automatic_title(source: str) -> str {
 namespace pdxh.ledger
 
 @derive(sql.Row)
-priv struct StoredChat { snapshot: str, checksum: str }
+priv struct StoredChat { snapshot: str, checksum: str, interrupted: bool }
 
 priv fn latest_mutation(session: str) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.scalar<i64>("SELECT COALESCE(MAX(seq),0) FROM mutation_intents WHERE session=? AND state='COMMITTED'", [sql.text(session)])?
@@ -158,17 +158,31 @@ pub fn checkpoint(run: pdxh.Run, target: pdxh.Model, begin_turn: bool)
     })?
 }
 
-pub fn verified(session: str) -> pdxh.ChatSnapshot
+// Lightweight turn-start marker for turn > 1: records the turn row and flags
+// interrupted=1 without rewriting the full Context JSON snapshot twice per turn.
+pub fn begin_turn_light(session: str, turn: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if turn <= 0 { return }
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        if turn == 1 { let _ = tx.exec(sql"INSERT OR IGNORE INTO sessions(session) VALUES(${session})")? }
+        let _ = tx.exec(sql"INSERT INTO turns(session,turn) VALUES(${session},${turn})")?
+        let _ = tx.exec(sql"UPDATE chat_sessions SET interrupted=1, updated=${now} WHERE session=${session}")?
+    })?
+}
+
+priv fn verified_checked(session: str) -> (pdxh.ChatSnapshot, bool)
     needs { sql.Db } fails { sql.Error, pdxh.Problem } {
-    let row = sql.query_opt<StoredChat>("SELECT snapshot,checksum FROM chat_sessions WHERE session=?", [sql.text(session)])?
+    let row = sql.query_opt<StoredChat>("SELECT snapshot,checksum,interrupted FROM chat_sessions WHERE session=?", [sql.text(session)])?
     let .Some(record) = row else { fail pdxh.Problem.Missing }
     if digest(std.bytes.of_str(record.snapshot)) != record.checksum { fail pdxh.Problem.Invalid }
     let .Ok(saved) = try std.json.decode<pdxh.ChatSnapshot>(record.snapshot) else { fail pdxh.Problem.Invalid }
+    let max_turn = sql.scalar<i64>("SELECT COALESCE(MAX(turn),0) FROM turns WHERE session=?", [sql.text(session)])?
+    let light_interrupted = record.interrupted && saved.turn < max_turn
     if (saved.version != 1 && saved.version != 2) || saved.session != session || saved.turn <= 0 ||
         saved.port == 0 || saved.model.is_empty() || saved.context.limit == 0 || saved.context.limit > 262144 ||
         !pdxh.valid_budget(saved.context.budget) || !pdxh.valid_metrics(saved.context.metrics) ||
         !pdxh.valid_projection(saved.context) ||
-        saved.turn != sql.scalar<i64>("SELECT COALESCE(MAX(turn),0) FROM turns WHERE session=?", [sql.text(session)])? {
+        (saved.turn != max_turn && !light_interrupted) {
         fail pdxh.Problem.Invalid
     }
     let previous = 0u64
@@ -186,6 +200,21 @@ pub fn verified(session: str) -> pdxh.ChatSnapshot
         if index < previous || index >= saved.context.messages.len() { fail pdxh.Problem.Invalid }
         previous = index+1
     }
+    if light_interrupted {
+        saved.interrupted = true
+        saved.turn = max_turn
+        while saved.prompts.len() < saved.turn.to_u64() {
+            saved.prompts.push(saved.context.messages.len())
+            saved.context.messages.push(pdxh.message("user", "Turn ${saved.prompts.len()} was interrupted before completion."))
+        }
+        pdxh.sync_token_cache(mut saved.context)
+    }
+    (move saved, light_interrupted)
+}
+
+pub fn verified(session: str) -> pdxh.ChatSnapshot
+    needs { sql.Db } fails { sql.Error, pdxh.Problem } {
+    let (saved, _) = verified_checked(session)?
     move saved
 }
 
@@ -193,7 +222,7 @@ priv const LEGACY_PRUNE_NOTICE: str = "Legacy v1 compaction omitted earlier tool
 
 pub fn restore(session: str) -> pdxh.ChatSnapshot
     needs { sql.Db } fails { sql.Error, pdxh.Problem } {
-    let saved = verified(session)?
+    let (saved, light_interrupted) = verified_checked(session)?
     if saved.version == 1 {
         let retained: Vec<str> = []
         for file in saved.context.seen {

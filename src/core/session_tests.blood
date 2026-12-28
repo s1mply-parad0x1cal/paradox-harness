@@ -110,3 +110,71 @@ data: [DONE]
         assert ledger.restore("batch")?.context.messages[1].contains("ledger changed")
     }
 }
+
+test "light turn start avoids rewriting snapshot until turn end and recovers cleanly if interrupted" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
+        ledger.init()?
+        let run = saved_run("light")
+        run.prompts.push(0)
+        sync_token_cache(mut run.context)
+        let target = Model { id: "local", port: 8123 }
+        ledger.checkpoint(run, target, true)?
+        let before_snap = sql.scalar<str>("SELECT snapshot FROM chat_sessions WHERE session='light'", [])?
+        ledger.begin_turn_light("light", 2)?
+        let mid_snap = sql.scalar<str>("SELECT snapshot FROM chat_sessions WHERE session='light'", [])?
+        assert mid_snap == before_snap
+        // Simulate crash in turn 2 -> resume -> crash in turn 3 -> rename/fork keep prompt boundaries -> resume into turn 4.
+        let recovered2 = ledger.restore("light")?
+        assert recovered2.interrupted && recovered2.turn == 2 && recovered2.prompts.len() == 2
+        ledger.begin_turn_light("light", 3)?
+        let verified3 = ledger.verified("light")?
+        assert verified3.interrupted && verified3.turn == 3 && verified3.prompts.len() == 3
+        let renamed = ledger.rename_chat("light", "recovered chat")?
+        assert renamed == "recovered chat"
+        let after_rename = ledger.verified("light")?
+        assert after_rename.turn == 3 && after_rename.prompts.len() == 3
+        let forked_id = ledger.fork_chat(after_rename, "forked", run)?
+        let forked = ledger.restore(forked_id)?
+        assert forked.turn == 3 && forked.prompts.len() == 3
+        let resumed = Run {
+            session: after_rename.session.clone(), turn: after_rename.turn, title: after_rename.title.clone(),
+            prompts: after_rename.prompts.clone(), fs: overlay(), context: after_rename.context.clone(),
+            interrupted: true,
+        }
+        resumed.turn += 1
+        resumed.prompts.push(resumed.context.messages.len())
+        resumed.context.messages.push(message("user", "next prompt after double crash"))
+        sync_token_cache(mut resumed.context)
+        ledger.checkpoint(resumed, target, true)?
+        resumed.interrupted = false
+        ledger.checkpoint(resumed, target, false)?
+        let final_snap = ledger.restore("light")?
+        assert !final_snap.interrupted && final_snap.turn == 4 && final_snap.prompts.len() == 4
+
+        // Verify /rewind invalidates cached msg_tokens and keeps estimate accurate.
+        let w = execute(mut resumed, Call { id: "rw1", tool: "fs_write", path: "f.txt", content: "v1\n" })?
+        assert w.status == 0
+        resumed.context.messages.push(message("assistant", "long response text for turn 3"))
+        sync_token_cache(mut resumed.context)
+        ledger.checkpoint(resumed, target, false)?
+        let child_id = rewind_session(mut resumed, target, 1, "reset")?
+        let child = ledger.restore(child_id)?
+        assert child.context.msg_tokens.len() == child.context.messages.len()
+        let cached_est = estimate(child.context)
+        child.context.msg_tokens.clear()
+        assert cached_est == estimate(child.context)
+    }
+}
+
+test "secret-like filenames are scrubbed in code_search and fs_write/fs_edit diff headers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
+        ledger.init()?
+        ledger.begin("secpath", 1)?
+        let run = Run { session: "secpath", turn: 1, fs: overlay(), context: freeze() }
+        let fname = "api_key=supersecret.txt"
+        let w = execute(mut run, Call { id: "w1", tool: "fs_write", path: fname, content: "hello world\n" })?
+        assert w.status == 0 && !w.output.contains("supersecret") && w.output.contains("[redacted]")
+        let s = execute(mut run, Call { id: "s1", tool: "code_search", pattern: "hello" })?
+        assert s.status == 0 && !s.output.contains("supersecret") && s.output.contains("[redacted]:1:hello world")
+    }
+}

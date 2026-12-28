@@ -172,7 +172,8 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
     let after = if edit { patch(before, call)? }
         else { call.content.clone() }
     if after.len() > 1048576 { fail .TooLarge }
-    let delta = diff.format_unified(scrub(before), scrub(after), call.path, call.path, 3).to_str()?
+    let safe_path = strip_trailing_nl(scrub(call.path))
+    let delta = diff.format_unified(scrub(before), scrub(after), safe_path, safe_path, 3).to_str()?
     if run.tier != .Tier0_PureSim {
         if !run.dry { review_file(mut run, r, call.tool, before, after, exists)? }
         let img = ledger.Image { path: call.path.clone(), existed: exists,
@@ -267,7 +268,13 @@ pub fn execute_ev(mut run: Run, call: Call) -> gate.ToolReceipt
         attach(mut run.context, run.fs, call.path)
     } else { "" }
     let spill = run.tier != .Tier1_ReadOnly && !(call.tool == "fs_read" && scratch(call.path))
-    post_execute(mut r, result, estimate(run.context), run.context.limit, spill, rules)?
+    let already_scrubbed = (r.status == 0 || r.status == 100) &&
+        (call.tool == "fs_read" || call.tool == "code_search" || call.tool == "fs_edit" || call.tool == "fs_write")
+    if already_scrubbed {
+        post_execute_clean(mut r, result, true, estimate(run.context), run.context.limit, spill, rules)?
+    } else {
+        post_execute(mut r, result, estimate(run.context), run.context.limit, spill, rules)?
+    }
     if r.status == 100 && (call.tool == "fs_write" || call.tool == "fs_edit") {
         // Preflight and journal creation can both fail before the WAL takes
         // ownership. Never leave a live receipt looking like a staged dry edit.

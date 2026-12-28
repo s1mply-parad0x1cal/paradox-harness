@@ -17,15 +17,23 @@ verifier calls). Keep automated tests strictly offline and CPU-only.
 
 ## Mandatory Verification Sequence (Order Matters)
 
-```sh
-if [ -x .toolchain/blood ]; then export PATH="$PWD/.toolchain:$PATH"; fi
-export BLOOD_CC="$(command -v clang)"
-BLOOD_CPU=generic blood check
-BLOOD_CPU=generic blood build -o ./pdxh
-blood test --engine native
-blood lint src tests
-readelf -d ./pdxh | grep NEEDED
-```
+Use a two-speed verification loop to avoid redundant full native rebuilds during iteration:
+
+- **Inner loop (fast iteration):**
+  ```sh
+  BLOOD_CPU=generic blood check
+  blood test -k <suite> --engine native   # rebuild ./pdxh first only if src/ffi/ or CLI entrypoints changed
+  ```
+- **Outer / handoff gate (mandatory before committing or releasing):**
+  ```sh
+  if [ -x .toolchain/blood ]; then export PATH="$PWD/.toolchain:$PATH"; fi
+  export BLOOD_CC="$(command -v clang)"
+  BLOOD_CPU=generic blood check
+  BLOOD_CPU=generic blood build -o ./pdxh
+  blood test --engine native
+  blood lint src tests
+  readelf -d ./pdxh | grep NEEDED
+  ```
 
 **Why build runs before tests:** Native sandbox, doctor, cache, export, and PTY tests re-exec
 `./pdxh` directly (including `./pdxh __sandbox_init` and `./pdxh __git_sandbox`). Running

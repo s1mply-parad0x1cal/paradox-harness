@@ -143,6 +143,7 @@ pub fn rewind_session(mut run: Run, target: Model, target_turn: i64, note: str) 
 
     let child_ctx = run.context.clone()
     child_ctx.messages.truncate(cut)
+    child_ctx.msg_tokens.truncate(cut)
     let kept_reductions: Vec<Reduction> = []
     for red in run.context.reductions {
         if red.turn <= target_turn {
@@ -156,6 +157,7 @@ pub fn rewind_session(mut run: Run, target: Model, target_turn: i64, note: str) 
     let prev_ver = child_ctx.metrics.verifier.clone()
     child_ctx.metrics = engine.Metrics { verifier: move prev_ver }
     child_ctx.messages.push(message("user", summary_text))
+    sync_token_cache(mut child_ctx)
 
     let child_prompts: Vec<u64> = []
     for idx in 0..target_turn.to_u64() { child_prompts.push(run.prompts[idx]) }

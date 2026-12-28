@@ -107,7 +107,8 @@ pub fn plan_reduction(run: Run, mode: str, id: str) -> Option<Reduction>
     if mode == "auto" {
         let used = estimate(run.context)
         if pressure(run.context, used) < run.context.budget.auto { return .None }
-        let target = run.context.limit*run.context.budget.warn/100
+        let target_pct = if run.context.budget.warn >= 65 { run.context.budget.warn - 12 } else { run.context.budget.warn }
+        let target = run.context.limit*target_pct/100
         let total = used+reserve(run.context)+std.num.min(desired_output(run.context), run.context.limit/4)
         let needed = if total > target { total-target } else { 1 }
         goal = if before > used && used > 0 { (needed*before+used-1)/used } else { needed }

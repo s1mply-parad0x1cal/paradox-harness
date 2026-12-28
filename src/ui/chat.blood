@@ -162,11 +162,13 @@ priv fn conversation(mut run: Run, target: Model, input: str)
     }
     run.prompts.push(run.context.messages.len())
     run.context.messages.push(message("user", input))
+    sync_token_cache(mut run.context)
     for round in 0..12 {
         let changed = auto_compact(mut run)?
         let used = estimate(run.context)
         if output_budget(run.context, used) == 0 && round == 0 {
             run.context.messages.truncate(prior_msgs)
+            run.context.msg_tokens.truncate(prior_msgs)
             let _ = run.prompts.try_pop()
             run.turn -= 1
             run.interrupted = prior_interrupted
@@ -179,7 +181,13 @@ priv fn conversation(mut run: Run, target: Model, input: str)
             Console.say("Compacted · ${reduction_text(run.context.reductions[run.context.reductions.len()-1])}")
         }
         if round == 0 && run.turn == 1 && run.title.is_empty() { run.title = derive_session_title(input) }
-        ledger.checkpoint(run, target, round == 0)?
+        if round == 0 {
+            if run.turn == 1 || prior_interrupted {
+                ledger.checkpoint(run, target, true)?
+            } else {
+                ledger.begin_turn_light(run.session, run.turn)?
+            }
+        }
         update_bar(run)?
         if output_budget(run.context, used) == 0 {
             Console.say("Context exhausted · completed tools saved · /compact or /new")

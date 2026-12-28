@@ -51,7 +51,12 @@ priv fn scratch_path(r: gate.ToolReceipt) -> str {
 
 pub fn post_execute(mut r: gate.ToolReceipt, raw: str, estimate: u64, limit: u64, spill: bool, rules: str)
     needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError, Problem } {
-    let clean = scrub(raw)
+    post_execute_clean(mut r, raw, false, estimate, limit, spill, rules)?
+}
+
+priv fn post_execute_clean(mut r: gate.ToolReceipt, raw: str, already_scrubbed: bool, estimate: u64, limit: u64, spill: bool, rules: str)
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError, Problem } {
+    let clean = if already_scrubbed { raw.clone() } else { scrub(raw) }
     let budget = 8192 - rules.len()
     r.output = compact_to(clean, budget)
     r.output.push(rules)

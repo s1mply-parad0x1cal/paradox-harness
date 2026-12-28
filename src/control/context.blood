@@ -35,6 +35,9 @@ pub struct Context {
     pub prefix: str, pub tools: str, pub skills: Vec<Skill> = [],
     pub seen: Vec<str> = [], pub messages: Vec<str> = [],
     pub limit: u64 = 32768, pub thinking: str = "default",
+    pub cached_prefix_len: u64 = 0, pub cached_prefix_tokens: u64 = 0,
+    pub cached_tools_len: u64 = 0, pub cached_tools_tokens: u64 = 0,
+    pub msg_tokens: Vec<u64> = [],
 }
 
 pub fn skill(text: str, path: str) -> Option<Skill> {
@@ -90,6 +93,7 @@ pub fn freeze() -> Context needs { std.sys.Fs } {
             }
         }
     }
+    sync_token_cache(mut c)
     move c
 }
 
@@ -116,9 +120,10 @@ pub fn attach(mut c: Context, fs: OverlayFs, path: str) -> str needs { std.sys.F
         if c.seen.contains(file) { continue }
         let body = read(fs, file) ?? ""
         if !body.is_empty() {
-            let rule = "\n[$file]\n${scrub(body)}"
+            let safe_file = strip_trailing_nl(scrub(file))
+            let rule = "\n[$safe_file]\n${scrub(body)}"
             if result.len()+rule.len() > 4096 {
-                if result.len()+file.len() < 4000 { result.push("\n[Read $file separately]\n") }
+                if result.len()+safe_file.len() < 4000 { result.push("\n[Read $safe_file separately]\n") }
                 continue
             }
             result.push(rule)
