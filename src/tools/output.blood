@@ -87,13 +87,11 @@ priv fn has_url_userinfo(line: str) -> bool {
         let .Ok(idx) = try line.find_from("://", pos) else { break }
         let start = idx + 3
         let j = start
-        let colon = 0u64
         while j < line.len() {
             let b = line.byte(j)
             if b == 47 || is_ws_byte(b) || b == 34 || b == 39 { break }
-            if b == 58 && colon == 0 { colon = j }
             if b == 64 {
-                if colon > start && colon + 1 < j && j + 1 < line.len() && !is_ws_byte(line.byte(j + 1)) {
+                if j > start && j + 1 < line.len() && !is_ws_byte(line.byte(j + 1)) && line.byte(j + 1) != 47 {
                     return true
                 }
                 break
@@ -131,12 +129,23 @@ priv fn has_auth_or_bearer(lower: str) -> bool {
     false
 }
 
-priv fn is_benign_code_val(val: str) -> bool {
-    val == "string" || val == "number" || val == "boolean" || val == "integer" ||
-        val == "object" || val == "undefined" || val == "default" || val == "unknown" ||
-        val == "public" || val == "private" || val == "static" || val == "return" ||
-        val == "option" || val == "result" || val == "struct" || val == "redacted" ||
-        val == "[redacted]"
+priv fn is_type_annotation_val(val: str) -> bool {
+    val == "str" || val == "string" || val == "bool" || val == "boolean" ||
+        val == "u8" || val == "u16" || val == "u32" || val == "u64" || val == "usize" ||
+        val == "i8" || val == "i16" || val == "i32" || val == "i64" || val == "isize" ||
+        val == "f32" || val == "f64" || val == "int" || val == "integer" || val == "number" ||
+        val == "object" || val == "any" || val == "void" || val == "never" ||
+        val == "option" || val == "result" || val == "vec" || val == "bytes" ||
+        val == "struct" || val == "undefined" || val == "null" || val == "none"
+}
+
+priv fn is_pure_digits(val: str) -> bool {
+    if val.is_empty() { return false }
+    for i in 0..val.len() {
+        let b = val.byte(i)
+        if b < 48 || b > 57 { return false }
+    }
+    true
 }
 
 priv fn has_secret_assignment(lower: str) -> bool {
@@ -193,10 +202,18 @@ priv fn has_secret_assignment(lower: str) -> bool {
                 }
                 j += 1
             }
-            if has_code_punct { continue }
             let val = lower[vstart..j]
-            if val.len() < 6 || is_benign_code_val(val) { continue }
-            if bare_generic && sep == 58 && quote == 0 && !has_secret_sig { continue }
+            if val.is_empty() { continue }
+            // Quoted credential assignments are always redacted regardless of value length or word.
+            if quote != 0 { return true }
+            if has_code_punct { continue }
+            if !bare_generic {
+                if sep == 58 && is_type_annotation_val(val) { continue }
+                return true
+            }
+            // Generic `secret` / `token` unquoted: redact assignments unless clearly type/code/numeric metadata.
+            if is_type_annotation_val(val) || val == "true" || val == "false" || is_pure_digits(val) { continue }
+            if sep == 58 && (val.len() < 6 || !has_secret_sig) { continue }
             return true
         }
     }
