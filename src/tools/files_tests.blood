@@ -216,6 +216,10 @@ test "fs_edit reports current stamp on stale, matching lines on ambiguous, and a
         assert patch("  foo\nbar\n", Call { tool: "fs_edit", id: "fb3", tag: stamp("  foo\nbar\n"), old: "  foo  \n", content: "baz", fuzzy: true })? == "bazbar\n"
         assert patch("  foo", Call { tool: "fs_edit", id: "fb4", tag: stamp("  foo"), old: "foo\n", content: "bar\n", fuzzy: true })? == "bar\n"
         assert patch("a\n  foo", Call { tool: "fs_edit", id: "fb5", tag: stamp("a\n  foo"), old: "foo\n", content: "bar\n", fuzzy: true })? == "a\nbar\n"
+        assert patch("keep\n  remove", Call { tool: "fs_edit", id: "fb6", tag: stamp("keep\n  remove"), old: "remove\n", content: "", fuzzy: true })? == "keep\n"
+        assert patch("keep\n  remove", Call { tool: "fs_edit", id: "fb7", tag: stamp("keep\n  remove"), old: "   remove", content: "", fuzzy: true })? == "keep\n"
+        assert patch("  remove", Call { tool: "fs_edit", id: "fb8", tag: stamp("  remove"), old: "remove\n", content: "", fuzzy: true })? == ""
+        assert patch("  remove", Call { tool: "fs_edit", id: "fb9", tag: stamp("  remove"), old: "   remove", content: "", fuzzy: true })? == ""
         assert !schemas().contains("\"background\"")
         let bg = execute(mut run, Call { tool: "shell_exec", id: "s1", command: "true", timeout_ms: 1000, background: true })?
         assert bg.status != 0

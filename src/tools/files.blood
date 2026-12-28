@@ -180,7 +180,7 @@ pub fn patch(text: str, edit: Call) -> str fails { Problem } {
                 i = next_idx + 1
                 continue
             }
-            if !(had_trailing_nl && replacement.is_empty()) {
+            if !(had_trailing_nl && has_next_row && replacement.is_empty()) {
                 edited.push(norm_rep.clone())
             }
             i = at + wanted.len()
