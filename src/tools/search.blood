@@ -1,20 +1,68 @@
 namespace pdxh
 
+pub struct SearchOptions {
+    pub path: str = "",
+    pub glob: str = "",
+    pub max_results: u64 = 0,
+    pub files_only: bool = false,
+}
+
+priv fn wildcard_match(pat: str, text: str) -> bool {
+    let pi = 0u64
+    let ti = 0u64
+    let star_p: Option<u64> = .None
+    let star_t = 0u64
+    while ti < text.len() {
+        if pi < pat.len() && (pat.byte(pi) == 63 || pat.byte(pi) == text.byte(ti)) {
+            pi += 1
+            ti += 1
+        } else if pi < pat.len() && pat.byte(pi) == 42 {
+            star_p = .Some(pi)
+            star_t = ti
+            pi += 1
+        } else if star_p is .Some(sp) {
+            pi = sp + 1
+            star_t += 1
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat.byte(pi) == 42 { pi += 1 }
+    pi == pat.len()
+}
+
+priv fn glob_matches(glob: str, path: str) -> bool {
+    if glob.is_empty() { return true }
+    if glob.contains("/") { return wildcard_match(glob, path) }
+    let base = path
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == 47 {
+            base = path[i + 1..path.len()]
+            break
+        }
+    }
+    wildcard_match(glob, base)
+}
+
 priv fn scan(fs: OverlayFs, dir: str, mut ignore: walk.Ignore,
-    mut paths: Vec<str>, mut budget: u64, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if depth > 32 || budget == 0 { return }
+    mut paths: Vec<str>, mut budget: u64, mut truncated: bool, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 32 { truncated = true; return }
+    if budget == 0 { truncated = true; return }
     let mark = ignore.mark()
     let prefix = if dir == "" { "" } else { "$dir/" }
     let rules = read(fs, "${prefix}.gitignore") ?? ""
     if !rules.is_empty() { ignore.add(dir, rules) }
     let entries = std.sys.Fs.list(if dir == "" { "." } else { dir })?
     for e in entries {
-        if budget == 0 { break }
+        if budget == 0 { truncated = true; break }
         budget -= 1
         let path = "$prefix${e.name}"
         if !relative(path) { continue }
         if e.kind == .Dir && !ignore.ignored(path, .Dir) {
-            scan(fs, path, mut ignore, mut paths, mut budget, depth + 1)?
+            scan(fs, path, mut ignore, mut paths, mut budget, mut truncated, depth + 1)?
         } else if e.kind == .File && !ignore.ignored(path, .File) {
             if !terminal.has_term_hazard(path) { paths.push(path.clone()) }
         }
@@ -22,11 +70,57 @@ priv fn scan(fs: OverlayFs, dir: str, mut ignore: walk.Ignore,
     ignore.rewind(mark)
 }
 
+priv fn load_ancestor_ignores(fs: OverlayFs, dir: str, mut ignore: walk.Ignore) needs { std.sys.Fs } {
+    let root_rules = read(fs, ".gitignore") ?? ""
+    if !root_rules.is_empty() { ignore.add("", root_rules) }
+    if dir.is_empty() { return }
+    let cur = ""
+    let parts = dir.split("/")
+    for i in 0..parts.len() {
+        if i + 1 == parts.len() { break }
+        if !cur.is_empty() { cur.push("/") }
+        cur.push(parts[i])
+        let r = read(fs, "$cur/.gitignore") ?? ""
+        if !r.is_empty() { ignore.add(cur, r) }
+    }
+}
+
+priv fn clean_search_path(raw: str) -> str {
+    let p = raw.trim().clone()
+    while p.len() > 1 && p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    if p == "." { "" } else { move p }
+}
+
+priv fn scoped_paths(fs: OverlayFs, raw_path: str, mut truncated: bool) -> Vec<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let target = clean_search_path(raw_path)
+    let paths: Vec<str> = []
+    if !target.is_empty() {
+        if !relative(target) { fail .Outside }
+        if fs.files.exists(target)? {
+            if !terminal.has_term_hazard(target) { paths.push(target) }
+            return move paths
+        }
+        let meta = std.sys.Fs.lstat(target)?
+        if meta.kind == .File {
+            if !terminal.has_term_hazard(target) { paths.push(target) }
+            return move paths
+        }
+        if meta.kind != .Dir { fail .Outside }
+    }
+    let ignore = walk.Ignore.empty()
+    load_ancestor_ignores(fs, target, mut ignore)
+    let budget = 4096u64
+    scan(fs, target, mut ignore, mut paths, mut budget, mut truncated, 0)?
+    move paths
+}
+
 pub fn workspace_paths(fs: OverlayFs) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let paths: Vec<str> = []
     let ignore = walk.Ignore.empty()
     let budget = 4096u64
-    scan(fs, "", mut ignore, mut paths, mut budget, 0)?
+    let truncated = false
+    scan(fs, "", mut ignore, mut paths, mut budget, mut truncated, 0)?
     move paths
 }
 
@@ -34,12 +128,18 @@ priv fn strip_trailing_nl(s: str) -> str {
     if s.ends_with("\n") { s[0..s.len() - 1].clone() } else { s.clone() }
 }
 
-pub fn code_search(fs: OverlayFs, pattern: str) -> str needs { std.sys.Fs }
+pub fn code_search_with(fs: OverlayFs, pattern: str, opts: SearchOptions) -> str needs { std.sys.Fs }
     fails { std.sys.IoError, Problem } {
-    if pattern.len() > 1024 || pattern.is_empty() { fail .Invalid }
+    if pattern.len() > 1024 || pattern.is_empty() || opts.glob.len() > 256 { fail .Invalid }
     let .Ok(matcher) = try regex.Matcher.compile(pattern, .{}) else { fail .Invalid }
+    let tree_truncated = false
+    let paths = scoped_paths(fs, opts.path, mut tree_truncated)?
     let result = ""
-    for path in workspace_paths(fs)? {
+    let matches = 0u64
+    let cap_hit = false
+    let byte_hit = false
+    for path in paths {
+        if !glob_matches(opts.glob, path) { continue }
         let text: Option<str> = try read(fs, path)
         if text is .Some(body) {
             let safe_path = strip_trailing_nl(scrub(path))
@@ -52,18 +152,44 @@ pub fn code_search(fs: OverlayFs, pattern: str) -> str needs { std.sys.Fs }
                 if has_dashes && lower_dash.contains("-----begin") && lower_dash.contains("private key") {
                     pem = true
                 }
-                if pem {
-                    if matcher.is_match_bytes_at("[redacted]", 0) { result.push("$safe_path:$n:[redacted]\n") }
+                let matched_line: Option<str> = if pem {
+                    if matcher.is_match_bytes_at("[redacted]", 0) { .Some("[redacted]") } else { .None }
                 } else if matcher.is_match_bytes_at(line, 0) {
                     let clean = strip_trailing_nl(scrub(line))
-                    if matcher.is_match_bytes_at(clean, 0) { result.push("$safe_path:$n:$clean\n") }
-                }
+                    if matcher.is_match_bytes_at(clean, 0) { .Some(move clean) } else { .None }
+                } else { .None }
                 if has_dashes && lower_dash.contains("-----end") && lower_dash.contains("private key") {
                     pem = false
                 }
-                if result.len() >= 65536 { return move result }
+                if matched_line is .Some(clean_line) {
+                    let row = if opts.files_only { "$safe_path\n" } else { "$safe_path:$n:$clean_line\n" }
+                    if result.len() + row.len() > 65536 {
+                        byte_hit = true
+                        break
+                    }
+                    result.push(row)
+                    matches += 1
+                    if opts.max_results > 0 && matches >= opts.max_results {
+                        cap_hit = true
+                        break
+                    }
+                    if opts.files_only { break }
+                }
             }
+            if cap_hit || byte_hit { break }
         }
     }
+    if byte_hit {
+        result.push("[truncated: 65536-byte output limit reached; narrow with path, glob, or max_results]\n")
+    } else if cap_hit {
+        result.push("[truncated: reached max_results (${opts.max_results})]\n")
+    } else if tree_truncated {
+        result.push("[truncated: workspace entry cap reached; narrow with path]\n")
+    }
     move result
+}
+
+pub fn code_search(fs: OverlayFs, pattern: str) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, Problem } {
+    code_search_with(fs, pattern, SearchOptions {})?
 }

@@ -31,11 +31,29 @@ pub layer TuiApprovalGate: ApprovalGate needs { std.sys.Stdio } {
     }
 }
 
+// Strip only ` timeout_ms=<digits>` from shell_exec approval cache keys so
+// raising/lowering a timeout reuses an existing AllowScope grant while keeping
+// the command, background flag, and all other scopes strict.
+pub fn normalize_scope_key(scope: str) -> str {
+    if !scope.starts_with("shell_exec ") { return scope.clone() }
+    let needle = " timeout_ms="
+    let .Ok(pos) = try scope.find_from(needle, 10) else { return scope.clone() }
+    let end = pos + needle.len()
+    while end < scope.len() {
+        let b = scope.byte(end)
+        if b < 48 || b > 57 { break }
+        end += 1
+    }
+    if end == pos + needle.len() { return scope.clone() }
+    if end < scope.len() && scope.byte(end) != 32 { return scope.clone() }
+    "${scope[0..pos]}${scope[end..scope.len()]}"
+}
+
 // Scope grants bind the exact rendered proposal, including its pre/post stamps.
 pub fn pre_execute(tier: Tier, action: Action, request: Request, mut scopes: Vec<str>) -> Outcome needs { ApprovalGate } {
     let d = classify(tier, action)
     if d != .Ask || action == .Outside { return resolve(action, d, .Reject) }
-    let fields: Vec<str> = [request.scope.clone(), request.preview.clone()]
+    let fields: Vec<str> = [normalize_scope_key(request.scope), request.preview.clone()]
     let key = pdxh.ledger.digest(std.bytes.of_str(std.json.encode(fields)))
     if scopes.contains(key) { return resolve(action, d, .AllowScope) }
     let reply = ApprovalGate.ask(request)
@@ -78,6 +96,21 @@ pub layer PeerOnly: ApprovalInput needs { std.sys.Clock } {
         let _ = writing
         std.sys.Clock.sleep(std.time.millis(10))
         (true, .None)
+    }
+}
+
+pub layer PollPeer: ApprovalInput needs { std.sys.Poll } {
+    fn poll(fd: i32, writing: bool) -> (bool, Option<Reply>) {
+        if fd < 0 { return (false, .None) }
+        let .Ok(poller) = try std.sys.Poll.open() else { return (false, .None) }
+        defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
+        let interest = if writing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+        if (try std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, interest)).is_err() {
+            return (false, .None)
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let n_opt: Option<u64> = try std.sys.Poll.wait(mut poller, mut events, .Some(50000000))
+        ((n_opt ?? 0) > 0, .None)
     }
 }
 

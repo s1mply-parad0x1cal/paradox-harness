@@ -49,6 +49,8 @@ pub fn decode_call(d: engine.Delta) -> Call fails { std.json.Bad, Problem } {
         content: if d.name == "fs_edit" { a.field("replacement")?.as_str()? }
             else if d.name == "fs_write" { a.field("content")?.as_str()? } else { "" },
         fuzzy: a.bool_or("fuzzy", false)?, pattern: a.str_or("pattern", "")?,
+        glob: a.str_or("glob", "")?, max_results: a.u64_or("max_results", 0)?,
+        files_only: a.bool_or("files_only", false)?,
         action: a.str_or("action", "")?, name: a.str_or("name", "")?,
         op: a.str_or("op", "")?, rev: a.str_or("rev", "")?,
         staged: a.bool_or("staged", false)?, limit: a.u64_or("limit", 10)?,

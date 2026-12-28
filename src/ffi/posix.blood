@@ -114,9 +114,9 @@ priv fn socket_prompt(input: Request, start: u64) -> Reply
     await_approval(listener, uid, request, start)?
 }
 
-pub layer SocketApprovalGate: ApprovalGate needs { std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Random } {
+pub layer SocketApprovalGate: ApprovalGate needs { std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Poll } {
     fn ask(request: Request) -> Reply {
-        provide { PeerOnly } { socket_prompt(request, std.sys.Clock.now()) ?? Reply.Reject }
+        provide { PollPeer } { socket_prompt(request, std.sys.Clock.now()) ?? Reply.Reject }
     }
 }
 
