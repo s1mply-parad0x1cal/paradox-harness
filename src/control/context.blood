@@ -35,6 +35,9 @@ pub struct Context {
     pub prefix: str, pub tools: str, pub skills: Vec<Skill> = [],
     pub seen: Vec<str> = [], pub messages: Vec<str> = [],
     pub limit: u64 = 32768, pub thinking: str = "default",
+    pub cached_prefix_len: u64 = 0, pub cached_prefix_tokens: u64 = 0,
+    pub cached_tools_len: u64 = 0, pub cached_tools_tokens: u64 = 0,
+    pub msg_tokens: Vec<u64> = [],
 }
 
 pub fn skill(text: str, path: str) -> Option<Skill> {
@@ -90,6 +93,7 @@ pub fn freeze() -> Context needs { std.sys.Fs } {
             }
         }
     }
+    sync_token_cache(mut c)
     move c
 }
 

@@ -110,3 +110,23 @@ data: [DONE]
         assert ledger.restore("batch")?.context.messages[1].contains("ledger changed")
     }
 }
+
+test "light turn start avoids rewriting snapshot until turn end and recovers cleanly if interrupted" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        ledger.init()?
+        let run = saved_run("light")
+        let target = Model { id: "local", port: 8123 }
+        ledger.checkpoint(run, target, true)?
+        let before_snap = sql.scalar<str>("SELECT snapshot FROM chat_sessions WHERE session='light'", [])?
+        ledger.begin_turn_light("light", 2)?
+        let mid_snap = sql.scalar<str>("SELECT snapshot FROM chat_sessions WHERE session='light'", [])?
+        assert mid_snap == before_snap
+        let recovered = ledger.restore("light")?
+        assert recovered.interrupted && recovered.turn == 1
+        run.turn = 2
+        run.interrupted = false
+        ledger.checkpoint(run, target, false)?
+        let final_snap = ledger.restore("light")?
+        assert !final_snap.interrupted && final_snap.turn == 2
+    }
+}

@@ -59,8 +59,41 @@ pub fn token_cost(text: str) -> u64 {
     (weight+2)/3+8
 }
 
+pub fn sync_token_cache(mut c: Context) {
+    if c.cached_prefix_len != c.prefix.len() || c.cached_prefix_tokens == 0 {
+        c.cached_prefix_len = c.prefix.len()
+        c.cached_prefix_tokens = token_cost(c.prefix)
+    }
+    if c.cached_tools_len != c.tools.len() || c.cached_tools_tokens == 0 {
+        c.cached_tools_len = c.tools.len()
+        c.cached_tools_tokens = token_cost(c.tools)
+    }
+    if c.msg_tokens.len() > c.messages.len() {
+        c.msg_tokens.truncate(c.messages.len())
+    }
+    while c.msg_tokens.len() < c.messages.len() {
+        let idx = c.msg_tokens.len()
+        c.msg_tokens.push(token_cost(c.messages[idx]))
+    }
+}
+
+priv fn prefix_tools_cost(c: Context) -> u64 {
+    let p = if c.cached_prefix_tokens > 0 && c.cached_prefix_len == c.prefix.len() {
+        c.cached_prefix_tokens
+    } else { token_cost(c.prefix) }
+    let t = if c.cached_tools_tokens > 0 && c.cached_tools_len == c.tools.len() {
+        c.cached_tools_tokens
+    } else { token_cost(c.tools) }
+    p + t
+}
+
+priv fn msg_cost_at(c: Context, i: u64) -> u64 {
+    if i < c.msg_tokens.len() && c.msg_tokens[i] > 0 { return c.msg_tokens[i] }
+    token_cost(c.messages[i])
+}
+
 pub fn local_count(c: Context, messages: Vec<str>) -> u64 {
-    let n = token_cost(c.prefix)+token_cost(c.tools)
+    let n = prefix_tools_cost(c)
     for entry in messages { n += token_cost(entry) }
     n
 }
@@ -80,15 +113,21 @@ pub fn valid_metrics(m: engine.Metrics) -> bool {
     true
 }
 
-priv fn anchor_local_count(c: Context) -> u64 {
-    let base: Vec<str> = []
-    for i in 0..c.metrics.messages { base.push(c.messages[i].clone()) }
-    for k in 0..c.metrics.reductions {
+priv fn range_projected_cost(c: Context, msg_count: u64, red_count: u64) -> u64 {
+    let costs: Vec<u64> = []
+    for i in 0..msg_count { costs.push(msg_cost_at(c, i)) }
+    for k in 0..red_count {
         for item in c.reductions[k].omitted {
-            if item.index < base.len() { base[item.index] = item.marker.clone() }
+            if item.index < costs.len() { costs[item.index] = token_cost(item.marker) }
         }
     }
-    local_count(c, base)
+    let total = prefix_tools_cost(c)
+    for v in costs { total += v }
+    total
+}
+
+priv fn anchor_local_count(c: Context) -> u64 {
+    range_projected_cost(c, c.metrics.messages, c.metrics.reductions)
 }
 
 pub fn reduced_credit(raw_saved: u64, prompt: u64, local_anchor: u64) -> u64 {
@@ -105,7 +144,7 @@ pub fn estimate(c: Context) -> u64 {
         if c.metrics.messages <= c.messages.len() && c.metrics.reductions <= c.reductions.len() &&
             c.metrics.policy == c.thinking {
             let gross = u.prompt
-            for i in c.metrics.messages..c.messages.len() { gross += token_cost(c.messages[i]) }
+            for i in c.metrics.messages..c.messages.len() { gross += msg_cost_at(c, i) }
             if c.metrics.reductions == c.reductions.len() { return gross }
             let local_anchor = anchor_local_count(c)
             let credit = 0u64
@@ -114,12 +153,11 @@ pub fn estimate(c: Context) -> u64 {
                 let raw_saved = if cut.before > cut.after { cut.before - cut.after } else { 0 }
                 credit += reduced_credit(raw_saved, u.prompt, local_anchor)
             }
-            let floor = std.num.min(gross, token_cost(c.prefix) + token_cost(c.tools))
+            let floor = std.num.min(gross, prefix_tools_cost(c))
             return gross - std.num.min(credit, gross - floor)
         }
     }
-    if c.reductions.is_empty() { return local_count(c, c.messages) }
-    local_count(c, projected(c))
+    range_projected_cost(c, c.messages.len(), c.reductions.len())
 }
 
 pub fn reserve(c: Context) -> u64 { std.num.min(512, c.limit/16) }

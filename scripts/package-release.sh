@@ -78,10 +78,7 @@ if [[ -z "$PIN" || ( "$COMPILER" != "blood $PIN" && "$COMPILER" != "blood $PIN "
     echo "error: expected Blood $PIN from package.blood" >&2
     exit 1
 fi
-echo "==> Running BLOOD_CPU=generic blood check..."
-BLOOD_CPU=generic blood check
-
-echo "==> Building portable binary (BLOOD_CPU=generic)..."
+echo "==> Building portable binary (BLOOD_CPU=generic; includes full type/access check)..."
 BLOOD_CPU=generic blood build -o ./pdxh
 
 ACTUAL_VER="$(./pdxh --version)"

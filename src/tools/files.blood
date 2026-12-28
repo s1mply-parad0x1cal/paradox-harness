@@ -77,10 +77,22 @@ pub fn lines(text: str, first: u64, last: u64) -> str fails { Problem } {
     if first == 0 || (last != 0 && last < first) { fail .Invalid }
     let result = "stamp: ${stamp(text)}\n"
     let n = 0u64
-    for line in scrub(text).lines() {
+    let pem = false
+    for line in text.lines() {
         n += 1
+        let has_dashes = line.contains("-----")
+        let lower_dash = if has_dashes { std.text.ascii_lower_str(line) } else { "" }
+        if has_dashes && lower_dash.contains("-----begin") && lower_dash.contains("private key") {
+            pem = true
+        }
         if last > 0 && n > last { break }
-        if n >= first { result.push("$n: $line\n") }
+        if n >= first {
+            let clean = if pem { "[redacted]" } else { strip_trailing_nl(scrub(line)) }
+            result.push("$n: $clean\n")
+        }
+        if has_dashes && lower_dash.contains("-----end") && lower_dash.contains("private key") {
+            pem = false
+        }
     }
     result
 }

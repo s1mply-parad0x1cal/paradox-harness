@@ -101,6 +101,24 @@ test "asymmetric reduction credit handles 256K bounds and probe retries transien
     }
 }
 
+test "incremental token cache matches uncached estimate across reductions" {
+    let c = Context { prefix: "frozen system prompt", tools: schemas(), limit: 32768 }
+    for i in 0..40 {
+        c.messages.push(message("user", "turn message number $i with code fn foo(x: u64) -> u64"))
+    }
+    let uncached = estimate(c)
+    sync_token_cache(mut c)
+    assert c.msg_tokens.len() == 40 && c.cached_prefix_tokens > 0 && c.cached_tools_tokens > 0
+    assert estimate(c) == uncached
+    c.metrics = engine.Metrics { messages: 20, reductions: 0, policy: "default",
+        usage: .Some(engine.Usage { prompt: 1200, generated: 10, cached: .None, reasoning: .None }) }
+    let anchored_cached = estimate(c)
+    c.msg_tokens.clear()
+    c.cached_prefix_tokens = 0
+    c.cached_tools_tokens = 0
+    assert estimate(c) == anchored_cached
+}
+
 namespace pdxh.engine
 
 test "SSE usage frame preserves cached and reasoning counts without trace text" {
