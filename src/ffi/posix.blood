@@ -1011,8 +1011,11 @@ priv fn mask_git_secrets_dir(dir: std.os.DirFd, root_dev: u64, prefix: str, dept
             let fd = std.os.from_raw(raw)
             defer std.os.close_quiet(move fd)
             let st = fd.fstat()?
+            let kind = std.sys.stat_meta(st).kind
+            // Fail closed if a listed file was concurrently replaced with a directory or special file.
+            if kind != .File { fail std.sys.io(.Denied, path) }
             if std.sys.stat_nlink(st) != 1 { masked = true }
-            if masked && std.sys.stat_meta(st).kind == .File {
+            if masked {
                 mount_fs("/tmp/blank", "/proc/self/fd/$raw", "", 4096, "")?
             }
         } else if masked {
@@ -1020,9 +1023,8 @@ priv fn mask_git_secrets_dir(dir: std.os.DirFd, root_dev: u64, prefix: str, dept
             let fd = std.os.from_raw(raw)
             defer std.os.close_quiet(move fd)
             let kind = std.sys.Fs.stat_fd(fd)?.kind
-            if kind == .Dir || kind == .File {
-                mount_fs(if kind == .Dir { "/tmp/empty" } else { "/tmp/blank" }, "/proc/self/fd/$raw", "", 4096, "")?
-            }
+            if kind != .Dir && kind != .File { fail std.sys.io(.Denied, path) }
+            mount_fs(if kind == .Dir { "/tmp/empty" } else { "/tmp/blank" }, "/proc/self/fd/$raw", "", 4096, "")?
         } else if e.kind == .Dir {
             let sub = beneath_dir(dir, e.name)?
             defer std.os.DirFd.close_quiet(move sub)

@@ -155,6 +155,29 @@ test "memfd copy_sealed revalidates parent against workspace root after host ren
     }
 }
 
+test "git sandbox masks secret directories including .env.local directories" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let ws = tmp.path()
+        let git_init = std.sys.command("git")
+        git_init.cwd = ws.clone()
+        git_init.args = ["init", "-q"]
+        assert std.sys.run_bytes(git_init, 4096)?.status == .Code(0)
+        std.sys.Fs.make_dir_all("$ws/.env.local")?
+        std.sys.write_text("$ws/.env.local/creds.txt", "SECRET_DIR_LEAK")?
+        std.sys.write_text("$ws/visible.txt", "ok\n")?
+        let cmd = std.sys.command(std.sys.Fs.resolve("pdxh")?)
+        cmd.cwd = ws
+        cmd.args = ["__git_sandbox", "status", "--short", "--untracked-files=all"]
+        cmd.timeout_ns = 8000000000
+        let out = std.sys.run_bytes(cmd, 8192)?
+        assert out.status == .Code(0)
+        let txt = std.text.from_utf8_slice(out.stdout)?
+        assert txt.contains("visible.txt") && !txt.contains("creds.txt") && !txt.contains("SECRET_DIR_LEAK")
+    }
+}
+
 namespace pdxh
 
 pub fn test_ready(fd: std.os.Fd) -> bool needs { std.os.Libc } {
