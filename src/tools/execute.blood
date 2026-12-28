@@ -33,7 +33,10 @@ pub fn tool_gate_label(run: Run, call: Call) -> str {
     let shell = call.tool == "shell_exec"
     let git_tool = call.tool == "git_inspect"
     if git_tool && (!call.path.is_empty() && !relative(call.path) || run.tier == .Tier0_PureSim) { return "deny" }
-    if call.tool == "code_search" && !call.path.is_empty() && !relative(call.path) { return "deny" }
+    if call.tool == "code_search" {
+        let sp = normalize_search_path(call.path)
+        if !sp.is_empty() && !relative(sp) { return "deny" }
+    }
     if shell && (run.dry || call.background) { return "deny" }
     if run.smoke && ((file && call.path != "value.txt") || write ||
         (shell && (call.command != "grep -qx green value.txt" || call.background)) ||
@@ -96,7 +99,10 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
     let shell = call.tool == "shell_exec"
     let git_tool = call.tool == "git_inspect"
     if git_tool && !call.path.is_empty() && !relative(call.path) { action = .Outside }
-    if call.tool == "code_search" && !call.path.is_empty() && !relative(call.path) { action = .Outside }
+    if call.tool == "code_search" {
+        let sp = normalize_search_path(call.path)
+        if !sp.is_empty() && !relative(sp) { action = .Outside }
+    }
     if shell { action = .Shell }
     if ctl && (call.action == "undo_turn" || call.action == "verify_subagent") { action = .Destructive }
     if run.smoke && ((file && call.path != "value.txt") || write ||
@@ -161,11 +167,12 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
         return "pruned"
     }
     if call.tool == "code_search" {
-        if call.path.is_empty() && call.glob.is_empty() && call.max_results == 0 && !call.files_only {
+        let sp = normalize_search_path(call.path)
+        if sp.is_empty() && call.glob.is_empty() && call.max_results == 0 && !call.files_only {
             return code_search(run.fs, call.pattern)?
         }
         return code_search_with(run.fs, call.pattern, SearchOptions {
-            path: call.path.clone(), glob: call.glob.clone(),
+            path: move sp, glob: call.glob.clone(),
             max_results: call.max_results, files_only: call.files_only,
         })?
     }

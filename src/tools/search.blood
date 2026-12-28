@@ -85,15 +85,16 @@ priv fn load_ancestor_ignores(fs: OverlayFs, dir: str, mut ignore: walk.Ignore) 
     }
 }
 
-priv fn clean_search_path(raw: str) -> str {
+pub fn normalize_search_path(raw: str) -> str {
     let p = raw.trim().clone()
+    while p.starts_with("./") { p = p[2..p.len()].clone() }
     while p.len() > 1 && p.ends_with("/") { p = p[0..p.len() - 1].clone() }
     if p == "." { "" } else { move p }
 }
 
 priv fn scoped_paths(fs: OverlayFs, raw_path: str, mut truncated: bool) -> Vec<str>
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    let target = clean_search_path(raw_path)
+    let target = normalize_search_path(raw_path)
     let paths: Vec<str> = []
     if !target.is_empty() {
         if !relative(target) { fail .Outside }

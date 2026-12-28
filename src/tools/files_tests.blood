@@ -179,6 +179,19 @@ test "scoped code_search filters path glob max_results files_only and reports tr
         assert files.status == 0 && files.output.contains("src/a/one.blood\n") && !files.output.contains(":1:")
         let bad = execute(mut run, Call { tool: "code_search", id: "4", pattern: "x", path: "../etc" })?
         assert bad.status != 0
+        let ok_paths: Vec<str> = [".", "./", "src/", "./src/"]
+        for oi in 0..ok_paths.len() {
+            let c = Call { tool: "code_search", id: "ok-$oi", pattern: "fn target_", path: ok_paths[oi].clone() }
+            assert tool_gate_label(run, c) == "allow"
+            let res = execute(mut run, c)?
+            assert res.status == 0 && res.output.contains("src/a/one.blood:1:")
+        }
+        let bad_paths: Vec<str> = ["../etc", "/etc", ".git/", "./../etc", ".//etc"]
+        for bi in 0..bad_paths.len() {
+            let c = Call { tool: "code_search", id: "bad-$bi", pattern: "x", path: bad_paths[bi].clone() }
+            assert tool_gate_label(run, c) == "deny"
+            assert execute(mut run, c)?.status != 0
+        }
     }
 }
 
