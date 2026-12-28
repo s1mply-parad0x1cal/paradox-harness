@@ -111,7 +111,12 @@ pub fn exchange_ev(mut run: Run, model: str) -> Option<str>
     }
     run.context.messages.push("{\"role\":\"assistant\",\"content\":${std.json.encode(reply.answer)},\"tool_calls\":[$payload]}")
     sync_token_cache(mut run.context)
-    for d in reply.calls {
+    let total_calls = reply.calls.len()
+    let prev_footer = run.emit_ctx_footer
+    defer { run.emit_ctx_footer = prev_footer }
+    for idx in 0..total_calls {
+        let d = reply.calls[idx]
+        run.emit_ctx_footer = idx + 1 == total_calls
         let call = decode_call(d)?
         let r = if EventSink.is_json() { execute_ev(mut run, call)? } else { execute(mut run, call)? }
         let answer = std.json.encode(r.output)
@@ -136,6 +141,7 @@ pub fn replay_run_with(tape: str, max_turns: u64, cfg: EffectiveConfig) -> str
     fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
     ledger.init()?
     let run = Run { session: "replay", turn: 1, tier: .Tier0_PureSim, config: cfg.clone(), max_turns, fs: overlay(), context: freeze() }
+    if cfg.thinking_set { run.context.thinking = cfg.thinking.clone() }
     if cfg.context_cap > 0 {
         run.context.budget.requested = cfg.context_cap
         run.context.limit = effective_limit(run.context.budget)

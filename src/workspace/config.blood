@@ -4,11 +4,18 @@ pub struct ConfigError {
     pub detail: str,
 }
 
+pub fn normalize_thinking_mode(raw: str) -> Option<str> {
+    if raw == "auto" || raw == "default" { .Some("default") }
+    else if raw == "on" || raw == "off" || raw == "verifier" { .Some(raw.clone()) }
+    else { .None }
+}
+
 pub struct ConfigLayer {
     pub default_model: Option<str> = .None,
     pub engine_port: Option<u16> = .None,
     pub verifier_port: Option<u16> = .None,
     pub verifier_model: Option<str> = .None,
+    pub thinking: Option<str> = .None,
     pub sandbox_profile: Option<str> = .None,
     pub sandbox_fs: Option<str> = .None,
     pub build_cache: Option<bool> = .None,
@@ -24,6 +31,8 @@ pub struct EffectiveConfig {
     pub verifier_port_set: bool = false,
     pub verifier_model: str = "",
     pub verifier_model_set: bool = false,
+    pub thinking: str = "default",
+    pub thinking_set: bool = false,
     pub sandbox_profile: str = "build",
     pub sandbox_fs: str = "overlay",
     pub build_cache: bool = true,
@@ -151,6 +160,12 @@ pub fn parse_config_toml(path: str, text: str) -> ConfigLayer fails { ConfigErro
             let toml.Value.Str { v } = entry.value else { fail cfg_err("$path: '$key' must be a string") }
             if !valid_model_name(v) { fail cfg_err("$path: invalid value for '$key'") }
             layer.verifier_model = .Some(v.clone())
+        } else if key == "thinking" {
+            let toml.Value.Str { v } = entry.value else { fail cfg_err("$path: '$key' must be off|on|auto|default|verifier") }
+            let .Some(norm) = normalize_thinking_mode(v) else {
+                fail cfg_err("$path: '$key' must be off, on, auto, default, or verifier")
+            }
+            layer.thinking = .Some(move norm)
         } else if key == "sandbox_profile" {
             let toml.Value.Str { v } = entry.value else { fail cfg_err("$path: '$key' must be \"build\" or \"strict\"") }
             if v != "build" && v != "strict" { fail cfg_err("$path: '$key' must be \"build\" or \"strict\"") }
@@ -182,6 +197,7 @@ pub fn apply_layer(mut dst: ConfigLayer, src: ConfigLayer) {
     if src.engine_port is .Some(v) { dst.engine_port = .Some(v) }
     if src.verifier_port is .Some(v) { dst.verifier_port = .Some(v) }
     if src.verifier_model is .Some(v) { dst.verifier_model = .Some(v.clone()) }
+    if src.thinking is .Some(v) { dst.thinking = .Some(v.clone()) }
     if src.sandbox_profile is .Some(v) { dst.sandbox_profile = .Some(v.clone()) }
     if src.sandbox_fs is .Some(v) { dst.sandbox_fs = .Some(v.clone()) }
     if src.build_cache is .Some(v) { dst.build_cache = .Some(v) }
@@ -212,6 +228,12 @@ pub fn env_config_layer() -> (ConfigLayer, bool) needs { std.sys.Env } fails { C
     if std.sys.Env.var("PDXH_VERIFIER_MODEL") is .Some(raw) {
         if !valid_model_name(raw) { fail cfg_err("env PDXH_VERIFIER_MODEL: invalid model name") }
         layer.verifier_model = .Some(raw.clone())
+    }
+    if std.sys.Env.var("PDXH_THINK") is .Some(raw) {
+        let .Some(norm) = normalize_thinking_mode(raw.trim()) else {
+            fail cfg_err("env PDXH_THINK: must be off, on, auto, default, or verifier")
+        }
+        layer.thinking = .Some(move norm)
     }
     if std.sys.Env.var("PDXH_SANDBOX_PROFILE") is .Some(raw) {
         if raw != "build" && raw != "strict" { fail cfg_err("env PDXH_SANDBOX_PROFILE: must be build or strict") }
@@ -254,6 +276,8 @@ pub fn merge_config(xdg: ConfigLayer, repo: ConfigLayer, env: ConfigLayer, cli: 
         verifier_port_set: merged.verifier_port.is_some(),
         verifier_model: (merged.verifier_model ?? "").clone(),
         verifier_model_set: merged.verifier_model.is_some(),
+        thinking: (merged.thinking ?? "default").clone(),
+        thinking_set: merged.thinking.is_some(),
         sandbox_profile: (merged.sandbox_profile ?? "build").clone(),
         sandbox_fs: (merged.sandbox_fs ?? "overlay").clone(),
         build_cache: merged.build_cache ?? true,
@@ -285,6 +309,7 @@ pub fn effective_verifier_config(cfg: EffectiveConfig, primary_port: u16, primar
 }
 
 pub fn configure_budget_with(mut c: Context, cfg: EffectiveConfig) needs { std.sys.Env } fails { Problem } {
+    if cfg.thinking_set { c.thinking = cfg.thinking.clone() }
     if cfg.context_cap > 0 { c.budget.requested = cfg.context_cap }
     let cap_opt: Option<str> = if cfg.context_cap > 0 { .Some("${cfg.context_cap}") } else { .None }
     c.budget = settings(c.budget, cap_opt, std.sys.Env.var("PDXH_MAX_TOKENS"),

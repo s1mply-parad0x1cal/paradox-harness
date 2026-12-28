@@ -102,7 +102,10 @@ priv fn probe_engine(opts: DoctorOptions, mut checks: Vec<DoctorCheck>)
         checks.push(DoctorCheck { id: "engine.endpoint", status: "FAIL", detail: "invalid PDXH_ENGINE_PORT", hint: "set PDXH_ENGINE_PORT to an integer in 1..65535" })
         return
     }
-    let req = http.ClientRequest.get("http://127.0.0.1:$port/v1/models")
+    let req = match try http.ClientRequest.get("http://127.0.0.1:$port/v1/models").with_header("X-Paradox-Client", "pdxh") {
+        .Ok(r) => move r,
+        .Err(_) => http.ClientRequest.get("http://127.0.0.1:$port/v1/models"),
+    }
     req.timeout = http.ClientTimeout { connect_ms: 80, headers_ms: 170, idle_ms: 150, total_ms: 240 }
     let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(524288) }
     let online: Option<u64> = try {
@@ -127,7 +130,10 @@ priv fn probe_engine(opts: DoctorOptions, mut checks: Vec<DoctorCheck>)
         return
     }
     if vcfg.custom_port && vcfg.port != port {
-        let vreq = http.ClientRequest.get("http://127.0.0.1:${vcfg.port}/v1/models")
+        let vreq = match try http.ClientRequest.get("http://127.0.0.1:${vcfg.port}/v1/models").with_header("X-Paradox-Client", "pdxh") {
+            .Ok(r) => move r,
+            .Err(_) => http.ClientRequest.get("http://127.0.0.1:${vcfg.port}/v1/models"),
+        }
         vreq.timeout = http.ClientTimeout { connect_ms: 80, headers_ms: 170, idle_ms: 150, total_ms: 240 }
         let vonline: Option<Vec<Model>> = try {
             let stream = http.HttpStream.open(vreq, config)?

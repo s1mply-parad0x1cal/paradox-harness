@@ -29,10 +29,13 @@ test "invalid capacities pressure ordering and output budgets fail closed" {
 }
 
 test "generation shrinks to keep follow-up space and never sends an exhausted request" {
+    let wide = Context { prefix: "p", tools: "[]", limit: 32768 }
+    assert desired_output(wide) == 4096
+    assert output_budget(wide, 1500) == 4096
     let c = Context { prefix: "p", tools: "[]", limit: 4096 }
-    assert output_budget(c, 1500) == 1024
+    assert output_budget(c, 1500) == 2135
     c.thinking = "on"
-    assert output_budget(c, 1500) == 2048
+    assert output_budget(c, 1500) == 2135
     c.budget.output = 1024
     assert output_budget(c, 1500) == 1024
     for used in 3000..4200 {
@@ -99,6 +102,19 @@ test "asymmetric reduction credit handles 256K bounds and probe retries transien
         probe_budget(mut run, Model { id: "q", port })
         assert !run.probed && run.context.limit == 32768
     }
+}
+
+test "wire contract capacity parsing, verifier thinking, and config modes" {
+    assert paradox_state_capacity("{\"max_ctx\":65536}")? == 65536
+    assert paradox_state_capacity("{\"max_ctx\":524288}")? == 262144
+    assert normalize_thinking_mode("auto") == .Some("default")
+    assert normalize_thinking_mode("verifier") == .Some("verifier")
+    assert normalize_thinking_mode("bogus").is_none()
+    assert parse_config_toml("c.toml", "thinking = \"verifier\"\n")?.thinking == .Some("verifier")
+    let v_on = verifier_body("m", "t", "e", true)
+    assert v_on.contains("\"enable_thinking\":true") && v_on.contains("\"max_tokens\":1536")
+    let v_off = verifier_body("m", "t", "e", false)
+    assert v_off.contains("\"enable_thinking\":false") && v_off.contains("\"max_tokens\":512")
 }
 
 test "incremental token cache matches uncached estimate across reductions" {

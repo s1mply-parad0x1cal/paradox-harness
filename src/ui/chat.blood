@@ -88,9 +88,9 @@ priv fn slash(mut run: Run, active_port: u16, input: str)
         run.scopes.clear()
         Console.say("Tier $arg")
     } else if cmd == "/think" {
-        if arg != "on" && arg != "off" && arg != "verifier" { fail .Invalid }
-        run.context.thinking = Console.policy(arg)
-        Console.say("Thinking $arg")
+        let .Some(norm) = normalize_thinking_mode(arg) else { fail .Invalid }
+        run.context.thinking = Console.policy(norm)
+        Console.say("Thinking $norm")
     } else if cmd == "/skill" {
         let body = load_skill(run.context, run.fs, arg)?
         let entry = message("user", compact(scrub(body)))

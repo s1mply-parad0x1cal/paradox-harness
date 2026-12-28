@@ -70,6 +70,32 @@ test "scrub secrets before saving a long log" {
     }
 }
 
+test "structured scrub preserves docs and code identifiers while redacting real credentials" {
+    let benign = "pub fn token_cost() -> u64\nlet secret_count = 1\nkeep secrets out of the transcript\ntoken budgeting and asia region\ndisk-cache and hf_cache\ntoken: Option<str>\nsk- short\nRootfs & Secret Masking\n"
+    assert scrub(benign) == benign
+    let secrets: Vec<str> = [
+        "ghp_1234567890abcdef1234567890abcdef1234",
+        "github_pat_1234567890abcdef1234",
+        "AKIAIOSFODNN7EXAMPLE",
+        "ASIA1234567890ABCDEF",
+        "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGqe",
+        "sk-proj-12345678901234567890",
+        "xoxb-1234567890-abcdef",
+        "hf_1234567890abcdefghij",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig",
+        "Authorization: Bearer sensitive123",
+        "Bearer eyJhbGciOiJIUzI1NiJ9",
+        "password=mysecret123",
+        "API_KEY=\"topsecret123\"",
+        "https://user:pass@example.com/repo",
+    ]
+    for s in secrets {
+        assert scrub(s) == "[redacted]\n"
+    }
+    let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n"
+    assert scrub(pem) == "[redacted]\n[redacted]\n[redacted]\n"
+}
+
 pub layer Accept: gate.ApprovalGate {
     fn ask(request: gate.Request) -> gate.Reply { let _ = request; .AllowOnce }
 }
