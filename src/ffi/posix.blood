@@ -681,9 +681,11 @@ priv fn put_mode(path: str, mode: u32) needs { SandboxSys } fails { std.os.Errno
 }
 
 // Reuse a single sealed memfd per file, independent of repository file count.
-priv fn copy_sealed_in(dir: std.os.DirFd, leaf: str, path: str, dest: str)
+// Always resolve via root-relative pinned_open so concurrent host renames of a
+// parent directory outside the workspace root cannot escape confinement.
+priv fn copy_sealed(root: std.os.DirFd, path: str, dest: str)
     needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
-    let input = open_regular(dir, leaf, .Read, 0)?
+    let input = pinned_open(root, path, .Read, 0)?
     defer std.os.close_quiet(move input)
     let info = std.sys.Fs.stat_fd(input)?
     let raw = SandboxSys.memory(c"pdxh-copy", 3)?
@@ -700,7 +702,7 @@ priv fn copy_sealed_in(dir: std.os.DirFd, leaf: str, path: str, dest: str)
     std.os.fchmod(out.borrow().raw_fd(), if (info.mode & 73) == 0 { 420 } else { 493 })?
 }
 
-priv fn populate_dir(dir: std.os.DirFd, root_dev: u64, prefix: str, depth: u64, overlay_mode: bool, keep_tc: bool)
+priv fn populate_dir(root: std.os.DirFd, dir: std.os.DirFd, root_dev: u64, prefix: str, depth: u64, overlay_mode: bool, keep_tc: bool)
     needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
     if depth > 100 { fail std.sys.io(.Denied, "workspace depth") }
     let entries = dir.list_dir()?
@@ -724,7 +726,7 @@ priv fn populate_dir(dir: std.os.DirFd, root_dev: u64, prefix: str, depth: u64, 
                     mount_fs("/tmp/blank", "/proc/self/fd/$raw", "", 4096, "")?
                 }
             } else if !overlay_mode {
-                copy_sealed_in(dir, e.name, path, dest)?
+                copy_sealed(root, path, dest)?
             }
         } else if masked {
             if overlay_mode && e.kind == .Symlink {
@@ -745,7 +747,7 @@ priv fn populate_dir(dir: std.os.DirFd, root_dev: u64, prefix: str, depth: u64, 
             defer std.os.DirFd.close_quiet(move sub)
             if std.sys.stat_dev(sub.borrow().fstat()?) != root_dev { fail std.sys.io(.Denied, path) }
             if !overlay_mode { std.sys.Fs.create_dir(dest)? }
-            populate_dir(sub, root_dev, path, depth + 1, overlay_mode, false)?
+            populate_dir(root, sub, root_dev, path, depth + 1, overlay_mode, false)?
         }
     }
 }
@@ -773,11 +775,11 @@ priv fn mount_workspace(source: std.os.DirFd, mode: str, scratch_opts: str, keep
         let merged = root_dir("/tmp/root/work")?
         defer std.os.DirFd.close_quiet(move merged)
         let dev = std.sys.stat_dev(merged.borrow().fstat()?)
-        populate_dir(merged, dev, "", 0, true, keep_tc)?
+        populate_dir(merged, merged, dev, "", 0, true, keep_tc)?
     } else {
         mount_fs("tmpfs", "/tmp/root/work", "tmpfs", 6, scratch_opts)?
         let dev = std.sys.stat_dev(source.borrow().fstat()?)
-        populate_dir(source, dev, "", 0, false, false)?
+        populate_dir(source, source, dev, "", 0, false, false)?
     }
     mounted
 }
