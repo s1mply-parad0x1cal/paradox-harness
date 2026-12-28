@@ -170,7 +170,7 @@ pub fn begin_turn_light(session: str, turn: i64) needs { sql.Db, std.sys.Clock }
     })?
 }
 
-pub fn verified(session: str) -> pdxh.ChatSnapshot
+priv fn verified_checked(session: str) -> (pdxh.ChatSnapshot, bool)
     needs { sql.Db } fails { sql.Error, pdxh.Problem } {
     let row = sql.query_opt<StoredChat>("SELECT snapshot,checksum,interrupted FROM chat_sessions WHERE session=?", [sql.text(session)])?
     let .Some(record) = row else { fail pdxh.Problem.Missing }
@@ -204,13 +204,12 @@ pub fn verified(session: str) -> pdxh.ChatSnapshot
         if index < previous || index >= saved.context.messages.len() { fail pdxh.Problem.Invalid }
         previous = index+1
     }
-    if saved.interrupted && saved.prompts.len() < saved.turn.to_u64() {
-        while saved.prompts.len() < saved.turn.to_u64() {
-            saved.prompts.push(saved.context.messages.len())
-            saved.context.messages.push(pdxh.message("user", "Turn ${saved.prompts.len()} was interrupted before completion."))
-        }
-        pdxh.sync_token_cache(mut saved.context)
-    }
+    (move saved, light_interrupted)
+}
+
+pub fn verified(session: str) -> pdxh.ChatSnapshot
+    needs { sql.Db } fails { sql.Error, pdxh.Problem } {
+    let (saved, _) = verified_checked(session)?
     move saved
 }
 
@@ -218,7 +217,7 @@ priv const LEGACY_PRUNE_NOTICE: str = "Legacy v1 compaction omitted earlier tool
 
 pub fn restore(session: str) -> pdxh.ChatSnapshot
     needs { sql.Db } fails { sql.Error, pdxh.Problem } {
-    let saved = verified(session)?
+    let (saved, light_interrupted) = verified_checked(session)?
     if saved.version == 1 {
         let retained: Vec<str> = []
         for file in saved.context.seen {
@@ -250,7 +249,7 @@ pub fn restore(session: str) -> pdxh.ChatSnapshot
     if saved.staged {
         saved.context.messages.push(pdxh.message("user", "Unflushed dry-run files were discarded. Read the workspace again before editing."))
     }
-    if saved.interrupted && saved.prompts.len() < saved.turn.to_u64() {
+    if light_interrupted && saved.prompts.len() < saved.turn.to_u64() {
         while saved.prompts.len() < saved.turn.to_u64() {
             saved.prompts.push(saved.context.messages.len())
             saved.context.messages.push(pdxh.message("user", "Turn ${saved.prompts.len()} was interrupted before completion."))
