@@ -214,6 +214,8 @@ test "fs_edit reports current stamp on stale, matching lines on ambiguous, and a
         assert patch(blank_src, Call { tool: "fs_edit", id: "fb1", tag: stamp(blank_src), old: "  foo  \n", content: "\n", fuzzy: true })? == "a\n\nb\n"
         assert patch(blank_src, Call { tool: "fs_edit", id: "fb2", tag: stamp(blank_src), old: "  foo  \n", content: "", fuzzy: true })? == "a\nb\n"
         assert patch("  foo\nbar\n", Call { tool: "fs_edit", id: "fb3", tag: stamp("  foo\nbar\n"), old: "  foo  \n", content: "baz", fuzzy: true })? == "bazbar\n"
+        assert patch("  foo", Call { tool: "fs_edit", id: "fb4", tag: stamp("  foo"), old: "foo\n", content: "bar\n", fuzzy: true })? == "bar\n"
+        assert patch("a\n  foo", Call { tool: "fs_edit", id: "fb5", tag: stamp("a\n  foo"), old: "foo\n", content: "bar\n", fuzzy: true })? == "a\nbar\n"
         assert !schemas().contains("\"background\"")
         let bg = execute(mut run, Call { tool: "shell_exec", id: "s1", command: "true", timeout_ms: 1000, background: true })?
         assert bg.status != 0

@@ -150,9 +150,6 @@ pub fn patch(text: str, edit: Call) -> str fails { Problem } {
     if !fuzzy { fail .Missing }
     let had_trailing_nl = old.ends_with("\n")
     let norm_old = if had_trailing_nl { old[0..old.len() - 1].clone() } else { old.clone() }
-    let norm_rep = if had_trailing_nl && replacement.ends_with("\n") {
-        replacement[0..replacement.len() - 1].clone()
-    } else { replacement.clone() }
     let rows = text.split("\n")
     let wanted = norm_old.split("\n")
     if wanted.len() > 32 || rows.len() > 16384 || norm_old.trim().is_empty() { fail .Invalid }
@@ -168,20 +165,19 @@ pub fn patch(text: str, edit: Call) -> str fails { Problem } {
         }
     }
     let .Some(at) = hit else { fail .Missing }
+    let has_next_row = at + wanted.len() < rows.len()
+    let norm_rep = if had_trailing_nl && has_next_row && replacement.ends_with("\n") {
+        replacement[0..replacement.len() - 1].clone()
+    } else { replacement.clone() }
     let edited: Vec<str> = []
-    let merge_next = had_trailing_nl && !replacement.is_empty() && !replacement.ends_with("\n")
+    let merge_next = had_trailing_nl && has_next_row && !replacement.is_empty() && !replacement.ends_with("\n")
     let i = 0u64
     while i < rows.len() {
         if i == at {
             if merge_next {
                 let next_idx = at + wanted.len()
-                if next_idx < rows.len() {
-                    edited.push("${replacement}${rows[next_idx]}")
-                    i = next_idx + 1
-                    continue
-                }
-                edited.push(replacement.clone())
-                i = next_idx
+                edited.push("${replacement}${rows[next_idx]}")
+                i = next_idx + 1
                 continue
             }
             if !(had_trailing_nl && replacement.is_empty()) {
