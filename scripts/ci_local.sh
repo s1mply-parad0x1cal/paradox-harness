@@ -239,9 +239,16 @@ else
     cp -a "$resolved_tc" "$work/repo/.toolchain"
     # Copy only pure source packages (never host clang-compiled objs) into container cache.
     seed_pkg_cache "$work/blood-cache"
-    net_flag="--network none"
-    if [[ ! -d "$work/blood-cache/v1/pkgs" ]]; then
-        net_flag="--network bridge"
+    # Verify cache completeness against package.lock before disabling container networking.
+    net_flag="--network bridge"
+    if (
+        cd "$work/repo"
+        export PATH="$work/repo/.toolchain:$PATH"
+        export BLOOD_CACHE_DIR="$work/blood-cache"
+        unset XDG_CACHE_HOME || true
+        blood pkg fetch --offline >/dev/null 2>&1
+    ); then
+        net_flag="--network none"
     fi
     # Unconfined seccomp/apparmor/systempaths + tmpfs /tmp lets unprivileged
     # pdxh __sandbox_init create nested user/mount/pid/overlay namespaces and
