@@ -103,9 +103,15 @@ See [AGENTS.md](AGENTS.md) and [src/ffi/AGENTS.md](src/ffi/AGENTS.md) for concis
 
 ## 6. Required PR Verification Gates
 
-Always rebuild `./pdxh` **before** running `blood test --engine native` so subprocess tests
-(`__sandbox_init`, `__git_sandbox`, `doctor`, `cache`, `export`, PTY sessions) execute the freshly
-built binary:
+Validate against local CI **before pushing or opening a PR**—do not rely on remote GitHub Actions
+as the first validation pass. Run `./scripts/ci_local.sh --docker` (Ubuntu 24.04 container parity
+matching `.github/workflows/ci.yml`) or `./scripts/ci_local.sh` (native host) to execute the full
+build, test, lint, ELF linkage, and release-package/install smoke suite in an isolated temp copy
+without dirtying your working tree.
+
+When running steps manually, always rebuild `./pdxh` **before** running `blood test --engine native`
+so subprocess tests (`__sandbox_init`, `__git_sandbox`, `doctor`, `cache`, `export`, PTY sessions)
+execute the freshly built binary:
 
 ```sh
 if [ -x .toolchain/blood ]; then export PATH="$PWD/.toolchain:$PATH"; fi
