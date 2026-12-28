@@ -61,9 +61,9 @@ pub layer PosixShellAt(binary: str, cwd: str): Shell needs { std.sys.Process, st
 priv fn prepare_shell_cache(base: str, cfg: SandboxConfig) -> Option<ShellResult>
     needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     if !cfg.cache { return .None }
-    ensure_build_cache_at(base)?
-    let used = build_cache_bytes_at(base)?
-    if used > cfg.max_mib * 1048576 {
+    let limit = cfg.max_mib * 1048576
+    let used = prepare_build_cache_bytes_at(base, limit)?
+    if used > limit {
         let mib = used / 1048576
         return .Some(ShellResult { status: 125,
             output: "build cache quota exceeded ($mib MiB > ${cfg.max_mib} MiB): run `pdxh cache clean` (or `/cache clean`) or raise PDXH_CACHE_MAX_MIB" })
