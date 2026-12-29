@@ -13,6 +13,11 @@ All notable changes to `paradox-harness` (`pdxh`) are documented in this file.
   fixtures for streaming, compaction and structured events.
 
 ### Changed
+- Attestations now use `pdxh.attest.v2` and require operator-selected exact
+  successful shell checks after the final mutation. Historical v1 manifests
+  remain available for integrity review and cannot satisfy the provenance gate.
+- Automatic verification requires typed receipt expectations. Interactive model
+  verdicts remain advisory and cannot satisfy attestation requirements.
 - Tool calls use typed arguments and shared authorization rules. Restoring or forking
   an existing v1.0 session preserves its original tool schemas.
 - Blood modules use one namespace per file. Native tests synchronize on events.

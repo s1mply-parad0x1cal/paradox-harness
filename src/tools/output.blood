@@ -30,10 +30,10 @@ priv fn scratch_path(r: gate.ToolReceipt) -> str {
 
 pub fn post_execute(mut r: gate.ToolReceipt, raw: str, estimate: u64, limit: u64, spill: bool, rules: str)
     needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError, Problem } {
-    post_execute_clean(mut r, raw, false, estimate, limit, spill, rules)?
+    post_execute_clean(mut r, raw, false, estimate, limit, spill, rules, "")?
 }
 
-priv fn post_execute_clean(mut r: gate.ToolReceipt, raw: str, already_scrubbed: bool, estimate: u64, limit: u64, spill: bool, rules: str)
+priv fn post_execute_clean(mut r: gate.ToolReceipt, raw: str, already_scrubbed: bool, estimate: u64, limit: u64, spill: bool, rules: str, command: str)
     needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError, Problem } {
     let clean = if already_scrubbed { raw.clone() } else { scrub(raw) }
     let budget = 8192 - rules.len()
@@ -53,7 +53,7 @@ priv fn post_execute_clean(mut r: gate.ToolReceipt, raw: str, already_scrubbed: 
     if limit > 0 {
         r.output.push("\n[ctx: $estimate/$limit | turn: ${r.turn}]")
     }
-    ledger.record(r)?
+    if command.is_empty() { ledger.record(r)? } else { ledger.record_shell(r, command)? }
 }
 
 pub fn scratch(path: str) -> bool {

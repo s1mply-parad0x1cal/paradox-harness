@@ -1,5 +1,7 @@
 namespace pdxh
 
+priv const ATTEST_PROVENANCE_CHECK: str = "bash scripts/check-pins-and-provenance.sh --pins"
+
 priv fn attest_test_git(dir: str, args: Vec<str>) -> str
     needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command("/usr/bin/git")
@@ -72,15 +74,19 @@ test "pdxh attest-pr attests multi-turn WAL chain scrubs receipts exports 0600 m
             let missing_rcpt = try build_attestation(AttestOptions {
                 binary: bin.clone(), workspace: root.clone(),
                 base_revision: base_sha.clone(), head_revision: .None, session_filter: .None,
+                required_checks: [ATTEST_PROVENANCE_CHECK],
             })
             assert missing_rcpt.is_err()
 
-            // Record a status-0 shell_exec receipt carrying ANSI escape + secret token to verify scrubbing.
-            ledger.record(gate.ToolReceipt {
-                session: "s_attest_1", turn: 2, call_id: "sh1", tool: "shell_exec",
-                target: "\x1b[32mblood test --engine native\x1b[0m",
-                status: 0, output: "exit: 0\nAPI_KEY=sk-abcdefghijklmnopqrstuvwxyz123456\nall passed\n",
-            })?
+            // Record exact checks without exposing commands, terminal escapes or secrets.
+            ledger.record_shell(gate.ToolReceipt {
+                session: "s_attest_1", turn: 2, call_id: "sh1", tool: "shell_exec", target: ATTEST_PROVENANCE_CHECK,
+                status: 0, output: "exit: 0\n\x1b[32mall passed\x1b[0m\nAPI_KEY=sk-abcdefghijklmnopqrstuvwxyz123456\n",
+            }, ATTEST_PROVENANCE_CHECK)?
+            ledger.record_shell(gate.ToolReceipt {
+                session: "s_attest_1", turn: 2, call_id: "sh2", tool: "shell_exec", target: "blood check",
+                status: 0, output: "exit: 0\nok\n",
+            }, "blood check")?
             ledger.checkpoint(run, target, false)?
         }
 
@@ -90,7 +96,7 @@ test "pdxh attest-pr attests multi-turn WAL chain scrubs receipts exports 0600 m
         std.sys.write_text("$root/.pdxh/stage/publish-held.tmp", "untouched")?
         let gen_cmd = std.sys.command(bin)
         gen_cmd.cwd = root.clone()
-        gen_cmd.args = ["attest-pr", "--base", base_sha.clone(), "--session", "s_attest", "--out", out_rel.clone()]
+        gen_cmd.args = ["attest-pr", "--base", base_sha.clone(), "--session", "s_attest", "--require-check", ATTEST_PROVENANCE_CHECK, "--require-check", "blood check", "--out", out_rel.clone()]
         let gen_out = std.sys.run_bytes(gen_cmd, 16384)?
         assert std.text.from_utf8_slice(gen_out.stderr)? == ""
         assert gen_out.status == .Code(0)
@@ -104,16 +110,17 @@ test "pdxh attest-pr attests multi-turn WAL chain scrubs receipts exports 0600 m
         let manifest_text = std.sys.Fs.read_text(manifest_path)?
         assert !manifest_text.contains("\x1b") && !manifest_text.contains("sk-abcdefghijklm")
         let decoded = verify_attestation_json(manifest_text)?
-        assert decoded.schema == "pdxh.attest.v1" && decoded.base_commit == base_sha && decoded.head_commit == "WORKTREE"
+        assert decoded.schema == "pdxh.attest.v2" && decoded.base_commit == base_sha && decoded.head_commit == "WORKTREE"
         assert decoded.files.len() == 2
         assert decoded.files[0].path == "src/lib.blood" && decoded.files[0].intent_count == 2
         assert decoded.files[1].path == "src/lib_tests.blood" && decoded.files[1].initial_blake3 == "absent" && decoded.files[1].intent_count == 1
-        assert decoded.receipts.len() == 1 && decoded.receipts[0].target.starts_with("b3-")
+        assert decoded.receipts.len() == 2 && decoded.receipts[0].target.starts_with("b3-")
+        assert !manifest_text.contains(ATTEST_PROVENANCE_CHECK) && !manifest_text.contains("blood check")
 
         // Re-running with existing --out path MUST fail closed (RENAME_NOREPLACE / no overwrite).
         let dup_cmd = std.sys.command(bin)
         dup_cmd.cwd = root.clone()
-        dup_cmd.args = ["attest-pr", "--base", base_sha.clone(), "--out", out_rel.clone()]
+        dup_cmd.args = ["attest-pr", "--base", base_sha.clone(), "--require-check", ATTEST_PROVENANCE_CHECK, "--out", out_rel.clone()]
         assert std.sys.run_bytes(dup_cmd, 8192)?.status == .Code(1)
 
         // Leading-dash revision injection MUST fail closed.
@@ -128,9 +135,23 @@ test "pdxh attest-pr attests multi-turn WAL chain scrubs receipts exports 0600 m
         let ver_cmd = std.sys.command(bin)
         ver_cmd.cwd = ext_dir.path()
         ver_cmd.args = ["attest-pr", "--verify", manifest_path.clone()]
+        let missing_checks = std.sys.run_bytes(ver_cmd, 8192)?
+        assert missing_checks.status == .Code(1)
+        assert std.text.from_utf8_slice(missing_checks.stderr)?.contains("--require-check")
+        ver_cmd.args = ["attest-pr", "--verify", manifest_path.clone(), "--require-check", ATTEST_PROVENANCE_CHECK]
         let ver_out = std.sys.run_bytes(ver_cmd, 8192)?
         assert ver_out.status == .Code(0)
         assert std.text.from_utf8_slice(ver_out.stdout)?.trim() == gen_stdout
+        let historical = decoded.clone()
+        historical.schema = "pdxh.attest.v1"
+        historical.attestation_blake3 = compute_attestation_digest(historical)
+        let historical_path = "${ext_dir.path()}/historical-attest.json"
+        std.sys.write_text(historical_path, std.json.encode(historical))?
+        ver_cmd.args = ["attest-pr", "--verify", historical_path.clone()]
+        let legacy = std.sys.run_bytes(ver_cmd, 8192)?
+        assert legacy.status == .Code(0) && std.text.from_utf8_slice(legacy.stderr)?.contains("integrity only")
+        ver_cmd.args = ["attest-pr", "--verify", historical_path, "--require-check", ATTEST_PROVENANCE_CHECK]
+        assert std.sys.run_bytes(ver_cmd, 8192)?.status == .Code(1)
 
         // 3. Commit the attested changes and verify `--head HEAD` resolves exact commit SHA and external `--out /abs/...`.
         let _ = attest_test_git(root, ["add", "src/lib.blood", "src/lib_tests.blood"])?
@@ -140,13 +161,21 @@ test "pdxh attest-pr attests multi-turn WAL chain scrubs receipts exports 0600 m
         let ext_manifest = "${ext_dir.path()}/private/committed-attest.json"
         let head_cmd = std.sys.command(bin)
         head_cmd.cwd = root.clone()
-        head_cmd.args = ["attest-pr", "--base", base_sha.clone(), "--head", "HEAD", "--out", ext_manifest.clone()]
+        head_cmd.args = ["attest-pr", "--base", base_sha.clone(), "--head", "HEAD", "--require-check", ATTEST_PROVENANCE_CHECK, "--out", ext_manifest.clone()]
         let head_out = std.sys.run_bytes(head_cmd, 8192)?
         assert head_out.status == .Code(0)
         assert (std.sys.Fs.lstat(ext_manifest)?.mode & 63) == 0
         let head_decoded = verify_attestation_json(std.sys.Fs.read_text(ext_manifest)?)?
         assert head_decoded.head_commit == head_sha
-        check_manifest_commit(root, base_sha, manifest_path, decoded.attestation_blake3)?
+        ver_cmd.cwd = root.clone()
+        ver_cmd.args = ["attest-pr", "--verify", ext_manifest, "--base", base_sha.clone(), "--head", "HEAD"]
+        assert std.sys.run_bytes(ver_cmd, 8192)?.status == .Code(1)
+        let other = decoded.clone()
+        other.receipts = decoded.receipts.filter { r => r.target == receipt_digest("blood check") }
+        other.attestation_blake3 = compute_attestation_digest(other)
+        let other_path = "${ext_dir.path()}/private/other-check.json"
+        std.sys.write_text(other_path, std.json.encode(other))?
+        check_manifest_commit(root, base_sha, manifest_path, decoded.attestation_blake3, other_path, other.attestation_blake3)?
     }
 }
 
@@ -191,10 +220,10 @@ test "pdxh attest-pr fails closed on out-of-band manual edits reconciles /undo r
             undo_turn("s_u", 2)?
             assert !std.sys.Fs.exists("src/temp.blood")?
             ledger.begin("s_u", 3)?
-            ledger.record(gate.ToolReceipt {
+            ledger.record_shell(gate.ToolReceipt {
                 session: "s_u", turn: 3, call_id: "sh3", tool: "shell_exec",
                 target: "blood check", status: 0, output: "exit: 0\nok\n",
-            })?
+            }, "blood check")?
         }
 
         // 1. After /undo reversal of Turn 2, src/core.blood reconciles cleanly across 3 COMMITTED intents (10->20->999->20)!
@@ -205,7 +234,7 @@ test "pdxh attest-pr fails closed on out-of-band manual edits reconciles /undo r
 """)?
         let ok_cmd = std.sys.command(bin)
         ok_cmd.cwd = root.clone()
-        ok_cmd.args = ["attest-pr", "--base", base_sha.clone(), "--events", ".pdxh/run.ndjson"]
+        ok_cmd.args = ["attest-pr", "--base", base_sha.clone(), "--events", ".pdxh/run.ndjson", "--require-check", "blood check"]
         let ok_out = std.sys.run_bytes(ok_cmd, 16384)?
         if ok_out.status != .Code(0) { assert std.text.from_utf8_slice(ok_out.stderr)? == "" }
         assert ok_out.status == .Code(0)
@@ -223,7 +252,7 @@ test "pdxh attest-pr fails closed on out-of-band manual edits reconciles /undo r
         std.sys.write_text("$root/src/core.blood", "namespace demo\npub fn v() -> i32 { 777 }\n")?
         let drift_cmd = std.sys.command(bin)
         drift_cmd.cwd = root.clone()
-        drift_cmd.args = ["attest-pr", "--base", base_sha.clone(), "--events", ".pdxh/run.ndjson"]
+        drift_cmd.args = ["attest-pr", "--base", base_sha.clone(), "--events", ".pdxh/run.ndjson", "--require-check", "blood check"]
         let drift_out = std.sys.run_bytes(drift_cmd, 8192)?
         assert drift_out.status == .Code(1)
         assert std.text.from_utf8_slice(drift_out.stderr)?.contains("src/core.blood")
@@ -233,7 +262,7 @@ test "pdxh attest-pr fails closed on out-of-band manual edits reconciles /undo r
         std.sys.write_text("$root/src/rogue.blood", "namespace demo\npub fn backdoor() {}\n")?
         let rogue_cmd = std.sys.command(bin)
         rogue_cmd.cwd = root.clone()
-        rogue_cmd.args = ["attest-pr", "--base", base_sha, "--events", ".pdxh/run.ndjson"]
+        rogue_cmd.args = ["attest-pr", "--base", base_sha, "--events", ".pdxh/run.ndjson", "--require-check", "blood check"]
         let rogue_out = std.sys.run_bytes(rogue_cmd, 8192)?
         assert rogue_out.status == .Code(1)
         assert std.text.from_utf8_slice(rogue_out.stderr)?.contains("src/rogue.blood")
@@ -243,7 +272,7 @@ test "pdxh attest-pr fails closed on out-of-band manual edits reconciles /undo r
         std.sys.write_text(tampered_path, raw_json.replace("\"intent_count\":3", "\"intent_count\":1"))?
         let t_cmd = std.sys.command(bin)
         t_cmd.cwd = root.clone()
-        t_cmd.args = ["attest-pr", "--verify", tampered_path]
+        t_cmd.args = ["attest-pr", "--verify", tampered_path, "--require-check", "blood check"]
         assert std.sys.run_bytes(t_cmd, 8192)?.status == .Code(1)
 
         let empty_rcpt = AttestationManifest {

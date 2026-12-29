@@ -118,62 +118,62 @@ priv fn attest_sessions(evidence: WalEvidence, selected: str, pinned: bool, even
     (move sessions, fork)
 }
 
-priv fn pass_receipt(output: str) -> bool {
-    let lines = output.lines()
-    if lines.is_empty() || lines[0] != "Pass" { return false }
-    let metadata = false
-    let context = false
-    for i in 1..lines.len() {
-        let line = lines[i]
-        if line.is_empty() { continue }
-        if context || !line.ends_with("]") { return false }
-        if line.starts_with("[ctx: ") { context = true }
-        else if !metadata && (line == "[redacted]" || line.starts_with("[verifier: ")) { metadata = true }
-        else { return false }
-    }
-    true
-}
-
 priv fn receipt_digest(text: str) -> str {
     "b3-${ledger.digest(std.bytes.of_str(text))}"
 }
 
-// A receipt row can predate publication. Require the same workspace-wide WAL
-// sequence even when a reverted file disappeared from the Git diff.
-priv fn attest_checks(evidence: WalEvidence, id: str, fork: i64) -> Vec<AttestedReceipt>
+@derive(sql.Row)
+priv struct AttestationCheck {
+    receipt: i64, turn: i64, call_id: str, target: str, status: i64, output: str,
+    committed_seq: i64, command_digest: str, has_turn: i64,
+}
+
+// Select the most recent matching target before validating it. A failed,
+// unstamped or unbound retry must not be hidden by an earlier success.
+priv fn latest_check(id: str, command: str, digest: str) -> Option<AttestationCheck>
+    needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<AttestationCheck>("""
+SELECT r.rowid AS receipt,r.turn,
+ CASE WHEN length(CAST(r.call_id AS BLOB))<=128 THEN r.call_id ELSE '' END AS call_id,
+ CASE WHEN length(CAST(r.target AS BLOB))<=2048 THEN r.target ELSE '' END AS target,r.status,
+ CASE WHEN length(CAST(r.output AS BLOB))<=16384 THEN r.output ELSE '' END AS output,
+ COALESCE(v.committed_seq,-1) AS committed_seq,
+ CASE WHEN length(CAST(b.command_digest AS BLOB))=64 THEN b.command_digest ELSE '' END AS command_digest,
+ EXISTS(SELECT 1 FROM turns t WHERE t.session=r.session AND t.turn=r.turn) AS has_turn
+FROM tool_receipts r
+LEFT JOIN verification_stamps v ON (v.session,v.turn,v.call_id)=(r.session,r.turn,r.call_id)
+LEFT JOIN command_bindings b ON (b.session,b.turn,b.call_id)=(r.session,r.turn,r.call_id)
+WHERE r.session=? AND r.tool='shell_exec' AND (r.target=? OR b.command_digest=?)
+ORDER BY r.rowid DESC LIMIT 1
+""", [sql.text(id), sql.text(command), sql.text(digest)])?
+}
+
+// The workspace-wide WAL sequence also counts edits subsequently reversed
+// or published from dry mode, even when they are absent from the Git diff.
+priv fn attest_checks(evidence: WalEvidence, id: str, fork: i64, commands: Vec<str>) -> Vec<AttestedReceipt>
     needs { sql.Db } fails { sql.Error, AttestError } {
     let last = 1i64
     for edit in evidence.edits {
         if edit.session == id { last = edit.last }
     }
     let latest = sql.scalar<i64>("SELECT COALESCE(MAX(seq),0) FROM mutation_intents WHERE state='COMMITTED'", [])?
-    let rows = sql.query_as<gate.ToolReceipt>("""
-SELECT r.* FROM tool_receipts r JOIN turns t ON t.session=r.session AND t.turn=r.turn
-JOIN verification_stamps v ON v.session=r.session AND v.turn=r.turn AND v.call_id=r.call_id
-WHERE r.session=? AND r.status=0 AND r.rowid>? AND r.turn>=? AND r.turn>? AND v.committed_seq=?
- AND r.tool IN ('shell_exec','verifier','harness_ctl')
- AND length(r.output)<=16384 AND length(r.target)<=32768 AND length(r.call_id)<=128
-ORDER BY r.rowid DESC LIMIT 4097
-""", [sql.text(id), sql.int(evidence.last_receipt), sql.int(last), sql.int(fork), sql.int(latest)])?
-    if rows.len() > 4096 { fail AttestError { detail: "excessive verification receipts" } }
     let receipts: Vec<AttestedReceipt> = []
-    for r in rows {
-        if !valid_id(r.call_id) || r.target.trim().is_empty() { continue }
-        let check = r.tool == "verifier" || (r.tool == "harness_ctl" &&
-            (r.target == "verify_subagent" || r.target.starts_with("verify_subagent ")))
-        let kind = if check && pass_receipt(r.output) { "verifier" }
-            else if r.tool == "shell_exec" && r.output.starts_with("exit: 0\n") { "shell_exec" }
-            else { continue }
-        let target = if check { "verifier" } else { terminal.sanitize(scrub(r.target)).trim() }
-        let output = if check { "Pass" } else { terminal.sanitize(scrub(r.output)).trim() }
-        let fields: Vec<str> = [kind.clone(), target.clone(), output.clone()]
+    for command in commands {
+        let digest = ledger.digest(std.bytes.of_str(command))
+        let .Some(r) = latest_check(id, command, digest)? else {
+            fail AttestError { detail: "missing required shell_exec receipt after the final WAL edit" }
+        }
+        if r.status != gate.STATUS_COMMITTED || r.receipt <= evidence.last_receipt || r.has_turn != 1 ||
+            r.turn < last || r.turn <= fork || r.committed_seq != latest || r.target != command ||
+            r.command_digest != digest || !valid_id(r.call_id) || !r.output.starts_with("exit: 0\n") {
+            fail AttestError { detail: "latest required shell_exec receipt is invalid, failed or stale, run the exact check again" }
+        }
+        let output = terminal.sanitize(scrub(r.output)).trim()
+        let fields: Vec<str> = ["shell_exec", command.clone(), move output]
         receipts.push(AttestedReceipt {
-            session: id.clone(), turn: r.turn, call_id: receipt_digest(r.call_id), tool: kind,
-            target: receipt_digest(target), summary_blake3: receipt_digest(std.json.encode(fields)),
+            session: id.clone(), turn: r.turn, call_id: receipt_digest(r.call_id), tool: "shell_exec",
+            target: "b3-$digest", summary_blake3: receipt_digest(std.json.encode(fields)),
         })
-    }
-    if receipts.is_empty() {
-        fail AttestError { detail: "missing status-0 shell_exec or Pass verifier receipt after the final WAL edit" }
     }
     receipts.sort_by { a, b => receipt_order(a, b) }
     move receipts

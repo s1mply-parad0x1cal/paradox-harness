@@ -109,7 +109,7 @@ priv fn interactive_stream(port: u16, body: str, verify: bool) -> engine.Respons
             check_interrupt()?
             if msg.event != "message" { fail .Invalid }
             let offset = response.answer.len()
-            let trace = engine.event(mut response, msg.data)?
+            let trace = engine.event_with_diagnostics(mut response, msg.data, verify)?
             engine.mark_time(mut response, start, std.sys.Clock.now(), trace)
             Console.stream(trace, if verify { "" } else { response.answer[offset..response.answer.len()].clone() })
             if response.done { break }
@@ -136,8 +136,8 @@ priv fn run_interactive_split_verify(state: std.sync.Mutex<InteractiveSplitState
     if cfg.model.is_empty() { return .Hold("verifier model unset") }
     let start = std.sys.Clock.now()
     let body = verifier_body(cfg.model, task, evidence, enable_thinking)
-    let reply: Option<engine.Response> = provide { Interactive(cfg.port) } {
-        try engine.Transport.chat(body)
+    let (reply, failure) = provide { Interactive(cfg.port) } {
+        verifier_exchange(body)
     }
     let now = std.sys.Clock.now()
     let elapsed_ns = if now > start { now - start } else { 0 }
@@ -145,7 +145,7 @@ priv fn run_interactive_split_verify(state: std.sync.Mutex<InteractiveSplitState
         state.with { mut s =>
             s.last = .Some(engine.VerifierMetrics { model: cfg.model.clone(), port: cfg.port, verdict: "unavailable", elapsed_ns })
         }
-        return .Hold("verifier unavailable")
+        return .Hold(failure)
     }
     let verdict = checked_verdict(r)
     let verdict_label = if verdict is .Pass { "Pass" } else { "Hold" }
@@ -164,6 +164,7 @@ pub layer InteractiveSplitVerifier(initial_port: u16, initial_model: str): Verif
     let state: std.sync.Mutex<InteractiveSplitState> = open_interactive_split(initial_port, initial_model)
 
     fn verify_subagent(task: str, evidence: str) -> Verdict {
+        state.with { mut s => s.last = .None }
         let (p_port, p_model, think) = state.with { s => (s.port, s.model.clone(), s.thinking) }
         let .Ok(cfg) = try resolve_verifier(p_port, p_model) else { return .Hold("invalid verifier config") }
         run_interactive_split_verify(state, cfg, task, evidence, think)
@@ -187,6 +188,7 @@ pub layer InteractiveSplitVerifierWith(eff: EffectiveConfig, initial_port: u16, 
     let state: std.sync.Mutex<InteractiveSplitState> = open_interactive_split_with(eff, initial_port, initial_model)
 
     fn verify_subagent(task: str, evidence: str) -> Verdict {
+        state.with { mut s => s.last = .None }
         let (p_port, p_model, opt_eff, think) = state.with { s => (s.port, s.model.clone(), s.cfg.clone(), s.thinking) }
         let cfg = if opt_eff is .Some(e) { effective_verifier_config(e, p_port, p_model) }
             else { VerifierConfig { port: p_port, model: p_model, custom_port: false, custom_model: false } }

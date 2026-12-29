@@ -1,0 +1,75 @@
+namespace pdxh
+
+priv layer DiagnosticTape(tape: str): engine.Transport needs { engine.Monitor } {
+    fn chat(body: str) -> engine.Response fails { engine.Error, std.json.Bad } {
+        let _ = body
+        engine.replay_with_diagnostics(tape, true)?
+    }
+}
+
+priv layer DiagnosticFailure(kind: u64): engine.Transport {
+    fn chat(body: str) -> engine.Response fails { engine.Error, std.json.Bad } {
+        let _ = body
+        if kind == 0 { fail engine.Error.Transport }
+        if kind == 1 { fail engine.Error.Cancelled }
+        if kind == 2 { fail engine.Error.Limit }
+        fail engine.Error.Invalid
+    }
+}
+
+priv fn hold_reason(verdict: Verdict) -> str {
+    match verdict { .Pass => "unexpected pass", .Hold(reason) => reason.clone() }
+}
+
+test "verifier diagnostics distinguish failure reasons without revealing content" {
+    let pass = "data: {\"choices\":[{\"delta\":{\"content\":\"Pass\"}}]}\n\ndata: [DONE]\n\n"
+    let hold = "data: {\"choices\":[{\"delta\":{\"content\":\"Hold\"}}]}\n\ndata: [DONE]\n\n"
+    let invalid = "data: {\"choices\":[{\"delta\":{\"content\":\"private-value\"}}]}\n\ndata: [DONE]\n\n"
+    let length = "data: {\"choices\":[{\"delta\":{\"content\":\"Pass\"}}]}\n\ndata: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\n"
+    let filtered = "data: {\"choices\":[{\"finish_reason\":\"content_filter\"}]}\n\n"
+    let incomplete = "data: {\"choices\":[{\"delta\":{\"content\":\"Pass\"}}]}\n\n"
+    let malformed = "data: private-value\n\n"
+    provide { engine.Silent, DiagnosticTape(pass), ReadOnlyVerifier("fixture") } {
+        assert Verifier.verify_subagent("task", "evidence") is .Pass
+    }
+    for (tape, reason) in [(hold, "insufficient evidence"), (invalid, "invalid verifier response"),
+        (length.clone(), "verifier token limit reached"), (filtered.clone(), "verifier content filtered"),
+        (incomplete, "verifier stream incomplete"), (malformed, "invalid verifier stream")] {
+        provide { engine.Silent, DiagnosticTape(tape), ReadOnlyVerifier("fixture") } {
+            assert hold_reason(Verifier.verify_subagent("task", "evidence")) == reason
+        }
+    }
+    for (kind, reason) in [(0u64, "verifier transport failure"), (1u64, "verifier cancelled"),
+        (2u64, "verifier stream bounds exceeded"), (3u64, "invalid verifier stream")] {
+        provide { DiagnosticFailure(kind), ReadOnlyVerifier("fixture") } {
+            assert hold_reason(Verifier.verify_subagent("task", "evidence")) == reason
+        }
+    }
+    provide { engine.Silent } {
+        let length_incomplete = try { let _ = engine.replay(length)?; false } catch {
+            engine.Error.Incomplete => true,
+            engine.Error.Cancelled | engine.Error.Limit | engine.Error.Invalid | engine.Error.Transport => false,
+            std.json.Bad { .. } => false,
+        }
+        let filtered_incomplete = try { let _ = engine.replay(filtered)?; false } catch {
+            engine.Error.Incomplete => true,
+            engine.Error.Cancelled | engine.Error.Limit | engine.Error.Invalid | engine.Error.Transport => false,
+            std.json.Bad { .. } => false,
+        }
+        assert length_incomplete && filtered_incomplete
+    }
+}
+
+test "verifier diagnostics receipt records fixed reason instead of model text" {
+    let tape = "data: {\"choices\":[{\"delta\":{\"content\":\"private-value\"}}]}\n\ndata: [DONE]\n\n"
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed, engine.Silent, DiagnosticTape(tape), ReadOnlyVerifier("fixture") } {
+        ledger.init()?
+        ledger.begin("v", 1)?
+        ledger.record(gate.ToolReceipt { session: "v", turn: 1, call_id: "read", tool: "fs_read", target: "a", status: 0, output: "evidence" })?
+        let run = Run { session: "v", turn: 1, fs: overlay(), context: Context { prefix: "", tools: "" } }
+        assert hold_reason(record_operator_verify(mut run, "read a")?) == "invalid verifier response"
+        let receipt = sql.query_one<gate.ToolReceipt>("SELECT * FROM tool_receipts WHERE session='v' AND tool='verifier'", [])?
+        assert receipt.status == gate.STATUS_ERROR
+        assert receipt.output == "Hold: invalid verifier response" && !receipt.output.contains("private-value")
+    }
+}

@@ -79,7 +79,10 @@ Blood `0.0.26` binary linking dynamically only against `libc.so.6` and `libm.so.
 
 - Finite authorization and compaction invariants are exhaustively model-checked offline with
   `pkg/verify` (`src/gate/model_spec.blood`, `src/control/compact_spec.blood`).
-- `/verify` and `harness_ctl(verify_subagent)` evaluate only scrubbed status-`0` SQLite receipts in
+- Automatic verification first checks operator-declared receipt expectations. Offline
+  attestation requires exact successful shell checks after the final mutation and
+  does not rely on model verdicts.
+- `/verify` and `harness_ctl(verify_subagent)` provide advisory evaluations of scrubbed status-`0` SQLite receipts in
   a tool-free request, routing to `PDXH_VERIFIER_PORT` / `PDXH_VERIFIER_MODEL` when configured so
   verification never evicts the primary coding model's KV cache or overwrites its `u.prompt` budget
   anchor.

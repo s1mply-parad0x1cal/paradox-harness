@@ -153,8 +153,8 @@ priv fn handle_plain_command(mut run: Run, mut active: Model, input: str) -> boo
     }
     if cmd == "/verify" {
         match record_operator_verify(mut run, arg)? {
-            .Pass => std.sys.Stdio.write_out("Pass\n")?,
-            .Hold(reason) => std.sys.Stdio.write_out("Hold · ${terminal.sanitize_visible(reason)}\n")?,
+            .Pass => std.sys.Stdio.write_out("Advisory · Pass\n")?,
+            .Hold(reason) => std.sys.Stdio.write_out("Advisory · Hold · ${terminal.sanitize_visible(reason)}\n")?,
         }
         return true
     }

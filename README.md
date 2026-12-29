@@ -95,7 +95,8 @@ Run `./pdxh --help` (or `/help` inside TUI / `--plain` chat) for all modes, flag
 - **Zero-Dependency Kernel Sandbox & Split Verifier:** Runs `shell_exec` and `!cmd` inside private
   `user`/`mount`/`pid`/`net`/`ipc`/`uts` namespaces with secret masks and x86-64 `seccomp`-BPF,
   isolates `git_inspect` inside read-only `__git_sandbox`, and routes tool-free receipt verification
-  to `PDXH_VERIFIER_PORT` / `PDXH_VERIFIER_MODEL`.
+  to `PDXH_VERIFIER_PORT` / `PDXH_VERIFIER_MODEL`. Offline change attestations
+  require fresh, operator-selected shell check receipts.
 
 ## Documentation & Governance
 

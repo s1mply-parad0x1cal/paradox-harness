@@ -180,6 +180,7 @@ priv fn run_cli(raw_args: Vec<str>) -> i32
                 return r_res ?? 1i32
             }
 
+            eff.requirements = opts.requirements.clone()
             let resolved = match resolve_live_mode(opts, mut args, eff, is_tty, json) {
                 .Ok(r) => move r,
                 .Err(msg) => {

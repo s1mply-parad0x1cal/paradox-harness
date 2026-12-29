@@ -24,6 +24,7 @@ pub struct ConfigLayer {
 }
 
 pub struct EffectiveConfig {
+    pub requirements: Vec<Requirement> = [],
     pub default_model: str = "",
     pub engine_port: u16 = 18080,
     pub engine_port_set: bool = false,

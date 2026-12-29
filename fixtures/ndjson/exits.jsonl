@@ -5,6 +5,6 @@
 {"event":"tool_call","turn":1,"call_id":"call","tool":"fs_write","gate":"ask"}
 {"event":"tool_receipt","turn":1,"call_id":"call","tool":"fs_write","exit_code":1,"stamp":"","elapsed_ms":0}
 {"event":"run_exit","code":2,"reason":"permission or approval gate rejected"}
-{"event":"verifier_result","turn":1,"model":"model","port":0,"verdict":"Hold","elapsed_ms":0}
+{"event":"verifier_result","turn":1,"model":"model","port":0,"verdict":"Hold","elapsed_ms":0,"advisory":true,"reason":"insufficient evidence"}
 {"event":"run_exit","code":3,"reason":"verifier returned Hold"}
 {"event":"run_exit","code":4,"reason":"context budget exhausted or max_turns reached"}

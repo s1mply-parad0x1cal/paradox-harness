@@ -1,0 +1,18 @@
+namespace pdxh
+
+// Return only fixed local text, never raw transport, JSON or model data.
+priv fn verifier_exchange(body: str) -> (Option<engine.Response>, str) needs { engine.Transport } {
+    try {
+        let response = engine.Transport.chat(body)?
+        if response.verifier_finish == .Exhausted { return (.None, "verifier token limit reached") }
+        if response.verifier_finish == .Filtered { return (.None, "verifier content filtered") }
+        (.Some(move response), "")
+    } catch {
+        engine.Error.Cancelled => (.None, "verifier cancelled"),
+        engine.Error.Incomplete => (.None, "verifier stream incomplete"),
+        engine.Error.Limit => (.None, "verifier stream bounds exceeded"),
+        engine.Error.Invalid => (.None, "invalid verifier stream"),
+        engine.Error.Transport => (.None, "verifier transport failure"),
+        std.json.Bad { .. } => (.None, "invalid verifier stream"),
+    }
+}

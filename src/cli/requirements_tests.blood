@@ -1,0 +1,71 @@
+namespace pdxh
+
+test "automatic acceptance validates CLI policy and forwards exact argument boundaries" {
+    let original = parse_cli_opts(["--worktree", "run", "--require-check=grep -qx a=b f", "--verify",
+        "--require-read", "src/a b", "--require-edit=out", "m", "prompt"])?
+    assert original.verify && original.requirements.len() == 3
+    assert original.requirements[0].action == .Check && original.requirements[0].target == "grep -qx a=b f"
+    assert original.requirements[1].action == .Read && original.requirements[1].target == "src/a b"
+    assert original.requirements[2].action == .Edit && original.requirements[2].target == "out"
+    let forward = worktree_forward_flags(original)
+    forward.append_cloned(["--", "run", "m", "--require-read=other"])
+    let child = parse_cli_opts(forward)?
+    assert child.verify && child.requirements == original.requirements && child.args[2] == "--require-read=other"
+
+    let invalid: Vec<Vec<str>> = [
+        ["--verify", "run", "m", "task"], ["run", "--require-check", "test"],
+        ["--verify", "--require-check", "--model", "m", "run"], ["--verify", "run", "--require-check"],
+        ["--verify", "--require-check=", "run"], ["--verify", "--require-typo", "a", "run"],
+        ["--verify", "run", "--require-read", "../a"], ["--verify", "--require-read", ".pdxh/db", "run"],
+        ["--verify", "run", "--require-edit", "/tmp/other"], ["--verify", "run", "--require-read", "a", "--require-read=a"],
+        ["--verify", "--require-check=x", "dry"], ["--verify", "--require-read=a", "chat"],
+        ["--verify", "--require-read=a", "smoke"], ["--verify", "--require-read=a", "replay"],
+        ["--verify", "--require-read=a", "--worktree", "chat"], ["--verify", "--require-read=a", "doctor"],
+    ]
+    for args in invalid { assert (try parse_cli_opts(args)).is_err() }
+    for item in ["", " x", "x ", "--flag", "x\n", "x\ty", "[redacted]", "password=secret", "x\0y", "\x1b[31mx"] {
+        assert !valid_check_command(item)
+    }
+    let args: Vec<str> = ["run", "--verify"]
+    for i in 0..16 { args.push("--require-read=f$i") }
+    assert parse_cli_opts(args)?.requirements.len() == 16
+    args.push("--require-read=f16")
+    assert (try parse_cli_opts(args)).is_err()
+}
+
+test "automatic acceptance CLI rejects missing policy, holds before verifier and accepts matching evidence" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let srv = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move srv)
+        let vsrv = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move vsrv)
+        let port = std.sys.Net.local_port(srv)?
+        let vport = std.sys.Net.local_port(vsrv)?
+        let cmd = std.sys.command(bin)
+        cmd.cwd = root.clone()
+        cmd.env = .Some(["PATH=/usr/bin:/bin", "HOME=$root", "XDG_CONFIG_HOME=$root/config",
+            "PDXH_ENGINE_PORT=$port", "PDXH_VERIFIER_PORT=$vport", "PDXH_VERIFIER_MODEL=fixture"])
+        cmd.timeout_ns = 5000000000
+        cmd.args = ["headless", "--verify", "--json", "fixture", "read"]
+        let invalid = std.sys.run_bytes(cmd, 8192)?
+        assert invalid.status == .Code(1) && !std.sys.Fs.exists("$root/.pdxh")?
+        std.sys.write_text("$root/status.log", "state=offline\n")?
+        let path = std.json.encode("{\"path\":\"status.log\"}")
+        let read = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"r\",\"function\":{\"name\":\"fs_read\",\"arguments\":$path}}]}}]}\n\ndata: [DONE]\n\n"
+        cmd.args = ["headless", "--verify", "--require-read", "audit.log", "--json", "fixture", "read audit.log"]
+        let requests: Vec<str> = []
+        let (code, events, _) = serve_and_drain(cmd, srv, [read.clone(), fixture_answer()], mut requests)?
+        let hold = find_event(parse_ndjson_lines(events)?, "verifier_result") ?? ""
+        assert code == 3 && requests.len() == 2 && hold.contains("\"verdict\":\"Hold\"") && hold.contains("\"port\":0")
+        assert hold.contains("\"advisory\":false") && hold.contains("\"reason\":\"missing current read of required path\"")
+        cmd.args = ["headless", "--verify", "--require-read", "status.log", "--json", "fixture", "read status.log"]
+        let pass = "data: {\"choices\":[{\"delta\":{\"content\":\"Pass\"}}]}\n\ndata: [DONE]\n\n"
+        let (success, stream, _) = serve_and_verify_drain(cmd, srv, [read.clone(), fixture_answer()], vsrv, pass)?
+        let result = find_event(parse_ndjson_lines(stream)?, "verifier_result") ?? ""
+        assert success == 0 && result.contains("\"verdict\":\"Pass\"") && result.contains("\"port\":$vport")
+    }
+}

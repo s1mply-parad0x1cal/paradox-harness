@@ -145,10 +145,11 @@ priv fn attest_range(options: AttestOptions, sidecar: Option<AttestationManifest
     AttestRange { base, head, files }
 }
 
-/// Binds a verified manifest to an exact Git range, including paths, file modes and both blob digests.
+/// Checks required commands and binds a structurally verified manifest to the exact Git range.
 pub fn verify_attestation_git(manifest: AttestationManifest, options: AttestOptions)
     needs { std.sys.Process, std.sys.Fs } fails { AttestError } {
     if options.head_revision.is_none() { fail AttestError { detail: "Git verification requires --head" } }
+    verify_attestation_checks(manifest, options.required_checks)?
     let range = attest_range(options, .Some(manifest.clone()))?
     if manifest.base_commit != range.base || (manifest.head_commit != "WORKTREE" && manifest.head_commit != range.head) ||
         manifest.files.len() != range.files.len() {

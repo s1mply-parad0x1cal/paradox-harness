@@ -1,0 +1,67 @@
+namespace pdxh
+
+// Only operator arguments can populate these requirements. They never become
+// model tools, prompts, configuration keys or instructions to execute a command.
+@derive(Copy, Eq)
+pub enum RequiredAction { Check, Read, Edit }
+
+@derive(Eq)
+pub struct Requirement {
+    pub action: RequiredAction,
+    pub target: str,
+}
+
+pub fn valid_check_command(command: str) -> bool {
+    if command.is_empty() || command.len() > 2048 || command.starts_with("-") ||
+        command.contains("[redacted]") || terminal.has_term_hazard(command) { return false }
+    for i in 0..command.len() {
+        if command.byte(i) < 32 || command.byte(i) == 127 { return false }
+    }
+    scrub(command).trim() == command
+}
+
+priv fn requirement_flag(action: RequiredAction) -> str {
+    match action {
+        .Check => "--require-check",
+        .Read => "--require-read",
+        .Edit => "--require-edit",
+    }
+}
+
+priv fn requirement_option(args: Vec<str>, mut i: u64, mut checks: Vec<Requirement>)
+    fails { ConfigError } {
+    let token = args[i]
+    for action in [RequiredAction.Check, RequiredAction.Read, RequiredAction.Edit] {
+        let flag = requirement_flag(action)
+        if token != flag && !token.starts_with("$flag=") { continue }
+        i += 1
+        let target = if token == flag {
+            if i == args.len() { fail cfg_err("CLI $flag requires a target") }
+            i += 1
+            args[i-1].clone()
+        } else { token[flag.len()+1..token.len()].clone() }
+        let item = Requirement { action, target: move target }
+        if !valid_check_command(item.target) || (action != .Check && !relative(item.target)) {
+            fail cfg_err("CLI $flag requires a safe, exact target")
+        }
+        if checks.len() >= 16 || checks.contains(item) {
+            fail cfg_err("CLI --verify accepts at most 16 distinct requirements")
+        }
+        checks.push(move item)
+        return
+    }
+    fail cfg_err("unknown CLI requirement")
+}
+
+priv fn validate_automatic(opts: CliOpts) fails { ConfigError } {
+    if !opts.verify && opts.requirements.is_empty() { return }
+    if !opts.verify || opts.requirements.is_empty() {
+        fail cfg_err("CLI --verify requires --require-check, --require-read or --require-edit and vice versa")
+    }
+    let args = opts.args
+    let offset = if !args.is_empty() && args[0] == "--worktree" { 1u64 } else { 0u64 }
+    let modes: Vec<str> = ["run", "read", "host", "socket", "headless"]
+    if offset >= args.len() || !modes.contains(args[offset]) {
+        fail cfg_err("CLI --verify requires a single-turn mode")
+    }
+}

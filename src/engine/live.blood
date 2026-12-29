@@ -16,6 +16,7 @@ pub fn live_with(model: str, prompt: str, mode: str, config: EffectiveConfig, ma
     needs { Changes, engine.Transport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
         std.sys.Random, std.os.Libc, SandboxSys, EventSink, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
     fails { std.sys.IoError, std.Malformed, engine.Error, std.json.Bad, Problem, sql.Error } {
+    if run_verify && config.requirements.is_empty() { fail Problem.Invalid }
     let smoke = mode == "smoke"
     let tier = if mode == "read" { gate.Tier.Tier1_ReadOnly }
         else if mode == "host" { gate.Tier.Tier3_HostPrivileged } else { gate.Tier.Tier2_WorkspaceWrite }
@@ -232,17 +233,17 @@ priv fn run_turn_ev(mut run: Run, model: str, mode: str, run_verify: bool) -> i3
                 let v = record_operator_verify(mut run, "")?
                 run.verifier_ran = true
                 let vm = run.context.metrics.verifier
-                let v_model = if vm is .Some(m) { m.model.clone() } else { model.clone() }
-                let v_port = if vm is .Some(m) { m.port } else { run.config.engine_port }
+                let v_model = if vm is .Some(m) { m.model.clone() } else { "" }
+                let v_port = if vm is .Some(m) { m.port } else { 0u16 }
                 let v_ms = if vm is .Some(m) { m.elapsed_ns / 1000000 } else { 0u64 }
+                EventSink.verifier_result(step, v_model, v_port, v, v_ms, false)
                 match v {
                     .Pass => {
                         run.verifier_hold = false
-                        EventSink.verifier_result(step, v_model, v_port, "Pass", v_ms)
                     },
-                    .Hold(_) => {
+                    .Hold(reason) => {
+                        if !EventSink.is_json() { std.sys.Stdio.eprintln("Hold: $reason") }
                         run.verifier_hold = true
-                        EventSink.verifier_result(step, v_model, v_port, "Hold", v_ms)
                     },
                 }
             }

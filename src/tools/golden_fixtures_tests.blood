@@ -67,7 +67,7 @@ test "golden NDJSON event serialization scrubs secrets and ANSI across exit sequ
             EventSink.tool_call(1, "call", "fs_write", "ask")
             EventSink.tool_receipt(1, "call", "fs_write", 1, "", 0)
             EventSink.run_exit(2, exit_reason(2))
-            EventSink.verifier_result(1, "model", 0, "Hold", 0)
+            EventSink.verifier_result(1, "model", 0, .Hold("insufficient evidence"), 0, true)
             EventSink.run_exit(3, exit_reason(3))
             EventSink.run_exit(4, exit_reason(4))
             let output = std.sys.Stdio.Capture.stdout_text()?

@@ -7,13 +7,17 @@ priv struct ParsedAttestCli {
     session_filter: Option<str> = .None,
     events_path: str = "",
     out_path: str = "",
+    required_checks: Vec<str> = [],
 }
 
 priv fn attest_cli_usage() -> str {
     """
 Usage:
-  pdxh attest-pr --base <REV> [--head <REV>] [--session <ID>] [--events <NDJSON>] [--out <PATH>]
-  pdxh attest-pr --verify <MANIFEST.json> [--base <REV> --head <REV>]
+  pdxh attest-pr --base <REV> --require-check <COMMAND> [--require-check <COMMAND> ...]
+                 [--head <REV>] [--session <ID>] [--events <NDJSON>] [--out <PATH>]
+  pdxh attest-pr --verify <V2_MANIFEST.json> --require-check <COMMAND> [--require-check <COMMAND> ...]
+                 [--base <REV> --head <REV>]
+  pdxh attest-pr --verify <V1_MANIFEST.json> [--base <REV> --head <REV>]
 """
 }
 
@@ -47,14 +51,23 @@ priv fn parse_attest_cli(args: Vec<str>) -> ParsedAttestCli fails { AttestError 
         else if flag == "--session" && parsed.session_filter.is_none() { parsed.session_filter = .Some(move value) }
         else if flag == "--events" && parsed.events_path.is_empty() { parsed.events_path = move value }
         else if flag == "--out" && parsed.out_path.is_empty() { parsed.out_path = move value }
+        else if flag == "--require-check" {
+            if parsed.required_checks.len() >= ATTEST_CHECK_LIMIT {
+                fail AttestError { detail: "too many --require-check commands (maximum 16)" }
+            }
+            parsed.required_checks.push(move value)
+        }
         else { fail AttestError { detail: "unknown or repeated attest-pr option" } }
     }
+    validate_attest_checks(parsed.required_checks)?
     if !parsed.verify_path.is_empty() {
         if parsed.base_revision.is_empty() != parsed.head_revision.is_none() || parsed.session_filter.is_some() ||
             !parsed.events_path.is_empty() || !parsed.out_path.is_empty() {
-            fail AttestError { detail: "--verify accepts only a paired --base and --head" }
+            fail AttestError { detail: "--verify accepts --require-check and a paired --base and --head" }
         }
-    } else if parsed.base_revision.is_empty() { fail AttestError { detail: attest_cli_usage() } }
+    } else if parsed.base_revision.is_empty() || parsed.required_checks.is_empty() {
+        fail AttestError { detail: attest_cli_usage() }
+    }
     move parsed
 }
 
@@ -88,12 +101,16 @@ priv fn attest_command(parsed: ParsedAttestCli) -> i32
     let options = AttestOptions {
         binary: "/proc/self/exe", workspace: ".",
         base_revision: parsed.base_revision.clone(), head_revision: parsed.head_revision.clone(),
-        session_filter: parsed.session_filter.clone(),
+        session_filter: parsed.session_filter.clone(), required_checks: parsed.required_checks.clone(),
         events: if parsed.events_path.is_empty() { "" } else { read_attest_input(parsed.events_path)? },
     }
     if !parsed.verify_path.is_empty() {
         let manifest = verify_attestation_json(read_attest_input(parsed.verify_path)?)?
         if options.head_revision.is_some() { verify_attestation_git(manifest, options)? }
+        else { verify_attestation_checks(manifest, options.required_checks)? }
+        if manifest.schema == "pdxh.attest.v1" {
+            std.sys.Stdio.eprintln("Historical v1 integrity only. No required checks were verified.")
+        }
         return write_stdout_line("Attestation-Digest: ${manifest.attestation_blake3}\n")
     }
     provide { WorkspaceFs(".") } {

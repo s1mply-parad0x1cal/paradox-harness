@@ -52,6 +52,7 @@ pub layer DisabledVerifier: Verifier {
 // Read durable evidence independently of pruning and conversation text.
 /// Evaluates up to 16 current-turn `status == 0` scrubbed SQLite receipts in a tool-free request; returns `Hold` on any failed/uncommitted tool or budget overflow.
 pub fn verify_receipts(mut run: Run, task: str) -> Verdict needs { sql.Db, Verifier } fails { sql.Error } {
+    run.context.metrics.verifier = .None
     let rows = sql.query_as<gate.ToolReceipt>("SELECT * FROM tool_receipts WHERE session=? AND turn=? AND tool IN ('fs_read','fs_write','fs_edit','code_search','shell_exec','git_inspect') ORDER BY rowid DESC LIMIT 17",
         [sql.text(run.session), sql.int(run.turn)])?
     if rows.is_empty() || rows.len() > 16 { return .Hold("missing or excessive current-turn evidence") }
@@ -60,6 +61,9 @@ pub fn verify_receipts(mut run: Run, task: str) -> Verdict needs { sql.Db, Verif
         if row.status != gate.STATUS_COMMITTED { return .Hold("unsuccessful or uncommitted tool in this turn") }
         let fields: Vec<str> = [row.call_id.clone(), row.tool.clone(), scrub(row.target).trim(), "exit 0", scrub(row.output)]
         evidence.push(std.json.encode(fields))
+    }
+    if !run.config.requirements.is_empty() {
+        if unmet_requirement(run.config.requirements, rows)? is .Some(reason) { return .Hold(reason.clone()) }
     }
     let text = std.text.join(evidence, "\n")
     if text.len() > 32768 || task.len() > 2048 { return .Hold("evidence or task too large") }
@@ -147,8 +151,8 @@ pub layer ReadOnlyVerifier(model: str): Verifier needs { engine.Transport } {
     fn verify_subagent(task: str, evidence: str) -> Verdict {
         let enable = thinking.with { v => v }
         let body = verifier_body(model, task, evidence, enable)
-        let reply: Option<engine.Response> = try engine.Transport.chat(body)
-        let .Some(r) = reply else { return .Hold("verifier unavailable") }
+        let (reply, failure) = verifier_exchange(body)
+        let .Some(r) = reply else { return .Hold(failure) }
         checked_verdict(r)
     }
     fn last_metrics() -> Option<engine.VerifierMetrics> { .None }
@@ -173,6 +177,7 @@ pub layer SplitVerifier(initial_port: u16, initial_model: str): Verifier
     let state: std.sync.Mutex<SplitState> = open_split_state(initial_port, initial_model)
 
     fn verify_subagent(task: str, evidence: str) -> Verdict {
+        state.with { mut s => s.last = .None }
         let (p_port, p_model, think) = state.with { s => (s.port, s.model.clone(), s.thinking) }
         let .Ok(cfg) = try resolve_verifier(p_port, p_model) else { return .Hold("invalid verifier config") }
         run_split_verify(state, cfg, task, evidence, think)
@@ -196,6 +201,7 @@ pub layer SplitVerifierWith(eff: EffectiveConfig, initial_port: u16, initial_mod
     let state: std.sync.Mutex<SplitState> = open_split_state_with(eff, initial_port, initial_model)
 
     fn verify_subagent(task: str, evidence: str) -> Verdict {
+        state.with { mut s => s.last = .None }
         let (p_port, p_model, opt_eff, think) = state.with { s => (s.port, s.model.clone(), s.cfg.clone(), s.thinking) }
         let cfg = if opt_eff is .Some(e) { effective_verifier_config(e, p_port, p_model) }
             else { VerifierConfig { port: p_port, model: p_model, custom_port: false, custom_model: false } }
@@ -220,8 +226,8 @@ priv fn run_split_verify(state: std.sync.Mutex<SplitState>, cfg: VerifierConfig,
     if cfg.model.is_empty() { return .Hold("verifier model unset") }
     let start = std.sys.Clock.now()
     let body = verifier_body(cfg.model, task, evidence, enable_thinking)
-    let reply: Option<engine.Response> = provide { engine.Loopback(cfg.port) } {
-        try engine.Transport.chat(body)
+    let (reply, failure) = provide { engine.VerifierLoopback(cfg.port) } {
+        verifier_exchange(body)
     }
     let now = std.sys.Clock.now()
     let elapsed_ns = if now > start { now - start } else { 0 }
@@ -229,7 +235,7 @@ priv fn run_split_verify(state: std.sync.Mutex<SplitState>, cfg: VerifierConfig,
         state.with { mut s =>
             s.last = .Some(engine.VerifierMetrics { model: cfg.model.clone(), port: cfg.port, verdict: "unavailable", elapsed_ns })
         }
-        return .Hold("verifier unavailable")
+        return .Hold(failure)
     }
     let verdict = checked_verdict(r)
     let verdict_label = if verdict is .Pass { "Pass" } else { "Hold" }

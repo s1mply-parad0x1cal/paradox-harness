@@ -140,12 +140,17 @@ check_pins() {
     [[ -d "${root}/src" ]] && search_dirs+=("${root}/src")
     [[ -d "${root}/tests" ]] && search_dirs+=("${root}/tests")
     if [[ "${#search_dirs[@]}" -gt 0 ]]; then
-        while IFS= read -r -d '' bf; do
-            ns_count="$(grep -Ec '^[[:space:]]*namespace[[:space:]]+[A-Za-z0-9_.]+([[:space:]]|$)' "$bf" || true)"
-            if [[ "$ns_count" -ne 1 ]]; then
-                fail_pin "${bf#"${root}/"} declares ${ns_count} namespace block(s) (expected exactly 1)"
-            fi
-        done < <(find "${search_dirs[@]}" -type f -name '*.blood' -print0 | sort -z)
+        # The sandbox has no /dev/fd for process substitution. Propagate
+        # namespace failures from the pipeline as well as find/sort errors.
+        find "${search_dirs[@]}" -type f -name '*.blood' -print0 | sort -z | (
+            while IFS= read -r -d '' bf; do
+                ns_count="$(grep -Ec '^[[:space:]]*namespace[[:space:]]+[A-Za-z0-9_.]+([[:space:]]|$)' "$bf" || true)"
+                if [[ "$ns_count" != 1 ]]; then
+                    fail_pin "${bf#"${root}/"} declares ${ns_count} namespace block(s) (expected exactly 1)"
+                fi
+            done
+            (( errs == 0 ))
+        ) || return 1
     fi
 
     if [[ "$errs" -gt 0 ]]; then
@@ -171,6 +176,7 @@ extract_trailer() {
 # The binary belongs to this checkout, even when testing another Git repository.
 verify_manifest() (
     local root="$1" sha="$2" digest="$3" file="$4" parent actual
+    shift 4
     local path="attestations/$digest.json"
     parent="$(git -C "$root" rev-parse --verify "$sha^")" || return 1
     if [[ -z "$file" ]]; then
@@ -187,7 +193,7 @@ verify_manifest() (
         [[ -n "$file" && "$file" != /* ]] || return 1
         file="$PWD/$file"
     fi
-    actual="$(cd -- "$root" && "$VERIFIER" attest-pr --verify "$file" --base "$parent" --head "$sha")" || return 1
+    actual="$(cd -- "$root" && "$VERIFIER" attest-pr --verify "$file" --base "$parent" --head "$sha" "$@")" || return 1
     [[ "$actual" == "Attestation-Digest: $digest" ]]
 )
 
@@ -204,8 +210,9 @@ check_attestation() {
     fi
     digest="${BASH_REMATCH[1]}"
     if [[ "${harness%%/*}" == pdxh || -n "$file" ]]; then
-        if ! verify_manifest "$root" "$sha" "$digest" "$file"; then
-            echo "provenance error (${sha:0:12}): missing or invalid manifest, commit range or digest" >&2
+        if ! verify_manifest "$root" "$sha" "$digest" "$file" \
+            --require-check 'bash scripts/check-pins-and-provenance.sh --pins'; then
+            echo "provenance error (${sha:0:12}): missing or invalid manifest, commit range, digest or required check" >&2
             return 1
         fi
     fi
@@ -434,10 +441,14 @@ EOF
     (
         local expected="b3-$(printf '%064d' 1)" ok bad
         ok="Attestation-Digest: $expected"
-        verify_manifest() { [[ "$3" == "$expected" && "$4" != "wrong-file" ]]; }
+        verify_manifest() {
+            [[ "$3" == "$expected" && "$4" != "wrong-file" && $# -eq 6 &&
+               "$5" == --require-check && "$6" == 'bash scripts/check-pins-and-provenance.sh --pins' ]]
+        }
         check_attestation "$g" "$good_sha" pdxh "$ok" ""
         check_attestation "$g" "$good_sha" pdxh/1.0.0 "$ok" "proof.json"
         check_attestation "$g" "$good_sha" codex-cli "" ""
+        check_attestation "$g" "$good_sha" codex-cli "$ok" "proof.json"
         check_attestation "$g" "$good_sha" antigravity "$ok" ""
         # Construct divergent histories without touching the caller's branch.
         local tree newer msg marked ordinary

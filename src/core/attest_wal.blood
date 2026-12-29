@@ -130,12 +130,17 @@ WHERE target_path=? AND state='COMMITTED' ORDER BY seq DESC LIMIT 4097
     fail AttestError { detail: "unattested file change '$path' lacks a complete COMMITTED WAL chain from the base blob" }
 }
 
-priv fn seal_attestation(range: AttestRange, filter: Option<str>, events: str) -> AttestationManifest
+priv fn seal_attestation(range: AttestRange, filter: Option<str>, events: str, commands: Vec<str>) -> AttestationManifest
     needs { sql.Db } fails { AttestError, sql.Error } {
+    validate_attest_checks(commands)?
+    if commands.is_empty() { fail AttestError { detail: "attestation generation requires --require-check" } }
     let tables = sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('sessions','turns','tool_receipts','mutation_intents','undo_blobs')", [])?
     if tables != 5 { fail AttestError { detail: "workspace ledger is missing required WAL tables" } }
     if sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='verification_stamps'", [])? != 1 {
         fail AttestError { detail: "ledger lacks verification stamps, run a fresh check with this pdxh version" }
+    }
+    if sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='command_bindings'", [])? != 1 {
+        fail AttestError { detail: "ledger lacks exact shell command bindings, run a fresh check with this pdxh version" }
     }
     if ledger.unresolved()?.is_some() { fail AttestError { detail: "unresolved PENDING WAL mutation_intent in ledger" } }
     let evidence = WalEvidence {}
@@ -145,9 +150,9 @@ priv fn seal_attestation(range: AttestRange, filter: Option<str>, events: str) -
     }
     let selected = if filter is .Some(key) { resolve_attest_session(key)? } else { evidence.last_session.clone() }
     let (sessions, fork) = attest_sessions(evidence, selected, filter.is_some(), events)?
-    let receipts = attest_checks(evidence, selected, fork)?
+    let receipts = attest_checks(evidence, selected, fork, commands)?
     let manifest = AttestationManifest {
-        schema: "pdxh.attest.v1", pdxh_version: VERSION, base_commit: range.base.clone(), head_commit: range.head.clone(),
+        schema: "pdxh.attest.v2", pdxh_version: VERSION, base_commit: range.base.clone(), head_commit: range.head.clone(),
         events_blake3: if events.is_empty() { "" } else { receipt_digest(events) },
         zone0_blake3: compute_top_zone0(sessions), sessions, files, receipts, attestation_blake3: "",
     }
@@ -160,7 +165,7 @@ pub fn build_attestation(options: AttestOptions) -> AttestationManifest
     needs { sql.Db, std.sys.Fs, std.sys.Process } fails { AttestError } {
     try {
         let range = attest_range(options, .None)?
-        seal_attestation(range, options.session_filter, options.events)?
+        seal_attestation(range, options.session_filter, options.events, options.required_checks)?
     } catch {
         AttestError { detail } => fail AttestError { detail },
         sql.Error.Busy | sql.Error.Timeout => fail AttestError { detail: "workspace ledger is busy" },
