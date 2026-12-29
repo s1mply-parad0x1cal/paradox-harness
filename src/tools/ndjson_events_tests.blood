@@ -223,6 +223,7 @@ test "json NDJSON stream scrubs secrets and ANSI omits raw thinking by default e
         let out5 = std.sys.run_bytes(c5, 16384)?
         assert out5.status == .Code(5)
         let lines5 = parse_ndjson_lines(std.text.from_utf8_slice(out5.stdout)?)?
-        assert (find_event(lines5, "run_exit") ?? "").contains("\"code\":5")
+        let last = find_event(lines5, "run_exit") ?? ""
+        assert last.contains("\"code\":5") && last.contains("engine transport or stream error")
     }
 }

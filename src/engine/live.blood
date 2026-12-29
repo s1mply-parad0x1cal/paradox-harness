@@ -205,6 +205,10 @@ priv fn run_turn_ev(mut run: Run, model: str, mode: str, run_verify: bool) -> i3
         }
         EventSink.turn_start(step, est, run.context.limit)
         let response = try { exchange_round(mut run, model, mut final_only, true)? } catch {
+            engine.Error.RecoveryToolCall => {
+                if !EventSink.is_json() { std.sys.Stdio.eprintln(RECOVERY_TOOL_REASON) }
+                fail engine.Error.RecoveryToolCall
+            },
             engine.Error.Cancelled => {
                 if mode != "chat" || control_file(".pdxh/cancel") { fail engine.Error.Cancelled }
                 let update = consume_steer()?

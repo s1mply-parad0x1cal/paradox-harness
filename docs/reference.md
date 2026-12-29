@@ -91,12 +91,17 @@ Headless and `--json` runs enforce deterministic process exit codes:
 - `2`: Permission / approval gate rejected
 - `3`: Verifier returned `Hold`
 - `4`: Context budget exhausted or `--max-turns` reached before completion
-- `5`: Engine transport / HTTP / stream error
+- `5`: Engine transport, HTTP or stream error, including a tool call on an answer-only retry
 
 With the default thinking policy, a completed stream containing only reasoning and no
 tool calls can use one remaining round to request a visible answer with thinking off.
-The retry keeps the original tool schemas and rejects any tool call. It never commits
-an empty assistant message. Explicit thinking policies do not use this retry.
+The retry keeps the original tool schemas. If the parsed reply contains a tool call,
+the harness rejects it before dispatch. No empty assistant message is committed.
+Headless and JSON runs retain exit 5. The `run_exit.reason` field reports
+`tool call rejected during answer-only recovery`. Plain output sends this reason
+to stderr and the interactive UI displays it in the session. Earlier parsing and
+budget failures keep their own diagnostics. Only the default policy (including
+its `auto` alias) uses this retry.
 
 Automatic `--verify` is available in `run`, `socket`, `host`, `headless` and
 `read`, including `--worktree` where supported. It is unavailable in `dry`,
@@ -131,6 +136,40 @@ and `harness_ctl(verify_subagent)` are advisory model verdicts and cannot supply
 attestation evidence. The verifier receives the task and scrubbed receipts. It has
 no tools or conversation history. Review the actual checks before relying on a
 model verdict.
+
+### Release qualification guidance
+
+This support policy draws on a small live sample from candidate `3fb8714`.
+It does not certify later builds, restrict model selection or change tool
+permissions. The Qwen models below are Qwen3.5. Thinking refers to `--think`.
+
+| Primary | Verifier | Thinking | Recommended use |
+| --- | --- | --- | --- |
+| Qwen 9B | Qwen 9B | `off` | General purpose |
+| Qwen 9B | Qwen 2B | `off` | Structured, supervised tasks only |
+| Qwen 27B | Qwen 2B | `off` | Structured, supervised tasks only |
+| Gemma 4 12B IT | Qwen 2B | `off` | Structured, supervised tasks only |
+| Qwen 9B | Qwen 2B | `default` | Withheld after an answer-only retry stopped maintenance before the edit |
+| Qwen 9B | Qwen 2B | `verifier` | Withheld after token exhaustion blocked valid checks |
+
+For supervised changes, use `run` or `socket` with explicit approval. The `host`
+mode auto-approves writes and shell commands. Choose a task-specific test before
+starting and require the exact command with `--verify --require-check COMMAND`.
+Add `--require-edit PATH` for each required edit. Require a non-advisory `Pass`
+and final exit 0, then independently review the diff, test coverage and CI.
+Self-hosted changes also require a v2 attestation and independent verification
+of the pins check and change-specific commands. An advisory verdict cannot
+authorize acceptance.
+
+All 66 negative automation trials stopped locally before verifier inference.
+Each thinking-off pairing completed one supervised maintenance task. The
+advisory comparison held the primary at 9B. With thinking off, the 9B verifier
+judged 12 of 12 cases correctly but shares the primary's model and may share
+its mistakes. With thinking off, the 2B verifier gave six false approvals in
+12 calls, accepting an unrelated command and a wrong-file read three times
+each. With verifier thinking enabled, five of 12 calls exhausted the token
+budget. A matched receipt establishes that the required action succeeded.
+Reviewers still decide whether the check proves the requested behaviour.
 
 ### Offline change attestation
 

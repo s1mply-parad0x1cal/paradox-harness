@@ -66,6 +66,7 @@ priv fn chat_loop(mut run: Run, mut target: Model) -> Selection
             Problem.Outside => Console.say("Outside workspace"),
             Problem.TooLarge => Console.say("Size limit"),
             Problem.Ambiguous => Console.say("Ambiguous edit"),
+            engine.Error.RecoveryToolCall => Console.say(RECOVERY_TOOL_REASON),
             engine.Error.Invalid => Console.say("Invalid stream"),
             engine.Error.Cancelled => Console.say("Cancelled"),
             std.json.Bad { .. } => Console.say("Invalid engine JSON"),

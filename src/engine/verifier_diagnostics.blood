@@ -11,7 +11,7 @@ priv fn verifier_exchange(body: str) -> (Option<engine.Response>, str) needs { e
         engine.Error.Cancelled => (.None, "verifier cancelled"),
         engine.Error.Incomplete => (.None, "verifier stream incomplete"),
         engine.Error.Limit => (.None, "verifier stream bounds exceeded"),
-        engine.Error.Invalid => (.None, "invalid verifier stream"),
+        engine.Error.Invalid | engine.Error.RecoveryToolCall => (.None, "invalid verifier stream"),
         engine.Error.Transport => (.None, "verifier transport failure"),
         std.json.Bad { .. } => (.None, "invalid verifier stream"),
     }

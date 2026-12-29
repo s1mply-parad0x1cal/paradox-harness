@@ -79,6 +79,18 @@ Run `./pdxh --help` (or `/help` inside TUI / `--plain` chat) for all modes, flag
 | Tier 2 | `chat`, `run`, `dry`, `socket`, `headless` | Explicit TTY / `.pdxh/approve.sock` approval (or fail-closed `headless`) |
 | Tier 3 | `host` | Auto-approves workspace writes & sandboxed `shell_exec` (`__sandbox_init` active) |
 
+## Release qualification guidance
+
+For general use, choose Qwen3.5 9B for both roles with `--think off`. For
+supervised tasks with explicit checks, the 2B verifier can be paired with
+Qwen3.5 9B, Qwen3.5 27B or Gemma 4 12B IT with thinking off. Keep the
+9B → 2B default and verifier-only thinking profiles out of release decisions.
+
+These recommendations cover a limited sample on the prior candidate. Model
+selection and tool permissions remain independent. See the
+[qualification guidance](docs/reference.md#release-qualification-guidance)
+for evidence, review requirements and limits.
+
 ## Architecture Overview
 
 <p align="center">

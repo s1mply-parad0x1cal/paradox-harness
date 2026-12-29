@@ -55,7 +55,7 @@ data: [DONE]
         DisabledVerifier, Accept, engine.Silent, SilentEvents, engine.Tape("$tape\n\n") } {
         let run = Run { session: "rejected", turn: 1, fs: overlay(), context: freeze() }
         let retry = true
-        let failed = try { let _ = exchange_round(mut run, "local", mut retry, false)?; false } catch { engine.Error.Invalid => true, _ => ? }
+        let failed = try { let _ = exchange_round(mut run, "local", mut retry, false)?; false } catch { engine.Error.RecoveryToolCall => true, _ => ? }
         assert failed
         assert run.context.messages.is_empty() && !std.sys.Fs.exists("a")?
     }

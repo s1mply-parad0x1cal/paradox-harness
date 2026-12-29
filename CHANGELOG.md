@@ -27,8 +27,17 @@ All notable changes to `paradox-harness` (`pdxh`) are documented in this file.
 ### Fixed
 - Reasoning-only streams no longer complete with an empty answer. In default mode,
   the harness can use one remaining round for an answer without executing more tools.
+- A tool request on an answer-only retry now reports
+  `tool call rejected during answer-only recovery`. Headless and JSON runs
+  retain exit 5. The harness rejects the call before dispatch.
 - Automatic receipt verification checks the current operator task. Ambiguous tasks
   after steering require an explicit verification request.
+
+### Qualification guidance
+- Documented [model pairing recommendations](docs/reference.md#release-qualification-guidance)
+  for general use, supervised work with explicit checks and profiles withheld
+  from qualification. The policy reflects limited live samples on the prior
+  candidate. It leaves model selection and approval gates unchanged.
 
 ### Upgrade notes
 - Existing ledgers remain usable. Run a new successful check after the last edit before
