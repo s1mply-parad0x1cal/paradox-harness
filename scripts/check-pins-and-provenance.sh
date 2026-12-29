@@ -23,7 +23,7 @@ Options:
   --pins                 Verify Blood (0.0.26) and pdxh (1.0.0) version pins
                          across manifest, source, scripts, packaging, and CI
   --provenance           Validate Hybrid AI-only commit trailers and test-delta
-                         rules across non-merge commits in <base>..<head>
+                         rules for a PR or squash (pdxh requires one direct commit)
   --base <sha>           Base commit/ref for --provenance
   --head <sha>           Head commit/ref for --provenance (default: HEAD)
   --attestation <path>   Verify a detached manifest for a single non-merge commit
@@ -220,24 +220,34 @@ check_provenance() {
         return 2
     fi
 
-    git -C "$root" rev-parse --verify --end-of-options "${base}^{commit}" >/dev/null 2>&1 || {
+    local base_oid head_oid sidecars expected_sidecar=""
+    base_oid="$(git -C "$root" rev-parse --verify --end-of-options "${base}^{commit}" 2>/dev/null)" || {
         echo "provenance error: unresolvable --base commit '${base}'" >&2
         return 1
     }
-    git -C "$root" rev-parse --verify --end-of-options "${head}^{commit}" >/dev/null 2>&1 || {
+    head_oid="$(git -C "$root" rev-parse --verify --end-of-options "${head}^{commit}" 2>/dev/null)" || {
         echo "provenance error: unresolvable --head commit '${head}'" >&2
         return 1
     }
 
-    local commits=() listing
-    listing="$(git -C "$root" rev-list --no-merges --end-of-options "${base}..${head}" --)" || return 1
+    local commits=() listing merge_harnesses
+    merge_harnesses="$(git -C "$root" log --merges --format='%(trailers:key=Agent-Harness,valueonly,unfold)' "$base_oid..$head_oid" --)" || return 1
+    if grep -Eq '^pdxh(/|$)' <<< "$merge_harnesses"; then
+        echo "provenance error: pdxh work must be a single non-merge commit" >&2
+        return 1
+    fi
+    listing="$(git -C "$root" rev-list --no-merges "$base_oid..$head_oid" --)" || return 1
+    # Reserve this directory for the one newly added manifest. A squash that
+    # drops or replaces the pdxh trailers must not silently orphan the evidence.
+    # Only inspect this branch's delta. A newer base can have unrelated manifests.
+    sidecars="$(git -C "$root" diff --no-ext-diff --no-textconv --no-renames --name-only "$base_oid...$head_oid" -- attestations/)" || return 1
     if [[ -n "$listing" ]]; then mapfile -t commits <<< "$listing"; fi
     if [[ -n "$file" && "${#commits[@]}" -ne 1 ]]; then
         echo "provenance error: --attestation requires exactly one non-merge commit" >&2
         return 1
     fi
 
-    if [[ "${#commits[@]}" -eq 0 ]]; then
+    if [[ "${#commits[@]}" -eq 0 && -z "$sidecars" ]]; then
         echo "ok: provenance check (${base}..${head}: 0 non-merge commits)"
         return 0
     fi
@@ -277,6 +287,18 @@ check_provenance() {
             errs=$((errs + 1))
         fi
 
+        if [[ "${harness%%/*}" == pdxh ]]; then
+            # A GitHub squash changes the commit ID, but the parent and the
+            # entire proposed tree must still match the attested change.
+            if [[ "${#commits[@]}" -ne 1 || "$sha" != "$head_oid" ||
+                  "$(git -C "$root" rev-list --parents -n 1 "$head_oid")" != "$head_oid $base_oid" ]]; then
+                echo "provenance error ($short): squash pdxh work into one commit directly on the current base and regenerate evidence" >&2
+                return 1
+            fi
+            if [[ -z "$file" || -n "$sidecars" ]]; then
+                expected_sidecar="attestations/$(extract_trailer "$msg" "Attestation-Digest").json"
+            fi
+        fi
         if ! check_attestation "$root" "$sha" "$harness" "$msg" "$file"; then
             errs=$((errs + 1))
         fi
@@ -310,6 +332,11 @@ check_provenance() {
             fi
         done < <(git -C "$root" diff-tree --no-commit-id --name-only -r -m --root "$sha")
     done
+
+    if [[ "$sidecars" != "$expected_sidecar" ]]; then
+        echo "provenance error: attestations/ changes must match a single pdxh commit and its Attestation-Digest" >&2
+        errs=$((errs + 1))
+    fi
 
     if [[ "$touched_prod" -eq 1 && "$touched_test" -eq 0 && "$has_no_test_justification" -eq 0 ]]; then
         echo "provenance error (${base}..${head}): production src/**/*.blood modified without any *_tests.blood, *_spec.blood, or tests/*.blood update or '[no-test-delta: <reason>]' justification" >&2
@@ -412,6 +439,26 @@ EOF
         check_attestation "$g" "$good_sha" pdxh/1.0.0 "$ok" "proof.json"
         check_attestation "$g" "$good_sha" codex-cli "" ""
         check_attestation "$g" "$good_sha" antigravity "$ok" ""
+        # Construct divergent histories without touching the caller's branch.
+        local tree newer msg marked ordinary
+        mkdir "$g/attestations"
+        printf '%s\n' fixture > "$g/attestations/$expected.json"
+        git -C "$g" add "attestations/$expected.json"
+        tree="$(git -C "$g" write-tree)"
+        git -C "$g" restore --staged -- "attestations/$expected.json"
+        msg="$(git -C "$g" show -s --format=%B "$good_sha")"
+        msg="${msg/codex-cli/pdxh}"
+        newer="$(git -C "$g" commit-tree "$tree" -p "$base_sha" -m "$msg"$'\n'"$ok")"
+        check_provenance "$g" "$base_sha" "$newer" >/dev/null
+        check_provenance "$g" "$newer" "$good_sha" >/dev/null
+        marked="$(git -C "$g" commit-tree "$tree" -p "$newer" -p "$good_sha" -m "$msg")"
+        ordinary="$(git -C "$g" commit-tree "$tree" -p "$newer" -p "$good_sha" -m "Merge branch")"
+        check_provenance "$g" "$newer" "$ordinary" >/dev/null
+        if check_provenance "$g" "$newer" "$marked" >/dev/null 2>&1 ||
+           check_provenance "$g" "$good_sha" "$newer" >/dev/null 2>&1; then
+            echo "self-test failure: accepted pdxh merge or stale base" >&2
+            exit 1
+        fi
         for bad in "" "Attestation-Digest: b3-abcd" "$ok!" "$ok"$'\n'"$ok" "Attestation-Digest: b3-$(printf '%064d' 2)"; do
             if check_attestation "$g" "$good_sha" pdxh/1.0.0 "$bad" "" 2>/dev/null; then
                 echo "self-test failure: accepted missing, malformed, duplicate or mismatched digest" >&2

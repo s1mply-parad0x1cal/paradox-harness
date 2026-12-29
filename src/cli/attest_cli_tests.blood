@@ -69,6 +69,24 @@ Signed-off-by: Test <test@example.invalid>
     let _ = attest_test_git(root, ["update-index", "--chmod=-x", sidecar])?
     let _ = attest_test_git(root, ["commit", "--amend", "-q", "--no-edit"])?
     assert run_provenance_fixture(root, base, "")?
+    // Squash rewrites the ID and subject but retains the exact parent, tree and trailers.
+    let proposed = attest_test_git(root, ["rev-parse", "HEAD"])?
+    let squash = msg.replace("Attested test change", "Attested test change (#42)")
+    let _ = attest_test_git(root, ["commit", "--amend", "-q", "-m", squash.clone()])?
+    assert attest_test_git(root, ["rev-parse", "HEAD"])? != proposed
+    assert run_provenance_fixture(root, base, "")?
+    // Neither a missing digest nor changing the squash harness can orphan the manifest.
+    let without = squash.replace("Attestation-Digest: $digest\n", "")
+    let _ = attest_test_git(root, ["commit", "--amend", "-q", "-m", without.clone()])?
+    assert !run_provenance_fixture(root, base, "")?
+    let foreign = without.replace("pdxh/1.0.0", "codex-cli")
+    let _ = attest_test_git(root, ["commit", "--amend", "-q", "-m", foreign.clone()])?
+    assert !run_provenance_fixture(root, base, "")?
+    let _ = attest_test_git(root, ["commit", "--amend", "-q", "-m", squash])?
+    let _ = attest_test_git(root, ["commit", "--allow-empty", "-q", "-m", foreign])?
+    assert !run_provenance_fixture(root, base, "")?
+    let _ = attest_test_git(root, ["checkout", "-q", "--detach", "HEAD^"])?
+    assert run_provenance_fixture(root, base, "")?
     std.sys.write_text("$root/src/lib.blood", "unattested\n")?
     let _ = attest_test_git(root, ["commit", "--amend", "-qa", "--no-edit"])?
     assert !run_provenance_fixture(root, base, "")?

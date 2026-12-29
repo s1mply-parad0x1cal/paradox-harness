@@ -10,6 +10,14 @@ permissions:
 
 jobs:
   build-and-test:
+    # Mirror external-pr-gate.yml before checkout. Closing a PR is asynchronous.
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' &&
+       (github.event.pull_request.user.login == github.repository_owner ||
+        github.event.pull_request.author_association == 'OWNER' ||
+        github.event.pull_request.author_association == 'MEMBER' ||
+        github.event.pull_request.author_association == 'COLLABORATOR'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -71,12 +79,11 @@ jobs:
           blood test --engine native
           blood lint src tests
 
-      - name: Verify Hybrid AI-only commit provenance on pull requests
-        if: github.event_name == 'pull_request'
+      - name: Verify PR provenance or the actual squash on main
         env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: ./scripts/check-pins-and-provenance.sh --provenance --base "$PR_BASE_SHA" --head "$PR_HEAD_SHA"
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: ./scripts/check-pins-and-provenance.sh --provenance --base "$BASE_SHA" --head "$HEAD_SHA"
 
       - name: Smoke-test release packaging and installer
         run: |
