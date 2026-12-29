@@ -122,8 +122,7 @@ priv fn slash(mut run: Run, active_port: u16, input: str)
         if !arg.is_empty() { fail .Invalid }
         Console.say(format_prompts_list(discover_prompts(".", run.config.repo_trusted)))
     } else if cmd == "/verify" {
-        let task = if arg.is_empty() { "Verify the most recent task against the tool evidence." } else { arg.clone() }
-        match record_operator_verify(mut run, task)? {
+        match record_operator_verify(mut run, arg)? {
             .Pass => Console.say("Pass"),
             .Hold(reason) => Console.say("Hold · $reason"),
         }
@@ -164,6 +163,7 @@ priv fn conversation(mut run: Run, target: Model, input: str)
     run.prompts.push(run.context.messages.len())
     run.context.messages.push(message("user", input))
     sync_token_cache(mut run.context)
+    let final_only = false
     for round in 0..12 {
         let changed = auto_compact(mut run)?
         let used = estimate(run.context)
@@ -198,8 +198,11 @@ priv fn conversation(mut run: Run, target: Model, input: str)
             Console.say("Context pressure ${pressure(run.context, used)}% · /context")
         }
         let prior = run.context.messages.len()
-        let reply = try { exchange(mut run, target.id)? } catch {
+        let reply = try { provide { SilentEvents } {
+            exchange_round(mut run, target.id, mut final_only, true)?
+        } } catch {
             engine.Error.Cancelled => {
+                final_only = false
                 redirect_turn(mut run)?
                 if run.context.messages.len() == prior { return }
                 Console.busy(true)
@@ -208,6 +211,7 @@ priv fn conversation(mut run: Run, target: Model, input: str)
             _ => ?
         }
         if reply is .Some(text) { run.interrupted = false; Console.say(text); return }
+        if final_only { Console.busy(true); continue }
         for i in prior+1..run.context.messages.len() {
             let m = std.json.Cursor.new(run.context.messages[i])
             let id = m.str_or("tool_call_id", "")?

@@ -46,7 +46,7 @@ full-screen TUI. No inference request is sent until you submit a prompt.
 | `--plain` | *(flag)* | Line-oriented console mode without full-screen TUI (`chat`, `-c`, `-r`, `--worktree`) |
 | `--json` | *(flag)* | Emit scrubbed single-line NDJSON on `stdout` (`run`, `read`, `headless`, `dry`, `replay`, `doctor`) |
 | `--max-turns` | `1..64` (default `12`, `64` in `replay`) | Maximum streaming model rounds per turn |
-| `--verify` | *(flag)* | Run isolated tool-free receipt verification before exiting the turn |
+| `--verify` | *(flag)* | Check the scrubbed current task against successful receipts in a separate tool-free request |
 | `--verbose-thinking` | *(flag)* | Include scrubbed reasoning text in `--json` `thinking_summary` events |
 | `--model` | `<model-id>` | Default or override model ID (alternative to positional `<model>`) |
 | `--engine-port`, `--port` | `1..65535` | Pin primary `127.0.0.1` inference worker port |
@@ -89,6 +89,16 @@ Headless and `--json` runs enforce deterministic process exit codes:
 - `3`: Verifier returned `Hold`
 - `4`: Context budget exhausted or `--max-turns` reached before completion
 - `5`: Engine transport / HTTP / stream error
+
+With the default thinking policy, a completed stream containing only reasoning and no
+tool calls can use one remaining round to request a visible answer with thinking off.
+The retry keeps the original tool schemas and rejects any tool call. It never commits
+an empty assistant message. Explicit thinking policies do not use this retry.
+
+Automatic verification and a bare `/verify` use the scrubbed prompt from the current
+turn. After steering, give an explicit `/verify TASK` to clarify the revised claim.
+The verifier receives the task and scrubbed receipts. It has no tools or conversation
+history. Review the actual checks before relying on a model verdict.
 
 ### Offline change attestation
 

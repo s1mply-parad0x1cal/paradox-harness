@@ -186,6 +186,7 @@ priv fn run_turn_ev(mut run: Run, model: str, mode: str, run_verify: bool) -> i3
     let smoke = run.smoke
     let session = run.session.clone()
     let limit_rounds = if run.max_turns == 0 { 12u64 } else { run.max_turns }
+    let final_only = false
     for round in 0..limit_rounds {
         let step = (round + 1).to_i64()
         run.event_turn = step
@@ -202,10 +203,11 @@ priv fn run_turn_ev(mut run: Run, model: str, mode: str, run_verify: bool) -> i3
             fail engine.Error.Limit
         }
         EventSink.turn_start(step, est, run.context.limit)
-        let response = try { exchange_ev(mut run, model)? } catch {
+        let response = try { exchange_round(mut run, model, mut final_only, true)? } catch {
             engine.Error.Cancelled => {
                 if mode != "chat" || control_file(".pdxh/cancel") { fail engine.Error.Cancelled }
                 let update = consume_steer()?
+                final_only = false
                 run.context.messages.push(message("user", update))
                 continue
             },
@@ -216,6 +218,7 @@ priv fn run_turn_ev(mut run: Run, model: str, mode: str, run_verify: bool) -> i3
         }
         if response is .Some(text) {
             if smoke && run.phase < 3 {
+                final_only = false
                 let hint = if run.phase == 0 { "Read value.txt with fs_read now." }
                     else if run.phase == 1 { "Call fs_edit now. Use the exact stamp from fs_read and replace red with green." }
                     else { "Call shell_exec now with grep -qx green value.txt and timeout_ms 5000." }
@@ -225,8 +228,8 @@ priv fn run_turn_ev(mut run: Run, model: str, mode: str, run_verify: bool) -> i3
             if !EventSink.is_json() {
                 std.sys.Stdio.write_out("${terminal.sanitize(text)}\n")?
             }
-            if run_verify {
-                let v = record_operator_verify(mut run, "Verify the completed task against the tool evidence.")?
+            if run_verify && !smoke {
+                let v = record_operator_verify(mut run, "")?
                 run.verifier_ran = true
                 let vm = run.context.metrics.verifier
                 let v_model = if vm is .Some(m) { m.model.clone() } else { model.clone() }

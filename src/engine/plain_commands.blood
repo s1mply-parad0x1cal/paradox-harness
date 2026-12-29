@@ -152,8 +152,7 @@ priv fn handle_plain_command(mut run: Run, mut active: Model, input: str) -> boo
         return true
     }
     if cmd == "/verify" {
-        let task = if arg.is_empty() { "Verify the most recent task against the tool evidence." } else { arg.clone() }
-        match record_operator_verify(mut run, task)? {
+        match record_operator_verify(mut run, arg)? {
             .Pass => std.sys.Stdio.write_out("Pass\n")?,
             .Hold(reason) => std.sys.Stdio.write_out("Hold · ${terminal.sanitize_visible(reason)}\n")?,
         }

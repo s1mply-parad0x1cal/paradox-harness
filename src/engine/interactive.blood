@@ -147,8 +147,8 @@ priv fn run_interactive_split_verify(state: std.sync.Mutex<InteractiveSplitState
         }
         return .Hold("verifier unavailable")
     }
-    let pass = r.calls.is_empty() && r.answer.trim() == "Pass"
-    let verdict_label = if pass { "Pass" } else { "Hold" }
+    let verdict = checked_verdict(r)
+    let verdict_label = if verdict is .Pass { "Pass" } else { "Hold" }
     state.with { mut s =>
         s.last = .Some(engine.VerifierMetrics {
             model: cfg.model.clone(), port: cfg.port, verdict: verdict_label.clone(),
@@ -156,8 +156,7 @@ priv fn run_interactive_split_verify(state: std.sync.Mutex<InteractiveSplitState
             elapsed_ns: if r.metrics.elapsed_ns > 0 { r.metrics.elapsed_ns } else { elapsed_ns },
         })
     }
-    if pass { return .Pass }
-    .Hold(compact(scrub(r.answer)))
+    move verdict
 }
 
 pub layer InteractiveSplitVerifier(initial_port: u16, initial_model: str): Verifier

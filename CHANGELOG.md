@@ -19,6 +19,12 @@ All notable changes to `paradox-harness` (`pdxh`) are documented in this file.
 - PR builds check contributor eligibility before checkout. CI verifies provenance
   on the PR and again on the resulting commits on `main`.
 
+### Fixed
+- Reasoning-only streams no longer complete with an empty answer. In default mode,
+  the harness can use one remaining round for an answer without executing more tools.
+- Automatic receipt verification checks the current operator task. Ambiguous tasks
+  after steering require an explicit verification request.
+
 ### Upgrade notes
 - Existing ledgers remain usable. Run a new successful check after the last edit before
   attesting older work. Earlier receipts lack the required mutation sequence.

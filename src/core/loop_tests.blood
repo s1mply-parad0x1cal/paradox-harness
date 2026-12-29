@@ -1,5 +1,66 @@
 namespace pdxh
 
+test "reasoning-only default reply can recover once without history or tool changes" {
+    let thought = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"trace-canary-83e7\"}}]}\n\ndata: [DONE]\n\n"
+    let final = "data: {\"choices\":[{\"delta\":{\"content\":\"1973\"}}]}\n\ndata: [DONE]\n\n"
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell,
+        DisabledVerifier, Accept, engine.Silent, SilentEvents } {
+        let run = Run { session: "recover", turn: 1, fs: overlay(), context: freeze() }
+        run.context.messages.push(message("user", "answer"))
+        let original = request(run.context, "local")
+        let retry = false
+        provide { engine.Tape(thought) } {
+            run.smoke = true
+            assert exchange_round(mut run, "local", mut retry, true)? == .Some("")
+            assert !retry && run.context.messages.len() == 1
+            run.smoke = false
+            assert exchange_round(mut run, "local", mut retry, true)?.is_none()
+        }
+        assert retry && run.context.messages.len() == 1 && request(run.context, "local") == original
+        let body = round_request(run.context, "local", retry)
+        assert body.contains("\"enable_thinking\":false") && body.contains(run.context.tools)
+        assert !body.contains("trace-canary-83e7")
+        provide { engine.Tape(final) } {
+            assert exchange_round(mut run, "local", mut retry, false)? == .Some("1973")
+        }
+        assert run.context.thinking == "default" && run.context.messages.len() == 2
+    }
+}
+
+test "missing answers fail closed on explicit policy, replay and repeated empty output" {
+    let thought = "data: {\"choices\":[{\"delta\":{\"reasoning\":\"private\"}}]}\n\ndata: [DONE]\n\n"
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell,
+        DisabledVerifier, Accept, engine.Silent, SilentEvents, engine.Tape(thought) } {
+        let run = Run { session: "empty", turn: 1, fs: overlay(), context: freeze() }
+        for policy in ["on", "off", "verifier", "default"] {
+            run.context.thinking = policy.clone()
+            let retry = false
+            let missing = try { let _ = exchange_round(mut run, "local", mut retry, policy != "default")?; false } catch { engine.Error.Incomplete => true, _ => ? }
+            assert missing
+            assert !retry && run.context.messages.is_empty()
+        }
+        let retry = true
+        let repeated = try { let _ = exchange_round(mut run, "local", mut retry, true)?; false } catch { engine.Error.Incomplete => true, _ => ? }
+        assert repeated
+    }
+}
+
+test "answer-only recovery cannot dispatch a tool" {
+    let tape = """
+data: {"choices":[{"delta":{"tool_calls":[{"id":"one","function":{"name":"fs_write","arguments":"{\\"path\\":\\"a\\",\\"content\\":\\"v\\"}"}}]}}]}
+
+data: [DONE]
+"""
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell,
+        DisabledVerifier, Accept, engine.Silent, SilentEvents, engine.Tape("$tape\n\n") } {
+        let run = Run { session: "rejected", turn: 1, fs: overlay(), context: freeze() }
+        let retry = true
+        let failed = try { let _ = exchange_round(mut run, "local", mut retry, false)?; false } catch { engine.Error.Invalid => true, _ => ? }
+        assert failed
+        assert run.context.messages.is_empty() && !std.sys.Fs.exists("a")?
+    }
+}
+
 test "two tool rounds replay deterministically and SimFs fails closed on EIO" {
     let tape = """
 data: {"choices":[{"delta":{"tool_calls":[{"id":"one","function":{"name":"fs_write","arguments":"{\\"path\\":\\"a\\",\\"content\\":\\"v\\"}"}}]}}]}
@@ -19,6 +80,26 @@ data: [DONE]
     assert first == "replay: 6 messages\ndone\n" && first == second
     let failed: Option<str> = provide { sql.sqlite.Memory, std.sys.Clock.Fixed } { try simulate(tape, true) }
     assert failed.is_none()
+}
+
+test "automatic verifier uses only the current operator task and fails closed on missing prompts" {
+    provide { std.sys.MemFs } {
+        let run = Run { session: "claim", turn: 2, fs: overlay(), context: freeze() }
+        run.context.messages.push(message("user", "previous"))
+        run.context.messages.push(message("user", "read value.txt"))
+        run.context.messages.push(message("assistant", "unsupported claim"))
+        run.prompts.push(0)
+        assert operator_task(run, "").is_empty()
+        run.prompts.push(1)
+        assert operator_task(run, "") == "read value.txt"
+        run.context.messages.push(message("user", "change of plan"))
+        assert operator_task(run, "").is_empty()
+        assert operator_task(run, "explicit check") == "explicit check"
+        run.prompts[1] = 2
+        assert operator_task(run, "").is_empty()
+        run.prompts[1] = 99
+        assert operator_task(run, "").is_empty()
+    }
 }
 
 test "read tier rejects writes and has no scratch spill" {
@@ -43,7 +124,14 @@ test "read tier rejects writes and has no scratch spill" {
 test "verifier rejects anything except an explicit pass without calls" {
     let tape = "data: {\"choices\":[{\"delta\":{\"content\":\"Hold: no evidence\"}}]}\n\ndata: [DONE]\n\n"
     provide { engine.Silent, engine.Tape(tape), ReadOnlyVerifier("test") } {
-        assert Verifier.verify_subagent("task", "") is .Hold(_)
+        match Verifier.verify_subagent("task", "") {
+            .Hold(reason) => assert reason == "invalid verifier response",
+            .Pass => assert false,
+        }
+        let r = engine.Response { answer: "Pass" }
+        assert checked_verdict(r) is .Pass
+        r.calls.push(engine.Delta { id: "untrusted" })
+        assert checked_verdict(r) is .Hold(_)
     }
 }
 

@@ -118,7 +118,7 @@ data: [DONE]
 
 priv layer EvidenceVerifier: Verifier {
     fn verify_subagent(task: str, evidence: str) -> Verdict {
-        assert task == "[redacted]" && evidence.contains("proof")
+        assert (task == "Read a" || task == "Read a\n[redacted]") && evidence.contains("proof")
         assert !evidence.contains("not-for-verifier") && !evidence.contains("pruned")
         .Pass
     }
@@ -136,9 +136,12 @@ test "model verifier requires consent and durable successful current-turn eviden
         run.context.messages.push(message("tool", "[pruned]"))
         std.sys.write_text("a", "proof\npassword=not-for-verifier")?
         let _ = execute(mut run, Call.fs_read("read", "a"))?
-        let check = Call.harness_ctl("verify", .VerifySubagent, "password=hidden")
+        assert verify_receipts(mut run, "Read a\npassword=hidden")? is .Pass
+        let hidden = execute(mut run, Call.harness_ctl("hidden", .VerifySubagent, "password=hidden"))?
+        assert hidden.status == gate.STATUS_ERROR && hidden.target == "verify_subagent [redacted]"
+        let check = Call.harness_ctl("verify", .VerifySubagent, "Read a")
         let verified = execute(mut run, check)?
-        assert verified.status == gate.STATUS_COMMITTED && !verified.target.contains("hidden") && verified.target == "verify_subagent [redacted]"
+        assert verified.status == gate.STATUS_COMMITTED && verified.target == "verify_subagent Read a"
         let other = receipt(run, Call.harness_ctl("skill", .LoadSkill, "verify_subagent spoof"))
         assert other.target == "load_skill verify_subagent spoof"
         let _ = execute(mut run, Call.fs_read("missing", "no-file"))?
