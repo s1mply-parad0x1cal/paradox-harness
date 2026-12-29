@@ -70,24 +70,24 @@ pub fn save(r: pdxh.gate.ToolReceipt, image: Image) needs { sql.Db } fails { sql
 
 // A pending WAL mutation owns its receipt until resolution, including when
 // non-dry execution unwinds after publication or a failed directory sync.
-/// Transitions an unpublished `status = 100` staged receipt to `status = 102` iff no `PENDING` WAL `mutation_intent` owns it.
+/// Transitions an unpublished `status = STATUS_STAGED` staged receipt to `status = STATUS_ABANDONED` iff no `PENDING` WAL `mutation_intent` owns it.
 pub fn abandon(r: pdxh.gate.ToolReceipt) needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec("UPDATE tool_receipts SET status=102 WHERE session=? AND turn=? AND call_id=? AND status=100 AND NOT EXISTS(SELECT 1 FROM mutation_intents m WHERE m.state='PENDING' AND m.session=tool_receipts.session AND m.turn=tool_receipts.turn AND m.call_id=tool_receipts.call_id)",
-        [sql.text(r.session), sql.int(r.turn), sql.text(r.call_id)])?
+    let _ = sql.exec("UPDATE tool_receipts SET status=? WHERE session=? AND turn=? AND call_id=? AND status=? AND NOT EXISTS(SELECT 1 FROM mutation_intents m WHERE m.state='PENDING' AND m.session=tool_receipts.session AND m.turn=tool_receipts.turn AND m.call_id=tool_receipts.call_id)",
+        [sql.int(pdxh.gate.STATUS_ABANDONED), sql.text(r.session), sql.int(r.turn), sql.text(r.call_id), sql.int(pdxh.gate.STATUS_STAGED)])?
 }
 
 pub fn pending(r: pdxh.gate.ToolReceipt) -> bool needs { sql.Db } fails { sql.Error } {
     let row = sql.query_opt<pdxh.gate.ToolReceipt>(
-        "SELECT * FROM tool_receipts WHERE session=? AND turn=? AND call_id=? AND status=100",
-        [sql.text(r.session), sql.int(r.turn), sql.text(r.call_id)])?
+        "SELECT * FROM tool_receipts WHERE session=? AND turn=? AND call_id=? AND status=?",
+        [sql.text(r.session), sql.int(r.turn), sql.text(r.call_id), sql.int(pdxh.gate.STATUS_STAGED)])?
     if row is .Some(found) { return found == r }
     false
 }
 
-/// Returns `status = 0` committed `fs_edit`/`fs_write` `Image` pre-images for `(session, turn)` in reverse commit order (`seq DESC`) for `/undo` and `/rewind`.
+/// Returns `status = STATUS_COMMITTED` committed `fs_edit`/`fs_write` `Image` pre-images for `(session, turn)` in reverse commit order (`seq DESC`) for `/undo` and `/rewind`.
 pub fn committed(session: str, turn: i64) -> Vec<Image> needs { sql.Db } fails { sql.Error } {
-    sql.query_as<Image>("SELECT u.call_id,u.path,u.existed,u.original,u.expected FROM undo_blobs u JOIN tool_receipts r ON r.session=u.session AND r.turn=u.turn AND r.call_id=u.call_id AND r.target=u.path WHERE u.session=? AND u.turn=? AND r.status=0 AND r.tool IN ('fs_edit','fs_write') ORDER BY u.seq DESC",
-        [sql.text(session), sql.int(turn)])?
+    sql.query_as<Image>("SELECT u.call_id,u.path,u.existed,u.original,u.expected FROM undo_blobs u JOIN tool_receipts r ON r.session=u.session AND r.turn=u.turn AND r.call_id=u.call_id AND r.target=u.path WHERE u.session=? AND u.turn=? AND r.status=? AND r.tool IN ('fs_edit','fs_write') ORDER BY u.seq DESC",
+        [sql.text(session), sql.int(turn), sql.int(pdxh.gate.STATUS_COMMITTED)])?
 }
 
 pub fn session_receipts(session: str) -> Vec<pdxh.gate.ToolReceipt> needs { sql.Db } fails { sql.Error } {
@@ -107,8 +107,8 @@ pub fn session_blobs(session: str) -> Vec<TurnBlob> needs { sql.Db } fails { sql
 }
 
 pub fn successful_checks(session: str, turn: i64) -> Vec<pdxh.gate.ToolReceipt> needs { sql.Db } fails { sql.Error } {
-    sql.query_as<pdxh.gate.ToolReceipt>("SELECT * FROM tool_receipts WHERE session=? AND turn=? AND tool='shell_exec' AND status=0 ORDER BY rowid DESC",
-        [sql.text(session), sql.int(turn)])?
+    sql.query_as<pdxh.gate.ToolReceipt>("SELECT * FROM tool_receipts WHERE session=? AND turn=? AND tool='shell_exec' AND status=? ORDER BY rowid DESC",
+        [sql.text(session), sql.int(turn), sql.int(pdxh.gate.STATUS_COMMITTED)])?
 }
 
 pub fn used(session: str, turn: i64, id: str) -> bool needs { sql.Db } fails { sql.Error } {
@@ -116,11 +116,11 @@ pub fn used(session: str, turn: i64, id: str) -> bool needs { sql.Db } fails { s
         [sql.text(session), sql.int(turn), sql.text(id)])? != 0
 }
 
-/// Verifies that the latest `status = 0` file receipt for `(session, target)` carries the caller-supplied `b3-...` whole-file stamp.
+/// Verifies that the latest `status = STATUS_COMMITTED` file receipt for `(session, target)` carries the caller-supplied `b3-...` whole-file stamp.
 pub fn observed(r: pdxh.gate.ToolReceipt, tag: str) -> bool needs { sql.Db } fails { sql.Error } {
     let prior = sql.query_opt<pdxh.gate.ToolReceipt>(
-        "SELECT * FROM tool_receipts WHERE session=? AND tool IN ('fs_read','fs_edit','fs_write') AND target=? AND status=0 ORDER BY rowid DESC LIMIT 1",
-        [sql.text(r.session), sql.text(r.target)])?
+        "SELECT * FROM tool_receipts WHERE session=? AND tool IN ('fs_read','fs_edit','fs_write') AND target=? AND status=? ORDER BY rowid DESC LIMIT 1",
+        [sql.text(r.session), sql.text(r.target), sql.int(pdxh.gate.STATUS_COMMITTED)])?
     if prior is .Some(row) { return row.output.starts_with("stamp: $tag\n") }
     false
 }

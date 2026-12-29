@@ -1,0 +1,199 @@
+namespace pdxh
+
+pub fn Call.fs_read(id: str, path: str) -> Call {
+    Call { id: id.clone(), payload: .FsRead { path: path.clone() } }
+}
+
+pub fn Call.fs_read_range(id: str, path: str, first: u64, last: u64) -> Call {
+    Call { id: id.clone(), payload: .FsRead { path: path.clone(), first, last } }
+}
+
+pub fn Call.fs_edit(id: str, path: str, tag: str, old: str, content: str) -> Call {
+    Call { id: id.clone(), payload: .FsEdit { path: path.clone(), tag: tag.clone(), old: old.clone(), content: content.clone() } }
+}
+
+pub fn Call.fs_edit_fuzzy(id: str, path: str, tag: str, old: str, content: str) -> Call {
+    Call { id: id.clone(), payload: .FsEdit { path: path.clone(), tag: tag.clone(), old: old.clone(), content: content.clone(), fuzzy: true } }
+}
+
+pub fn Call.fs_write(id: str, path: str, content: str) -> Call {
+    Call { id: id.clone(), payload: .FsWrite { path: path.clone(), content: content.clone() } }
+}
+
+pub fn Call.code_search(id: str, pattern: str) -> Call {
+    Call { id: id.clone(), payload: .CodeSearch { pattern: pattern.clone() } }
+}
+
+pub fn Call.code_search_in(id: str, pattern: str, path: str) -> Call {
+    Call { id: id.clone(), payload: .CodeSearch { pattern: pattern.clone(), path: path.clone() } }
+}
+
+pub fn Call.git_inspect(id: str, op: GitOp) -> Call {
+    Call { id: id.clone(), payload: .GitInspect { op } }
+}
+
+pub fn Call.shell_exec(id: str, command: str, timeout_ms: u64) -> Call {
+    Call { id: id.clone(), payload: .ShellExec { command: command.clone(), timeout_ms } }
+}
+
+pub fn Call.harness_ctl(id: str, action: ControlAction, name: str) -> Call {
+    Call { id: id.clone(), payload: .HarnessCtl { action, name: name.clone() } }
+}
+
+priv layer PanicOnAskGate: gate.ApprovalGate {
+    fn ask(request: gate.Request) -> gate.Reply {
+        let _ = request
+        assert false
+        .Reject
+    }
+}
+
+test "decode_call maps all typed payloads and rejects background shell unknown tools and invalid enums" {
+    let r = decode_call(engine.Delta { id: "c1", name: "fs_read", args: "{\"path\":\"a.txt\",\"first\":2,\"last\":5}" })?
+    assert r.tool_name() == "fs_read" && r.file_path() == .Some("a.txt") && r.mutation_path().is_none()
+    let .FsRead { path, first, last } = r.payload else { fail Problem.Invalid }
+    assert path == "a.txt" && first == 2 && last == 5
+
+    let e = decode_call(engine.Delta { id: "c2", name: "fs_edit", args: "{\"path\":\"a.txt\",\"stamp\":\"b3-1\",\"old\":\"x\",\"replacement\":\"y\",\"fuzzy\":true}" })?
+    assert e.tool_name() == "fs_edit" && e.mutation_path() == .Some("a.txt")
+    let .FsEdit { tag, old, content, fuzzy, .. } = e.payload else { fail Problem.Invalid }
+    assert tag == "b3-1" && old == "x" && content == "y" && fuzzy
+
+    let w = decode_call(engine.Delta { id: "c3", name: "fs_write", args: "{\"path\":\"b.txt\",\"content\":\"hi\"}" })?
+    assert w.tool_name() == "fs_write" && w.mutation_path() == .Some("b.txt")
+    let .FsWrite { content, .. } = w.payload else { fail Problem.Invalid }
+    assert content == "hi"
+
+    let cs = decode_call(engine.Delta { id: "c4", name: "code_search", args: "{\"pattern\":\"fn \",\"path\":\"src\",\"glob\":\"*.blood\",\"max_results\":5,\"files_only\":true}" })?
+    assert cs.tool_name() == "code_search" && cs.file_path().is_none()
+    let .CodeSearch { pattern, path, glob, max_results, files_only } = cs.payload else { fail Problem.Invalid }
+    assert pattern == "fn " && path == "src" && glob == "*.blood" && max_results == 5 && files_only
+
+    for op_name in ["status", "diff", "log", "show", "blame"] {
+        let args = "{\"op\":\"$op_name\",\"path\":\"src/a.blood\",\"rev\":\"HEAD\",\"staged\":true,\"limit\":11,\"start_line\":1,\"end_line\":3}"
+        let g = decode_call(engine.Delta { id: "g_$op_name", name: "git_inspect", args })?
+        assert g.tool_name() == "git_inspect"
+        let .GitInspect { op, path, rev, staged, limit, first, last } = g.payload else { fail Problem.Invalid }
+        assert op.name() == op_name && path == "src/a.blood" && rev == "HEAD" && staged
+        assert limit == 11 && first == 1 && last == 3
+    }
+    for act_name in ["load_skill", "prune_subtask", "undo_turn", "verify_subagent"] {
+        let h = decode_call(engine.Delta { id: "h_$act_name", name: "harness_ctl", args: "{\"action\":\"$act_name\",\"name\":\"target\"}" })?
+        assert h.tool_name() == "harness_ctl"
+        let .HarnessCtl { action, name } = h.payload else { fail Problem.Invalid }
+        assert action.name() == act_name && name == "target"
+    }
+    let sh_ok = decode_call(engine.Delta { id: "s_ok", name: "shell_exec", args: "{\"command\":\"true\",\"timeout_ms\":1000,\"background\":false}" })?
+    assert sh_ok.tool_name() == "shell_exec"
+    let .ShellExec { command, timeout_ms } = sh_ok.payload else { fail Problem.Invalid }
+    assert command == "true" && timeout_ms == 1000
+
+    let bad_deltas: Vec<engine.Delta> = [
+        engine.Delta { id: "../bad", name: "fs_read", args: "{\"path\":\"a.txt\"}" },
+        engine.Delta { id: "b1", name: "shell_exec", args: "{\"command\":\"true\",\"timeout_ms\":1000,\"background\":true}" },
+        engine.Delta { id: "b2", name: "git_inspect", args: "{\"op\":\"push\"}" },
+        engine.Delta { id: "b3", name: "git_inspect", args: "{}" },
+        engine.Delta { id: "b4", name: "harness_ctl", args: "{\"action\":\"exec\"}" },
+        engine.Delta { id: "b5", name: "harness_ctl", args: "{}" },
+        engine.Delta { id: "b6", name: "unknown_tool", args: "{}" },
+    ]
+    for bad in bad_deltas {
+        let decoded: Option<Call> = try decode_call(bad)
+        assert decoded.is_none()
+    }
+}
+
+test "classify_call keeps tool_gate_label and execution preflight synchronized without prompting on denied calls" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, PanicOnAskGate } {
+        ledger.init()?
+        std.sys.write_text("value.txt", "red\n")?
+        let calls: Vec<Call> = [
+            Call.fs_read("r_bad", "../secret"),
+            Call.fs_edit("e_bad", ".git/config", "b3-0", "a", "b"),
+            Call.fs_write("w_bad", ".pdxh/ledger.db", "x"),
+            Call.code_search_in("cs_bad", "pat", "../outside"),
+            Call { id: "g_bad", payload: .GitInspect { op: .Diff, path: ".env" } },
+            Call.git_inspect("g_ok", .Status),
+            Call.shell_exec("sh_cmd", "echo hi", 1000),
+            Call.shell_exec("sh_smoke", "grep -qx green value.txt", 1000),
+            Call.harness_ctl("ctl_undo", .UndoTurn, ""),
+            Call.harness_ctl("ctl_ver", .VerifySubagent, "check"),
+            Call.harness_ctl("ctl_skill", .LoadSkill, "dev"),
+            Call.fs_write("w_ok", "notes.txt", "ok\n"),
+            Call.fs_read("r_val", "value.txt"),
+        ]
+        let tiers: Vec<gate.Tier> = [.Tier0_PureSim, .Tier1_ReadOnly, .Tier2_WorkspaceWrite, .Tier3_HostPrivileged]
+        let seq = 0i64
+        for tier in tiers {
+            for dry in [false, true] {
+                for smoke in [false, true] {
+                    seq += 1
+                    let sid = "cls_$seq"
+                    ledger.begin(sid, 1)?
+                    let run = Run { session: sid, turn: 1, tier, dry, smoke, fs: overlay(), context: Context { prefix: "p", tools: "[]" } }
+                    for i in 0..calls.len() {
+                        let c = calls[i].clone()
+                        c.id = "call_$i"
+                        let label = tool_gate_label(run, c)
+                        if !dry && !smoke {
+                            let gated = match tier {
+                                .Tier0_PureSim | .Tier1_ReadOnly => "deny",
+                                .Tier2_WorkspaceWrite => "ask",
+                                .Tier3_HostPrivileged => "allow",
+                            }
+                            let git = if tier == .Tier0_PureSim { "deny" } else { "allow" }
+                            let write = if tier == .Tier0_PureSim { "allow" } else { gated.clone() }
+                            let expected = ["deny", "deny", "deny", "deny", "deny", git,
+                                gated.clone(), gated.clone(), gated.clone(), gated, "allow", write, "allow"]
+                            assert label == expected[i]
+                        }
+                        if label == "deny" {
+                            let r = execute(mut run, c)?
+                            assert r.status == gate.STATUS_ERROR && r.output == "error: rejected\n"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "mixed tape keeps valid calls and records paired invalid receipts without approvals or effects" {
+    let tape = """
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"first","function":{"name":"fs_read","arguments":"{\\"path\\":\\"a.txt\\"}"}},{"index":1,"id":"bg","function":{"name":"shell_exec","arguments":"{\\"command\\":\\"true\\",\\"background\\":true}"}},{"index":2,"id":"op","function":{"name":"git_inspect","arguments":"{\\"op\\":\\"push\\"}"}},{"index":3,"id":"action","function":{"name":"harness_ctl","arguments":"{\\"action\\":\\"verify_subagent spoof\\"}"}},{"index":4,"id":"unknown","function":{"name":"verify","arguments":"{}"}},{"index":5,"id":"last","function":{"name":"fs_read","arguments":"{\\"path\\":\\"b.txt\\"}"}}]}}]}
+
+data: [DONE]
+
+"""
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier,
+        PanicOnAskGate, engine.Silent, engine.Tape("$tape\n\n") } {
+        ledger.init()?
+        ledger.begin("mixed", 1)?
+        std.sys.write_text("a.txt", "first body")?
+        std.sys.write_text("b.txt", "last body")?
+        let run = Run { session: "mixed", turn: 1, fs: overlay(), context: freeze() }
+        assert exchange(mut run, "fixture")?.is_none()
+        assert !run.gate_denied && !run.verifier_ran && run.scopes.is_empty()
+        assert !std.sys.Fs.exists(".pdxh")?
+        let ids = ["first", "bg", "op", "action", "unknown", "last"]
+        let tools = ["fs_read", "shell_exec", "git_inspect", "harness_ctl", "invalid_tool", "fs_read"]
+        let rows = ledger.session_receipts(run.session)?
+        assert rows.len() == ids.len() && run.context.messages.len() == ids.len() + 1
+        let calls = std.json.Cursor.new(run.context.messages[0]).field("tool_calls")?
+        for i in 0..ids.len() {
+            let row = rows[i]
+            let reply = std.json.Cursor.new(run.context.messages[i + 1])
+            assert calls.index(i)?.field("id")?.as_str()? == ids[i]
+            assert reply.field("role")?.as_str()? == "tool"
+            assert reply.field("tool_call_id")?.as_str()? == ids[i]
+            assert reply.field("content")?.as_str()? == row.output
+            assert row.call_id == ids[i] && row.tool == tools[i]
+            if i == 0 || i == ids.len() - 1 {
+                assert row.status == gate.STATUS_COMMITTED && row.output.contains("${ids[i]} body")
+            } else {
+                assert row.status == gate.STATUS_ERROR && row.target.is_empty()
+                assert row.output == "error: invalid request\n"
+            }
+        }
+    }
+}

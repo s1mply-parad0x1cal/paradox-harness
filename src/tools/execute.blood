@@ -1,14 +1,5 @@
 namespace pdxh
 
-pub struct Call {
-    pub tool: str, pub id: str, pub path: str = "", pub first: u64 = 1, pub last: u64 = 0,
-    pub tag: str = "", pub old: str = "", pub content: str = "", pub fuzzy: bool = false,
-    pub pattern: str = "", pub glob: str = "", pub max_results: u64 = 0, pub files_only: bool = false,
-    pub action: str = "", pub name: str = "",
-    pub op: str = "", pub rev: str = "", pub staged: bool = false, pub limit: u64 = 10,
-    pub command: str = "", pub timeout_ms: u64 = 0, pub background: bool = false,
-}
-
 pub struct Run {
     pub probed: bool = false,
     pub title: str = "", pub prompts: Vec<u64> = [], pub interrupted: bool = false,
@@ -23,157 +14,19 @@ pub struct Run {
     pub fs: OverlayFs, pub context: Context,
 }
 
-/// Pre-classifies a decoded tool call as `"allow"`, `"ask"`, or `"deny"` under the active run tier, dry-run flag, and relative workspace path boundary.
-pub fn tool_gate_label(run: Run, call: Call) -> str {
-    let edit = call.tool == "fs_edit"
-    let write = call.tool == "fs_write"
-    let file = edit || write || call.tool == "fs_read"
-    let log = call.tool == "fs_read" && scratch(call.path) && call.path.starts_with(scratch_prefix(run.session))
-    if file && !log && !relative(call.path) { return "deny" }
-    let ctl = call.tool == "harness_ctl"
-    let shell = call.tool == "shell_exec"
-    let git_tool = call.tool == "git_inspect"
-    if git_tool && (!call.path.is_empty() && !relative(call.path) || run.tier == .Tier0_PureSim) { return "deny" }
-    if call.tool == "code_search" {
-        let sp = normalize_search_path(call.path)
-        if !sp.is_empty() && !relative(sp) { return "deny" }
-    }
-    if shell && (run.dry || call.background) { return "deny" }
-    if run.smoke && ((file && call.path != "value.txt") || write ||
-        (shell && (call.command != "grep -qx green value.txt" || call.background)) ||
-        (!file && !shell)) { return "deny" }
-    let action = if shell { gate.Action.Shell }
-        else if ctl && (call.action == "undo_turn" || call.action == "verify_subagent") { gate.Action.Destructive }
-        else if edit || write {
-            if run.tier == .Tier0_PureSim || run.dry { gate.Action.Simulate } else { gate.Action.Write }
-        }
-        else { gate.Action.Read }
-    match gate.classify(run.tier, action) {
-        .Allow => "allow",
-        .Ask => "ask",
-        .Deny => "deny",
-    }
-}
-
-priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
-    needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.Db, Shell, Verifier, EventSink }
-    fails { Problem, std.sys.IoError, std.Malformed, sql.Error } {
-    let edit = call.tool == "fs_edit"
-    let write = call.tool == "fs_write"
-    let file = edit || write || call.tool == "fs_read"
-    let action = gate.Action.Read
-    let log = call.tool == "fs_read" && scratch(call.path) && call.path.starts_with(scratch_prefix(run.session))
-    if file && !log && !relative(call.path) { action = .Outside }
-    else if edit || write {
-        // Staging is memory-only. Publication always goes through review_file.
-        action = .Simulate
-    }
-    let ctl = call.tool == "harness_ctl"
-    let shell = call.tool == "shell_exec"
-    let git_tool = call.tool == "git_inspect"
-    if git_tool && !call.path.is_empty() && !relative(call.path) { action = .Outside }
-    if call.tool == "code_search" {
-        let sp = normalize_search_path(call.path)
-        if !sp.is_empty() && !relative(sp) { action = .Outside }
-    }
-    if shell { action = .Shell }
-    if ctl && (call.action == "undo_turn" || call.action == "verify_subagent") { action = .Destructive }
-    if run.smoke && ((file && call.path != "value.txt") || write ||
-        (shell && (call.command != "grep -qx green value.txt" || call.background)) ||
-        (!file && !shell)) { action = .Outside }
-    let scope = if shell { "shell_exec ${call.command} timeout_ms=${call.timeout_ms} background=${call.background}" }
-        else if ctl && call.action == "undo_turn" { "undo session ${run.session} turn ${run.turn}" }
-        else if ctl { "harness_ctl ${r.target}" }
-        else if git_tool { "git_inspect ${r.target}" }
-        else { "${call.tool} ${call.path}" }
-    if shell && run.dry { fail .Denied }
-    if git_tool && run.tier == .Tier0_PureSim { fail .Denied }
-    let outcome = gate.pre_execute(run.tier, action, proposal(r, scope, ""), mut run.scopes)
-    if outcome == .Rejected { fail .Denied }
-    if git_tool {
-        let args = git_args(call)?
-        let out = Shell.git(args)?
-        r.status = out.status
-        return out.output.clone()
-    }
-    if shell {
-        if call.background { fail .Invalid }
-        if outcome != .Commit { fail .Denied }
-        let out = Shell.run(call.command, call.timeout_ms, false)?
-        r.status = out.status
-        return out.output.clone()
-    }
-    if ctl && call.action == "undo_turn" {
-        if run.dry || outcome != .Commit { fail .Denied }
-        undo_turn(run.session, run.turn)?
-        return "turn restored"
-    }
-    if ctl && call.action == "verify_subagent" {
-        if outcome != .Commit { fail .Denied }
-        let v_res = verify_receipts(mut run, call.name)?
-        let ev_t = if run.event_turn > 0 { run.event_turn } else { run.turn }
-        run.verifier_ran = true
-        let vm = run.context.metrics.verifier
-        let v_model = if vm is .Some(v) { v.model.clone() } else { "" }
-        let v_port = if vm is .Some(v) { v.port } else { 0u16 }
-        let v_ms = if vm is .Some(v) { v.elapsed_ns / 1000000 } else { 0u64 }
-        match v_res {
-            .Pass => {
-                run.verifier_hold = false
-                EventSink.verifier_result(ev_t, v_model, v_port, "Pass", v_ms)
-                return verifier_note("Pass", run.context.metrics.verifier)
-            },
-            .Hold(reason) => {
-                run.verifier_hold = true
-                EventSink.verifier_result(ev_t, v_model, v_port, "Hold", v_ms)
-                r.status = 1
-                return verifier_note("Hold: $reason", run.context.metrics.verifier)
-            },
-        }
-    }
-    if ctl && call.action == "prune_subtask" {
-        if !valid_id(call.name) { fail .Invalid }
-        let .Some(cut) = plan_reduction(run, "tool", call.name)? else { fail .Missing }
-        let ev_t = if run.event_turn > 0 { run.event_turn } else { run.turn }
-        EventSink.compaction(ev_t, cut.before, cut.after, cut.checksum)
-        run.context.reductions.push(move cut)
-        return "pruned"
-    }
-    if call.tool == "code_search" {
-        let sp = normalize_search_path(call.path)
-        if sp.is_empty() && call.glob.is_empty() && call.max_results == 0 && !call.files_only {
-            return code_search(run.fs, call.pattern)?
-        }
-        return code_search_with(run.fs, call.pattern, SearchOptions {
-            path: move sp, glob: call.glob.clone(),
-            max_results: call.max_results, files_only: call.files_only,
-        })?
-    }
-    if call.tool == "harness_ctl" && call.action == "load_skill" {
-        return load_skill(run.context, run.fs, call.name)?
-    }
-    if !file { fail .Invalid }
-    if log { return lines(scratch_text(call.path)?, call.first, call.last)? }
-    let exists = run.fs.files.exists(call.path)? || inspect(call.path)?
-    let before = if exists { read(run.fs, call.path)? } else { "" }
-    if !write && !exists { fail .Missing }
-    if !edit && !write {
-        let body = lines(before, call.first, call.last)?
-        return move body
-    }
-    if edit && !run.fs.files.exists(call.path)? && !ledger.observed(r, call.tag)? { fail .Stale }
-    let after = if edit { patch(before, call)? }
-        else { call.content.clone() }
+priv fn stage_or_review_file(mut run: Run, mut r: gate.ToolReceipt, before: str, after: str, exists: bool)
+    -> str needs { gate.ApprovalGate, sql.Db } fails { Problem, std.sys.IoError, std.Malformed, sql.Error } {
     if after.len() > 1048576 { fail .TooLarge }
-    let safe_path = strip_trailing_nl(scrub(call.path))
+    let path = r.target.clone()
+    let safe_path = strip_trailing_nl(scrub(path))
     let delta = diff.format_unified(scrub(before), scrub(after), safe_path, safe_path, 3).to_str()?
     if run.tier != .Tier0_PureSim {
-        if !run.dry { review_file(mut run, r, call.tool, before, after, exists)? }
-        let img = ledger.Image { path: call.path.clone(), existed: exists,
+        if !run.dry { review_file(mut run, r, r.tool, before, after, exists)? }
+        let img = ledger.Image { path: path.clone(), existed: exists,
             original: std.bytes.of_str(before), expected: std.bytes.of_str(after) }
         // A replacement of a staged version still compares against the disk pre-image.
         for prior in run.fs.changed {
-            if prior.target == call.path {
+            if prior.target == path {
                 let first = ledger.staged(prior)?
                 img.original = first.original.clone()
                 img.existed = first.existed
@@ -181,12 +34,103 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
             }
         }
         ledger.save(r, img)?
-        r.status = 100
+        r.status = gate.STATUS_STAGED
     } else {
-        if (try std.path.parent(call.path)) is .Ok(parent) && !parent.is_empty() { run.fs.files.make_dir_all(parent)? }
-        run.fs.files.write(call.path, std.bytes.of_str(after))?
+        if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() { run.fs.files.make_dir_all(parent)? }
+        run.fs.files.write(path, std.bytes.of_str(after))?
     }
     "stamp: ${stamp(after)}\n$delta"
+}
+
+priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
+    needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.Db, Shell, Verifier, EventSink }
+    fails { Problem, std.sys.IoError, std.Malformed, sql.Error } {
+    let classified = classify_call(run, call)
+    let scope = call_scope(run, call, r)
+    let outcome = gate.pre_execute(run.tier, classified.preflight_action, proposal(r, scope, ""), mut run.scopes)
+    if outcome == .Rejected && !(call.payload is .Invalid { .. }) { fail .Denied }
+    match call.payload {
+        .Invalid { .. } => fail .Invalid,
+        .GitInspect { .. } => {
+            let args = git_args(call)?
+            let out = Shell.git(args)?
+            r.status = out.status
+            out.output.clone()
+        },
+        .ShellExec { command, timeout_ms } => {
+            if outcome != .Commit { fail .Denied }
+            let out = Shell.run(command, timeout_ms, false)?
+            r.status = out.status
+            out.output.clone()
+        },
+        .HarnessCtl { action: .UndoTurn, .. } => {
+            if outcome != .Commit { fail .Denied }
+            undo_turn(run.session, run.turn)?
+            "turn restored"
+        },
+        .HarnessCtl { action: .VerifySubagent, name } => {
+            if outcome != .Commit { fail .Denied }
+            let v_res = verify_receipts(mut run, name)?
+            let ev_t = if run.event_turn > 0 { run.event_turn } else { run.turn }
+            run.verifier_ran = true
+            let vm = run.context.metrics.verifier
+            let v_model = if vm is .Some(v) { v.model.clone() } else { "" }
+            let v_port = if vm is .Some(v) { v.port } else { 0u16 }
+            let v_ms = if vm is .Some(v) { v.elapsed_ns / 1000000 } else { 0u64 }
+            match v_res {
+                .Pass => {
+                    run.verifier_hold = false
+                    EventSink.verifier_result(ev_t, v_model, v_port, "Pass", v_ms)
+                    verifier_note("Pass", run.context.metrics.verifier)
+                },
+                .Hold(reason) => {
+                    run.verifier_hold = true
+                    EventSink.verifier_result(ev_t, v_model, v_port, "Hold", v_ms)
+                    r.status = gate.STATUS_ERROR
+                    verifier_note("Hold: $reason", run.context.metrics.verifier)
+                },
+            }
+        },
+        .HarnessCtl { action: .PruneSubtask, name } => {
+            if !valid_id(name) { fail .Invalid }
+            let .Some(cut) = plan_reduction(run, "tool", name)? else { fail .Missing }
+            let ev_t = if run.event_turn > 0 { run.event_turn } else { run.turn }
+            EventSink.compaction(ev_t, cut.before, cut.after, cut.checksum)
+            run.context.reductions.push(move cut)
+            "pruned"
+        },
+        .HarnessCtl { action: .LoadSkill, name } => load_skill(run.context, run.fs, name)?,
+        .CodeSearch { pattern, path, glob, max_results, files_only } => {
+            let sp = normalize_search_path(path)
+            if sp.is_empty() && glob.is_empty() && max_results == 0 && !files_only {
+                return code_search(run.fs, pattern)?
+            }
+            code_search_with(run.fs, pattern, SearchOptions {
+                path: move sp, glob: glob.clone(),
+                max_results, files_only,
+            })?
+        },
+        .FsRead { path, first, last } => {
+            if classified.scratch_log { return lines(scratch_text(path)?, first, last)? }
+            let exists = run.fs.files.exists(path)? || inspect(path)?
+            if !exists { fail .Missing }
+            let before = read(run.fs, path)?
+            lines(before, first, last)?
+        },
+        .FsEdit { path, tag, .. } => {
+            let exists = run.fs.files.exists(path)? || inspect(path)?
+            if !exists { fail .Missing }
+            let before = read(run.fs, path)?
+            if !run.fs.files.exists(path)? && !ledger.observed(r, tag)? { fail .Stale }
+            let after = patch(before, call)?
+            stage_or_review_file(mut run, mut r, before, after, exists)?
+        },
+        .FsWrite { path, content } => {
+            let exists = run.fs.files.exists(path)? || inspect(path)?
+            let before = if exists { read(run.fs, path)? } else { "" }
+            stage_or_review_file(mut run, mut r, before, content, exists)?
+        },
+    }
 }
 
 /// Routes one tool call through `gate.pre_execute`, scrubbing/spill `post_execute`, and WAL publication (`0` committed, `1` failed/rejected, `100` dry-staged, `102` abandoned).
@@ -196,26 +140,26 @@ pub fn execute_ev(mut run: Run, call: Call) -> gate.ToolReceipt
     if !valid_id(call.id) { fail .Invalid }
     if ledger.used(run.session, run.turn, call.id)? { fail .Conflict }
     let ev_t = if run.event_turn > 0 { run.event_turn } else { run.turn }
-    EventSink.tool_call(ev_t, call.id, call.tool, tool_gate_label(run, call))
+    EventSink.tool_call(ev_t, call.id, call.tool_name(), tool_gate_label(run, call))
     let t0 = EventSink.now_ns()
     let r = receipt(run, call)
     let result = try {
-        r.status = 0
+        r.status = gate.STATUS_COMMITTED
         plan(mut run, call, mut r)?
     } catch {
         Problem.Stale => {
-            r.status = 1
-            if call.tool == "fs_edit" && relative(call.path) {
-                let cur_opt: Option<str> = try read(run.fs, call.path)
+            r.status = gate.STATUS_ERROR
+            if call.payload is .FsEdit { path, .. } && relative(path) {
+                let cur_opt: Option<str> = try read(run.fs, path)
                 if cur_opt is .Some(cur) {
                     "error: stale stamp (current: ${stamp(cur)})"
                 } else { "error: stale stamp" }
             } else { "error: stale stamp" }
         },
         Problem.Ambiguous => {
-            r.status = 1
-            if call.tool == "fs_edit" && relative(call.path) {
-                let cur_opt: Option<str> = try read(run.fs, call.path)
+            r.status = gate.STATUS_ERROR
+            if call.payload is .FsEdit { path, .. } && relative(path) {
+                let cur_opt: Option<str> = try read(run.fs, path)
                 if cur_opt is .Some(cur) {
                     let nums = ambiguous_lines(cur, call)
                     if !nums.is_empty() {
@@ -226,44 +170,47 @@ pub fn execute_ev(mut run: Run, call: Call) -> gate.ToolReceipt
                 } else { "error: ambiguous hunk" }
             } else { "error: ambiguous hunk" }
         },
-        Problem.Denied => { run.gate_denied = true; r.status = 1; "error: rejected" },
-        Problem.Missing => { r.status = 1; "error: not found" },
-        Problem.Outside => { r.status = 1; "error: outside workspace" },
-        Problem.Invalid => { r.status = 1; "error: invalid request" },
-        Problem.TooLarge => { r.status = 1; "error: size limit" },
-        Problem.Conflict => { r.status = 1; "error: staged conflict" },
-        std.Malformed { .. } => { r.status = 1; "error: invalid UTF-8" },
-        std.sys.IoError { .. } => { r.status = 1; "error: filesystem failure" },
+        Problem.Denied => { run.gate_denied = true; r.status = gate.STATUS_ERROR; "error: rejected" },
+        Problem.Missing => { r.status = gate.STATUS_ERROR; "error: not found" },
+        Problem.Outside => { r.status = gate.STATUS_ERROR; "error: outside workspace" },
+        Problem.Invalid => { r.status = gate.STATUS_ERROR; "error: invalid request" },
+        Problem.TooLarge => { r.status = gate.STATUS_ERROR; "error: size limit" },
+        Problem.Conflict => { r.status = gate.STATUS_ERROR; "error: staged conflict" },
+        std.Malformed { .. } => { r.status = gate.STATUS_ERROR; "error: invalid UTF-8" },
+        std.sys.IoError { .. } => { r.status = gate.STATUS_ERROR; "error: filesystem failure" },
         _ => ?
     }
-    if r.status == 0 && call.tool == "fs_read" && call.first == 1 && call.last == 0 &&
-        (call.path == "AGENTS.md" || call.path.ends_with("/AGENTS.md")) && !run.context.seen.contains(call.path) {
-        run.context.seen.push(call.path.clone())
+    if r.status == gate.STATUS_COMMITTED && call.payload is .FsRead { path, first, last } &&
+        first == 1 && last == 0 && (path == "AGENTS.md" || path.ends_with("/AGENTS.md")) &&
+        !run.context.seen.contains(path) {
+        run.context.seen.push(path.clone())
     }
-    let rules = if (r.status == 0 || r.status == 100) && relative(call.path) &&
-        (call.tool == "fs_read" || call.tool == "fs_write" || call.tool == "fs_edit") {
-        attach(mut run.context, run.fs, call.path)
+    let fpath = call.file_path()
+    let rules = if (r.status == gate.STATUS_COMMITTED || r.status == gate.STATUS_STAGED) &&
+        fpath is .Some(path) && relative(path) {
+        attach(mut run.context, run.fs, path)
     } else { "" }
-    let spill = run.tier != .Tier1_ReadOnly && !(call.tool == "fs_read" && scratch(call.path))
+    let scratch_read = if call.payload is .FsRead { path, .. } { scratch(path) } else { false }
+    let spill = run.tier != .Tier1_ReadOnly && !scratch_read
     let est = estimate(run.context)
     let show_ctx = run.emit_ctx_footer && pressure(run.context, est) >= 50
     let ctx_est = if show_ctx { est } else { 0 }
     let ctx_lim = if show_ctx { run.context.limit } else { 0 }
-    let already_scrubbed = (r.status == 0 || r.status == 100) &&
-        (call.tool == "fs_read" || call.tool == "code_search" || call.tool == "fs_edit" || call.tool == "fs_write")
+    let already_scrubbed = (r.status == gate.STATUS_COMMITTED || r.status == gate.STATUS_STAGED) &&
+        (fpath.is_some() || call.payload is .CodeSearch { .. })
     if already_scrubbed {
         post_execute_clean(mut r, result, true, ctx_est, ctx_lim, spill, rules)?
     } else {
         post_execute(mut r, result, ctx_est, ctx_lim, spill, rules)?
     }
-    if r.status == 100 && (call.tool == "fs_write" || call.tool == "fs_edit") {
+    if r.status == gate.STATUS_STAGED && call.mutation_path() is .Some(mpath) {
         // Preflight and journal creation can both fail before the WAL takes
         // ownership. Never leave a live receipt looking like a staged dry edit.
         errdefer { if !run.dry { let _ = (try ledger.abandon(r)).is_ok() } }
         let img = ledger.staged(r)?
         if run.dry {
-            if (try std.path.parent(call.path)) is .Ok(parent) && !parent.is_empty() { run.fs.files.make_dir_all(parent)? }
-            run.fs.files.write(call.path, img.expected)?
+            if (try std.path.parent(mpath)) is .Ok(parent) && !parent.is_empty() { run.fs.files.make_dir_all(parent)? }
+            run.fs.files.write(mpath, img.expected)?
             for i in 0..run.fs.changed.len() {
                 if run.fs.changed[i].target == r.target {
                     ledger.abandon(run.fs.changed[i])?
@@ -275,13 +222,13 @@ pub fn execute_ev(mut run: Run, call: Call) -> gate.ToolReceipt
         } else {
             preflight(img)?
             commit_image(run.session, run.turn, img, false)?
-            r.status = 0
+            r.status = gate.STATUS_COMMITTED
         }
     }
-    if run.smoke && r.status == 0 {
-        if run.phase == 0 && call.tool == "fs_read" { run.phase = 1 }
-        else if run.phase == 1 && call.tool == "fs_edit" { run.phase = 2 }
-        else if run.phase == 2 && call.tool == "shell_exec" { run.phase = 3 }
+    if run.smoke && r.status == gate.STATUS_COMMITTED {
+        if run.phase == 0 && call.payload is .FsRead { .. } { run.phase = 1 }
+        else if run.phase == 1 && call.payload is .FsEdit { .. } { run.phase = 2 }
+        else if run.phase == 2 && call.payload is .ShellExec { .. } { run.phase = 3 }
     }
     let t1 = EventSink.now_ns()
     let elapsed_ms = if t1 > t0 { (t1 - t0) / 1000000 } else { 0u64 }

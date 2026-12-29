@@ -5,36 +5,30 @@ test "workspace read edit search stale stamp and staging" {
         ledger.init()?
         ledger.begin("s", 1)?
         let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
-        let created = execute(mut run, Call { tool: "fs_write", id: "1", path: "a", content: "abc\n xyz\n" })?
-        assert created.status == 0
+        let created = execute(mut run, Call.fs_write("1", "a", "abc\n xyz\n"))?
+        assert created.status == gate.STATUS_COMMITTED
         let tag = stamp("abc\n xyz\n")
-        let r = execute(mut run, Call { tool: "fs_read", id: "2", path: "a", first: 2, last: 2 })?
+        let r = execute(mut run, Call.fs_read_range("2", "a", 2, 2))?
         assert r.output.contains(tag)
         assert !r.output.contains("abc\n")
-        let edit = Call { tool: "fs_edit", id: "3", path: "a", tag, old: "  xyz", content: "test", fuzzy: true }
+        let edit = Call.fs_edit_fuzzy("3", "a", tag, "  xyz", "test")
         let changed = execute(mut run, edit)?
         assert changed.output.contains("+test")
         assert ledger.check_claim(changed)? == .Pass
         edit.id = "4"
-        assert execute(mut run, edit)?.status != 0
+        assert execute(mut run, edit)?.status != gate.STATUS_COMMITTED
         std.sys.write_text(".gitignore", "ignored\n")?
         std.sys.write_text("ignored", "test")?
         let found = code_search(run.fs, "^te.t")?
         assert found.contains("a:2:test")
         assert !found.contains("ignored")
         run.dry = true
-        edit.id = "5"
-        edit.tag = stamp("abc\ntest\n")
-        edit.old = "test"
-        edit.content = "preview"
-        assert execute(mut run, edit)?.status == 100
-        let _ = execute(mut run, Call { tool: "fs_read", id: "6", path: "a" })?
-        edit.id = "7"
-        edit.tag = stamp("abc\npreview\n")
-        edit.old = "preview"
-        edit.content = "preview again"
-        let staged = execute(mut run, edit)?
-        assert staged.status == 100
+        let edit5 = Call.fs_edit_fuzzy("5", "a", stamp("abc\ntest\n"), "test", "preview")
+        assert execute(mut run, edit5)?.status == gate.STATUS_STAGED
+        let _ = execute(mut run, Call.fs_read("6", "a"))?
+        let edit7 = Call.fs_edit_fuzzy("7", "a", stamp("abc\npreview\n"), "preview", "preview again")
+        let staged = execute(mut run, edit7)?
+        assert staged.status == gate.STATUS_STAGED
         assert read(run.fs, "a")?.contains("preview")
         assert !std.sys.Fs.read_text("a")?.contains("preview")
         assert ledger.check_claim(staged)? == .Hold
@@ -50,8 +44,8 @@ test "shrinking stale edits ambiguous hunks traversal and unicode truncation" {
         let big = ""
         for i in 0..(2100+n) { big.push("😀") }
         let result = compact(big)
-        (try patch(s, Call { tool: "fs_edit", id: "a", tag: stamp("other"), old: s.clone() })).is_err() &&
-            (try patch("$s$s", Call { tool: "fs_edit", id: "b", tag: stamp("$s$s"), old: s.clone() })).is_err() &&
+        (try patch(s, Call.fs_edit("a", "", stamp("other"), s, ""))).is_err() &&
+            (try patch("$s$s", Call.fs_edit("b", "", stamp("$s$s"), s, ""))).is_err() &&
             !relative("$s/../a") && result.len() <= 8192 && result.contains("omitted")
     }
 }
@@ -62,7 +56,7 @@ test "scrub secrets before saving a long log" {
         ledger.begin("s", 1)?
         let raw = "Authorization: Bearer sensitive\n"
         for i in 0..1000 { raw.push("abcdefghij\n") }
-        let r = gate.ToolReceipt { session: "s", turn: 1, call_id: "log", tool: "fs_read", target: "a", status: 0, output: "" }
+        let r = gate.ToolReceipt { session: "s", turn: 1, call_id: "log", tool: "fs_read", target: "a", status: gate.STATUS_COMMITTED, output: "" }
         post_execute(mut r, raw, 10, 100, true, "")?
         assert !r.output.contains("sensitive")
         assert r.output.contains("[ctx: 10/100 | turn: 1]")
@@ -122,10 +116,10 @@ test "symlink traversal and concurrent edits cannot flush" {
         std.sys.write_text("real/a", "base")?
         std.sys.Fs.symlink("real", "link")?
         let run = Run { session: "s", turn: 1, dry: true, fs: overlay(), context: freeze() }
-        let blocked = execute(mut run, Call { id: "a", tool: "fs_read", path: "link/a" })?
-        assert blocked.status != 0
-        let staged = execute(mut run, Call { id: "b", tool: "fs_write", path: "real/a", content: "after" })?
-        assert staged.status == 100
+        let blocked = execute(mut run, Call.fs_read("a", "link/a"))?
+        assert blocked.status != gate.STATUS_COMMITTED
+        let staged = execute(mut run, Call.fs_write("b", "real/a", "after"))?
+        assert staged.status == gate.STATUS_STAGED
         std.sys.write_text("real/a", "concurrent")?
         let flushed: Option<()> = try flush(mut run)
         assert flushed.is_none()
@@ -145,9 +139,9 @@ test "undo preflights all paths and reverses multiple edits and a creation" {
         ledger.begin("s", 1)?
         std.sys.write_text("a", "start")?
         let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
-        let first = execute(mut run, Call { tool: "fs_write", id: "one", path: "a", content: "middle" })?
-        let _ = execute(mut run, Call { tool: "fs_write", id: "two", path: "a", content: "end" })?
-        let _ = execute(mut run, Call { tool: "fs_write", id: "three", path: "b", content: "new" })?
+        let first = execute(mut run, Call.fs_write("one", "a", "middle"))?
+        let _ = execute(mut run, Call.fs_write("two", "a", "end"))?
+        let _ = execute(mut run, Call.fs_write("three", "b", "new"))?
         std.sys.write_text("a", "changed")?
         let blocked: Option<()> = try undo_turn("s", 1)
         assert blocked.is_none() && std.sys.Fs.exists("b")?
@@ -169,28 +163,28 @@ test "scoped code_search filters path glob max_results files_only and reports tr
         std.sys.write_text("src/a/notes.md", "fn target_doc()\n")?
         std.sys.write_text("src/b/two.blood", "fn target_three()\n")?
         let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
-        let scoped = execute(mut run, Call { tool: "code_search", id: "1", pattern: "fn target_", path: "src/a", glob: "*.blood" })?
-        assert scoped.status == 0
+        let scoped = execute(mut run, Call { id: "1", payload: .CodeSearch { pattern: "fn target_", path: "src/a", glob: "*.blood" } })?
+        assert scoped.status == gate.STATUS_COMMITTED
         assert scoped.output.contains("src/a/one.blood:1:")
         assert !scoped.output.contains("notes.md") && !scoped.output.contains("two.blood")
-        let capped = execute(mut run, Call { tool: "code_search", id: "2", pattern: "fn target_", max_results: 1 })?
-        assert capped.status == 0 && capped.output.contains("[truncated: reached max_results (1)]")
-        let files = execute(mut run, Call { tool: "code_search", id: "3", pattern: "fn target_", glob: "*.blood", files_only: true })?
-        assert files.status == 0 && files.output.contains("src/a/one.blood\n") && !files.output.contains(":1:")
-        let bad = execute(mut run, Call { tool: "code_search", id: "4", pattern: "x", path: "../etc" })?
-        assert bad.status != 0
+        let capped = execute(mut run, Call { id: "2", payload: .CodeSearch { pattern: "fn target_", max_results: 1 } })?
+        assert capped.status == gate.STATUS_COMMITTED && capped.output.contains("[truncated: reached max_results (1)]")
+        let files = execute(mut run, Call { id: "3", payload: .CodeSearch { pattern: "fn target_", glob: "*.blood", files_only: true } })?
+        assert files.status == gate.STATUS_COMMITTED && files.output.contains("src/a/one.blood\n") && !files.output.contains(":1:")
+        let bad = execute(mut run, Call.code_search_in("4", "x", "../etc"))?
+        assert bad.status != gate.STATUS_COMMITTED
         let ok_paths: Vec<str> = [".", "./", "src/", "./src/"]
         for oi in 0..ok_paths.len() {
-            let c = Call { tool: "code_search", id: "ok-$oi", pattern: "fn target_", path: ok_paths[oi].clone() }
+            let c = Call.code_search_in("ok-$oi", "fn target_", ok_paths[oi])
             assert tool_gate_label(run, c) == "allow"
             let res = execute(mut run, c)?
-            assert res.status == 0 && res.output.contains("src/a/one.blood:1:")
+            assert res.status == gate.STATUS_COMMITTED && res.output.contains("src/a/one.blood:1:")
         }
         let bad_paths: Vec<str> = ["../etc", "/etc", ".git/", "./../etc", ".//etc"]
         for bi in 0..bad_paths.len() {
-            let c = Call { tool: "code_search", id: "bad-$bi", pattern: "x", path: bad_paths[bi].clone() }
+            let c = Call.code_search_in("bad-$bi", "x", bad_paths[bi])
             assert tool_gate_label(run, c) == "deny"
-            assert execute(mut run, c)?.status != 0
+            assert execute(mut run, c)?.status != gate.STATUS_COMMITTED
         }
     }
 }
@@ -203,34 +197,35 @@ test "fs_edit reports current stamp on stale, matching lines on ambiguous, and a
         std.sys.write_text("cfg.txt", initial)?
         let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
         let cur = stamp(initial)
-        let _ = execute(mut run, Call { tool: "fs_read", id: "r1", path: "cfg.txt" })?
-        let stale = execute(mut run, Call { tool: "fs_edit", id: "e1", path: "cfg.txt", tag: "b3-000000000000000000000000", old: "mid", content: "m2" })?
-        assert stale.status != 0 && stale.output.contains("current: $cur")
-        let amb = execute(mut run, Call { tool: "fs_edit", id: "e2", path: "cfg.txt", tag: cur.clone(), old: "timeout = 30", content: "timeout = 45" })?
-        assert amb.status != 0 && amb.output.contains("matched at lines 1, 3")
-        let ok = execute(mut run, Call { tool: "fs_edit", id: "e3", path: "cfg.txt", tag: cur, old: "fn foo() {\n    1\n}\n", content: "fn foo() {\n  2\n}\n", fuzzy: true })?
-        assert ok.status == 0 && std.sys.Fs.read_text("cfg.txt")?.contains("fn foo() {\n  2\n}\n")
+        let _ = execute(mut run, Call.fs_read("r1", "cfg.txt"))?
+        let stale = execute(mut run, Call.fs_edit("e1", "cfg.txt", "b3-000000000000000000000000", "mid", "m2"))?
+        assert stale.status != gate.STATUS_COMMITTED && stale.output.contains("current: $cur")
+        let amb = execute(mut run, Call.fs_edit("e2", "cfg.txt", cur, "timeout = 30", "timeout = 45"))?
+        assert amb.status != gate.STATUS_COMMITTED && amb.output.contains("matched at lines 1, 3")
+        let ok = execute(mut run, Call.fs_edit_fuzzy("e3", "cfg.txt", cur, "fn foo() {\n    1\n}\n", "fn foo() {\n  2\n}\n"))?
+        assert ok.status == gate.STATUS_COMMITTED && std.sys.Fs.read_text("cfg.txt")?.contains("fn foo() {\n  2\n}\n")
         let blank_src = "a\n  foo\nb\n"
-        assert patch(blank_src, Call { tool: "fs_edit", id: "fb1", tag: stamp(blank_src), old: "  foo  \n", content: "\n", fuzzy: true })? == "a\n\nb\n"
-        assert patch(blank_src, Call { tool: "fs_edit", id: "fb2", tag: stamp(blank_src), old: "  foo  \n", content: "", fuzzy: true })? == "a\nb\n"
-        assert patch("  foo\nbar\n", Call { tool: "fs_edit", id: "fb3", tag: stamp("  foo\nbar\n"), old: "  foo  \n", content: "baz", fuzzy: true })? == "bazbar\n"
-        assert patch("  foo", Call { tool: "fs_edit", id: "fb4", tag: stamp("  foo"), old: "foo\n", content: "bar\n", fuzzy: true })? == "bar\n"
-        assert patch("a\n  foo", Call { tool: "fs_edit", id: "fb5", tag: stamp("a\n  foo"), old: "foo\n", content: "bar\n", fuzzy: true })? == "a\nbar\n"
-        assert patch("keep\n  remove", Call { tool: "fs_edit", id: "fb6", tag: stamp("keep\n  remove"), old: "remove\n", content: "", fuzzy: true })? == "keep\n"
-        assert patch("keep\n  remove", Call { tool: "fs_edit", id: "fb7", tag: stamp("keep\n  remove"), old: "   remove", content: "", fuzzy: true })? == "keep\n"
-        assert patch("  remove", Call { tool: "fs_edit", id: "fb8", tag: stamp("  remove"), old: "remove\n", content: "", fuzzy: true })? == ""
-        assert patch("  remove", Call { tool: "fs_edit", id: "fb9", tag: stamp("  remove"), old: "   remove", content: "", fuzzy: true })? == ""
+        assert patch(blank_src, Call.fs_edit_fuzzy("fb1", "", stamp(blank_src), "  foo  \n", "\n"))? == "a\n\nb\n"
+        assert patch(blank_src, Call.fs_edit_fuzzy("fb2", "", stamp(blank_src), "  foo  \n", ""))? == "a\nb\n"
+        assert patch("  foo\nbar\n", Call.fs_edit_fuzzy("fb3", "", stamp("  foo\nbar\n"), "  foo  \n", "baz"))? == "bazbar\n"
+        assert patch("  foo", Call.fs_edit_fuzzy("fb4", "", stamp("  foo"), "foo\n", "bar\n"))? == "bar\n"
+        assert patch("a\n  foo", Call.fs_edit_fuzzy("fb5", "", stamp("a\n  foo"), "foo\n", "bar\n"))? == "a\nbar\n"
+        assert patch("keep\n  remove", Call.fs_edit_fuzzy("fb6", "", stamp("keep\n  remove"), "remove\n", ""))? == "keep\n"
+        assert patch("keep\n  remove", Call.fs_edit_fuzzy("fb7", "", stamp("keep\n  remove"), "   remove", ""))? == "keep\n"
+        assert patch("  remove", Call.fs_edit_fuzzy("fb8", "", stamp("  remove"), "remove\n", ""))? == ""
+        assert patch("  remove", Call.fs_edit_fuzzy("fb9", "", stamp("  remove"), "   remove", ""))? == ""
         assert !schemas().contains("\"background\"")
-        let bg = execute(mut run, Call { tool: "shell_exec", id: "s1", command: "true", timeout_ms: 1000, background: true })?
-        assert bg.status != 0
+        let bg = engine.Delta { id: "s1", name: "shell_exec", args: "{\"command\":\"true\",\"timeout_ms\":1000,\"background\":true}" }
+        let bg_decoded: Option<Call> = try decode_call(bg)
+        assert bg_decoded.is_none()
         // Dry-run / Tier-0 overlay directories must traverse instead of being treated as a single file.
         std.sys.Fs.make_dir_all("ovdir")?
         std.sys.write_text("ovdir/disk.blood", "fn disk_hit()\n")?
         run.dry = true
-        let stw = execute(mut run, Call { tool: "fs_write", id: "ov1", path: "ovdir/staged.blood", content: "fn staged_hit()\n" })?
-        assert stw.status == 100
-        let ov_search = execute(mut run, Call { tool: "code_search", id: "ov2", pattern: "_hit", path: "ovdir" })?
-        assert ov_search.status == 0 && ov_search.output.contains("ovdir/staged.blood:1:fn staged_hit()") && ov_search.output.contains("ovdir/disk.blood:1:fn disk_hit()")
+        let stw = execute(mut run, Call.fs_write("ov1", "ovdir/staged.blood", "fn staged_hit()\n"))?
+        assert stw.status == gate.STATUS_STAGED
+        let ov_search = execute(mut run, Call.code_search_in("ov2", "_hit", "ovdir"))?
+        assert ov_search.status == gate.STATUS_COMMITTED && ov_search.output.contains("ovdir/staged.blood:1:fn staged_hit()") && ov_search.output.contains("ovdir/disk.blood:1:fn disk_hit()")
     }
 }
 

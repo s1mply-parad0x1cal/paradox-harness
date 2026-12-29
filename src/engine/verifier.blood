@@ -57,7 +57,7 @@ pub fn verify_receipts(mut run: Run, task: str) -> Verdict needs { sql.Db, Verif
     if rows.is_empty() || rows.len() > 16 { return .Hold("missing or excessive current-turn evidence") }
     let evidence: Vec<str> = []
     for row in rows {
-        if row.status != 0 { return .Hold("unsuccessful or uncommitted tool in this turn") }
+        if row.status != gate.STATUS_COMMITTED { return .Hold("unsuccessful or uncommitted tool in this turn") }
         let fields: Vec<str> = [row.call_id.clone(), row.tool.clone(), scrub(row.target).trim(), "exit 0", scrub(row.output)]
         evidence.push(std.json.encode(fields))
     }
@@ -86,7 +86,7 @@ pub fn record_operator_verify(mut run: Run, task: str) -> Verdict
         run.verify_seq += 1
         let vm = run.context.metrics.verifier
         let target = if vm is .Some(v) { "${v.model}:${v.port}" } else { "verifier" }
-        let status = if verdict is .Pass { 0i64 } else { 1i64 }
+        let status = if verdict is .Pass { gate.STATUS_COMMITTED } else { gate.STATUS_ERROR }
         let base = match verdict {
             .Pass => "Pass",
             .Hold(reason) => "Hold: $reason",

@@ -26,7 +26,7 @@ test "WAL startup resolves old or new bytes and holds unrelated writes" {
             provide { WorkspaceFs(tmp.path()) } {
                 let lock = lock_workspace()?
                 defer std.sys.Fs.close_quiet(move lock)
-                let r = gate.ToolReceipt { session: "crash", turn: 1, call_id: "one", tool: "fs_edit", target: "file", status: 100, output: "" }
+                let r = gate.ToolReceipt { session: "crash", turn: 1, call_id: "one", tool: "fs_edit", target: "file", status: gate.STATUS_STAGED, output: "" }
                 provide { sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
                     open_ledger()?
                     ledger.begin(r.session, 1)?
@@ -41,7 +41,7 @@ test "WAL startup resolves old or new bytes and holds unrelated writes" {
                     let status = sql.scalar<str>("SELECT state FROM mutation_intents", [])?
                     assert status == (if state == "old" { "ABORTED" } else if state == "new" { "COMMITTED" } else { "PENDING" })
                     assert std.sys.Fs.read_text("file")? == state
-                    assert sql.scalar<i64>("SELECT status FROM tool_receipts", [])? == (if state == "old" { 1 } else if state == "new" { 0 } else { 100 })
+                    assert sql.scalar<i64>("SELECT status FROM tool_receipts", [])? == (if state == "old" { gate.STATUS_ERROR } else if state == "new" { gate.STATUS_COMMITTED } else { gate.STATUS_STAGED })
                     if state != "third" { reconcile()? }
                 }
             }
@@ -56,7 +56,7 @@ test "WAL distinguishes an empty file from an interrupted undo of its creation" 
         provide { WorkspaceFs(tmp.path()), WorkspaceChanges(tmp.path()) } {
             let lock = lock_workspace()?
             defer std.sys.Fs.close_quiet(move lock)
-            let r = gate.ToolReceipt { session: "reverse", turn: 1, call_id: "create", tool: "fs_write", target: "empty", status: 100, output: "" }
+            let r = gate.ToolReceipt { session: "reverse", turn: 1, call_id: "create", tool: "fs_write", target: "empty", status: gate.STATUS_STAGED, output: "" }
             let img = ledger.Image { call_id: "create", path: "empty", existed: false, original: [], expected: [] }
             provide { sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
                 open_ledger()?
@@ -71,7 +71,7 @@ test "WAL distinguishes an empty file from an interrupted undo of its creation" 
             provide { sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
                 open_ledger()?
                 assert !std.sys.Fs.exists("empty")?
-                assert sql.scalar<i64>("SELECT status FROM tool_receipts", [])? == 101
+                assert sql.scalar<i64>("SELECT status FROM tool_receipts", [])? == gate.STATUS_UNDONE
                 assert sql.scalar<i64>("SELECT count(*) FROM mutation_intents WHERE state='COMMITTED'", [])? == 2
                 assert ledger.unresolved()?.is_none()
                 assert ledger.committed(r.session, 1)?.is_empty()

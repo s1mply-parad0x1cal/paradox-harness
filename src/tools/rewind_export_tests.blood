@@ -24,10 +24,10 @@ test "/rewind reverses post-turn WAL mutations refuses drifted files and exports
             run.prompts.push(run.context.messages.len())
             run.context.messages.push(message("user", "turn one keep"))
             ledger.checkpoint(run, target, true)?
-            let r_keep = execute(mut run, Call { id: "k0", tool: "fs_read", path: "keep.txt" })?
-            assert r_keep.status == 0
-            let e_keep = execute(mut run, Call { id: "k1", tool: "fs_edit", path: "keep.txt", tag: stamp("t0\n"), old: "t0", content: "t1_kept" })?
-            assert e_keep.status == 0
+            let r_keep = execute(mut run, Call.fs_read("k0", "keep.txt"))?
+            assert r_keep.status == gate.STATUS_COMMITTED
+            let e_keep = execute(mut run, Call.fs_edit("k1", "keep.txt", stamp("t0\n"), "t0", "t1_kept"))?
+            assert e_keep.status == gate.STATUS_COMMITTED
             run.context.messages.push(message("assistant", "turn one done"))
             ledger.checkpoint(run, target, false)?
 
@@ -36,11 +36,11 @@ test "/rewind reverses post-turn WAL mutations refuses drifted files and exports
             run.prompts.push(run.context.messages.len())
             run.context.messages.push(message("user", "turn two dead end"))
             ledger.checkpoint(run, target, true)?
-            let _ = execute(mut run, Call { id: "a0", tool: "fs_read", path: "a.txt" })?
-            let e_a1 = execute(mut run, Call { id: "a1", tool: "fs_edit", path: "a.txt", tag: stamp("orig_a\n"), old: "orig_a", content: "bad_a_t2" })?
-            assert e_a1.status == 0
-            let bad_sh = execute(mut run, Call { id: "sh_fail", tool: "shell_exec", command: "cargo test", timeout_ms: 1000 })?
-            assert bad_sh.status == 1
+            let _ = execute(mut run, Call.fs_read("a0", "a.txt"))?
+            let e_a1 = execute(mut run, Call.fs_edit("a1", "a.txt", stamp("orig_a\n"), "orig_a", "bad_a_t2"))?
+            assert e_a1.status == gate.STATUS_COMMITTED
+            let bad_sh = execute(mut run, Call.shell_exec("sh_fail", "cargo test", 1000))?
+            assert bad_sh.status == gate.STATUS_ERROR
             run.context.messages.push(message("assistant", "turn two failed"))
             ledger.checkpoint(run, target, false)?
 
@@ -49,10 +49,10 @@ test "/rewind reverses post-turn WAL mutations refuses drifted files and exports
             run.prompts.push(run.context.messages.len())
             run.context.messages.push(message("user", "turn three deeper dead end"))
             ledger.checkpoint(run, target, true)?
-            let e_a2 = execute(mut run, Call { id: "a2", tool: "fs_edit", path: "a.txt", tag: stamp("bad_a_t2\n"), old: "bad_a_t2", content: "bad_a_t3" })?
-            assert e_a2.status == 0
-            let w_b = execute(mut run, Call { id: "b1", tool: "fs_write", path: "b.txt", content: "temp_b\n" })?
-            assert w_b.status == 0
+            let e_a2 = execute(mut run, Call.fs_edit("a2", "a.txt", stamp("bad_a_t2\n"), "bad_a_t2", "bad_a_t3"))?
+            assert e_a2.status == gate.STATUS_COMMITTED
+            let w_b = execute(mut run, Call.fs_write("b1", "b.txt", "temp_b\n"))?
+            assert w_b.status == gate.STATUS_COMMITTED
             run.context.messages.push(message("assistant", "turn three still broken"))
             run.context.metrics = engine.Metrics {
                 messages: run.context.messages.len(), reductions: 0, policy: "default",

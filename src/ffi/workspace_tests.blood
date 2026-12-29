@@ -85,12 +85,12 @@ test "pinned workspace disk ledger records, commits and rolls back native writes
                 open_ledger()?
                 ledger.begin("disk", 1)?
                 let run = Run { session: "disk", turn: 1, fs: overlay(), context: freeze() }
-                let w = execute(mut run, Call { tool: "fs_write", id: "new", path: "file", content: "old" })?
-                assert w.status == 0 && ledger.check_claim(w)? == .Pass
-                let r = execute(mut run, Call { tool: "fs_read", id: "read", path: "file" })?
+                let w = execute(mut run, Call.fs_write("new", "file", "old"))?
+                assert w.status == gate.STATUS_COMMITTED && ledger.check_claim(w)? == .Pass
+                let r = execute(mut run, Call.fs_read("read", "file"))?
                 assert r.output.contains(stamp("old"))
-                let e = execute(mut run, Call { tool: "fs_edit", id: "edit", path: "file", tag: stamp("old"), old: "old", content: "new" })?
-                assert e.status == 0 && std.sys.Fs.read_text("file")? == "new"
+                let e = execute(mut run, Call.fs_edit("edit", "file", stamp("old"), "old", "new"))?
+                assert e.status == gate.STATUS_COMMITTED && std.sys.Fs.read_text("file")? == "new"
                 undo_turn("disk", 1)?
                 assert !std.sys.Fs.exists("file")?
             }

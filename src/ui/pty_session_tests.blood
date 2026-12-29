@@ -19,14 +19,14 @@ test "interactive review rejects edits without consent and dry commit retains or
         std.sys.write_text("a", "base")?
         let run = Run { interactive: true, session: "t", turn: 1, fs: overlay(), context: freeze() }
         let tag = stamp("base")
-        let read = execute(mut run, Call { tool: "fs_read", id: "read", path: "a" })?
+        let read = execute(mut run, Call.fs_read("read", "a"))?
         assert read.output.contains(tag)
-        let edit = Call { tool: "fs_edit", id: "edit", path: "a", tag, old: "base", content: "next" }
-        assert execute(mut run, edit)?.status == 1
+        let edit = Call.fs_edit("edit", "a", tag, "base", "next")
+        assert execute(mut run, edit)?.status == gate.STATUS_ERROR
         assert std.sys.Fs.read_text("a")? == "base" && ledger.committed("t", 1)?.is_empty()
         run.dry = true
         edit.id = "stage"
-        assert execute(mut run, edit)?.status == 100
+        assert execute(mut run, edit)?.status == gate.STATUS_STAGED
         run.turn = 2
         ledger.begin("t", 2)?
         let rejected: Option<()> = try flush(mut run)

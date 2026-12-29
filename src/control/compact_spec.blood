@@ -14,7 +14,7 @@ impl verify.Model<WindowState, u8> for WindowModel {
         let _ = m
         for complete in [false,true] {
             for protected in [false,true] {
-                for status in [0i64,1,100,101,102,202] {
+                for status in [gate.STATUS_COMMITTED, gate.STATUS_ERROR, gate.STATUS_STAGED, gate.STATUS_UNDONE, gate.STATUS_ABANDONED, 202] {
                     for used in [0u64,2500,3570,3571,3891,4096,4500] {
                         out.push(WindowState { complete, protected, status, used })
                     }
@@ -42,7 +42,7 @@ impl verify.Model<WindowState, u8> for WindowModel {
     }
     fn check(m: Self, s: WindowState, mut broken: Vec<verify.FailureId>) {
         let _ = m
-        if s.reduced && (!s.complete || s.protected || s.status != 0) {
+        if s.reduced && (!s.complete || s.protected || s.status != gate.STATUS_COMMITTED) {
             broken.push(verify.FailureId.invariant("retention", .Custom("protected evidence lost")))
         }
         if s.checked && s.output != 0 && (s.output < 64 || s.output > 4096 || s.used+s.output+256 > 3891) {

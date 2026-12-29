@@ -80,9 +80,9 @@ test "self-hosting sandbox runs read-only .toolchain/blood check blocks .toolcha
             ledger.init()?
             ledger.begin("tc", 1)?
             let run = Run { session: "tc", turn: 1, tier: .Tier3_HostPrivileged, fs: overlay(), context: freeze() }
-            assert execute(mut run, Call { id: "w", tool: "fs_write", path: ".toolchain/pwn", content: "x" })?.status == 1
-            assert execute(mut run, Call { id: "r", tool: "fs_read", path: ".toolchain/blood" })?.status == 1
-            assert execute(mut run, Call { id: "e", tool: "fs_edit", path: ".toolchain/blood", tag: "b3-00", old: "a", content: "b" })?.status == 1
+            assert execute(mut run, Call.fs_write("w", ".toolchain/pwn", "x"))?.status == gate.STATUS_ERROR
+            assert execute(mut run, Call.fs_read("r", ".toolchain/blood"))?.status == gate.STATUS_ERROR
+            assert execute(mut run, Call.fs_edit("e", ".toolchain/blood", "b3-00", "a", "b"))?.status == gate.STATUS_ERROR
         }
         for p in workspace_paths(overlay())? { assert !p.starts_with(".toolchain") }
 

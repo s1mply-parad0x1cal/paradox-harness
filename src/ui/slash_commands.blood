@@ -3,14 +3,14 @@ namespace pdxh
 priv fn update_bar(run: Run) needs { Console, sql.Db } fails { sql.Error } {
     let tier = if run.dry { "dry" } else if run.tier == .Tier1_ReadOnly { "read" }
         else if run.tier == .Tier3_HostPrivileged { "host" } else { "chat" }
-    let count = sql.scalar<i64>("SELECT count(*) FROM tool_receipts WHERE session=? AND status=0", [sql.text(run.session)])?
+    let count = sql.scalar<i64>("SELECT count(*) FROM tool_receipts WHERE session=? AND status=?", [sql.text(run.session), sql.int(gate.STATUS_COMMITTED)])?
     Console.staged(run.escapes.len())
     Console.status(tier, run.turn, estimate(run.context), run.context.limit, count)
 }
 
 priv fn committed_changes(session: str) -> Vec<ledger.Image> needs { sql.Db } fails { sql.Error } {
-    let rows = sql.query_as<ledger.Image>("SELECT u.call_id,u.path,u.existed,u.original,u.expected FROM undo_blobs u JOIN tool_receipts r ON r.session=u.session AND r.turn=u.turn AND r.call_id=u.call_id AND r.target=u.path WHERE u.session=? AND r.status=0 ORDER BY u.seq",
-        [sql.text(session)])?
+    let rows = sql.query_as<ledger.Image>("SELECT u.call_id,u.path,u.existed,u.original,u.expected FROM undo_blobs u JOIN tool_receipts r ON r.session=u.session AND r.turn=u.turn AND r.call_id=u.call_id AND r.target=u.path WHERE u.session=? AND r.status=? ORDER BY u.seq",
+        [sql.text(session), sql.int(gate.STATUS_COMMITTED)])?
     let net: Vec<ledger.Image> = []
     for row in rows {
         let found = for i in 0..net.len() {

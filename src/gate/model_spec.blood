@@ -9,14 +9,14 @@ priv struct State {
 priv struct PolicyModel {}
 
 priv fn receipt() -> ToolReceipt {
-    ToolReceipt { session: "s", turn: 1, call_id: "id", tool: "fs_edit", target: "a", status: 0, output: "" }
+    ToolReceipt { session: "s", turn: 1, call_id: "id", tool: "fs_edit", target: "a", status: STATUS_COMMITTED, output: "" }
 }
 
 // One representative per mismatch, missing evidence, failure and success.
 priv fn sample(n: u8) -> Option<ToolReceipt> {
     if n == 1 { return .None }
     let r = receipt()
-    if n == 2 { r.status = 1 }
+    if n == 2 { r.status = STATUS_ERROR }
     if n == 3 { r.session = "other" }
     if n == 4 { r.turn = 2 }
     if n == 5 { r.call_id = "other" }

@@ -109,7 +109,7 @@ priv fn line_number_at(text: str, pos: u64) -> u64 {
 
 pub fn ambiguous_lines(text: str, edit: Call) -> Vec<u64> {
     let hits: Vec<u64> = []
-    let old = edit.old
+    let .FsEdit { old, fuzzy, .. } = edit.payload else { return move hits }
     if old.is_empty() { return move hits }
     let pos = 0u64
     while pos < text.len() && hits.len() < 16 {
@@ -117,7 +117,7 @@ pub fn ambiguous_lines(text: str, edit: Call) -> Vec<u64> {
         hits.push(line_number_at(text, idx))
         pos = idx + 1
     }
-    if hits.len() >= 2 || !edit.fuzzy { return move hits }
+    if hits.len() >= 2 || !fuzzy { return move hits }
     hits.clear()
     let norm_old = if old.ends_with("\n") { old[0..old.len() - 1].clone() } else { old.clone() }
     if norm_old.trim().is_empty() { return move hits }
@@ -136,10 +136,8 @@ pub fn ambiguous_lines(text: str, edit: Call) -> Vec<u64> {
 
 // Fuzzy mode permits only boundary whitespace changes on up to 32 whole lines.
 pub fn patch(text: str, edit: Call) -> str fails { Problem } {
-    let tag = edit.tag
-    let old = edit.old
-    let replacement = edit.content
-    let fuzzy = edit.fuzzy
+    let .FsEdit { tag, old, content, fuzzy, .. } = edit.payload else { fail .Invalid }
+    let replacement = content
     if tag != stamp(text) { fail .Stale }
     if old.is_empty() || old.len() > 65536 { fail .Invalid }
     let exact = try text.find(old)

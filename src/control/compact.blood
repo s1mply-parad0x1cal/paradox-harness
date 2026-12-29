@@ -5,7 +5,7 @@ priv struct PruneCandidate {
 }
 
 priv fn eligible(completed: bool, status: i64, protected: bool) -> bool {
-    completed && status == 0 && !protected
+    completed && status == gate.STATUS_COMMITTED && !protected
 }
 
 // A final assistant reply closes a turn. Never elide a live tool exchange or
