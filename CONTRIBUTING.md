@@ -44,12 +44,53 @@ invariants, diff inspection, and local CI execution. Every non-merge commit **mu
 trailers (enforced in CI by `scripts/check-pins-and-provenance.sh --provenance`):
 
 ```text
-Agent-Harness: pdxh/1.0.0
+Agent-Harness: codex-cli
 Agent-Model: <exact-model-id>
 Human-Spec-Author: Jane Doe <jane@example.com>
 Verification-Receipt: ci_local.sh PASS (native/docker, 0 lint, libc+libm)
 Signed-off-by: Jane Doe <jane@example.com>
 ```
+
+#### Self-hosted commits
+
+This repository squash-merges PRs. A PR containing work authored with `Agent-Harness: pdxh`
+(including a version suffix) must present **one final commit directly on the current base**,
+one `Attestation-Digest` trailer and one matching first-party manifest. Consolidate any
+intermediate commits before generating evidence. Remove superseded manifests from the
+proposed change and leave existing history under `attestations/` intact. Build
+`./pdxh` before checking provenance. In a standalone checkout, finish the edits and record a
+successful check after the final mutation. Close the session, then generate the manifest
+**before** adding its file to the commit.
+
+```sh
+proof=.pdxh/exports/change.json
+trailer=$(./pdxh attest-pr --base HEAD --out "$proof") || exit 1
+digest=${trailer#Attestation-Digest: }
+./pdxh attest-pr --verify "$proof" || exit 1
+printf '%s\n' "$trailer"
+mkdir -p attestations
+cp -n "$proof" "attestations/$digest.json"
+git add -- "attestations/$digest.json"
+```
+
+Review the manifest for sensitive paths and session identifiers. Stage the exact attested
+changes alongside it and include the printed trailer with the five above in the signed-off
+commit. CI reads the manifest from that commit and compares the parent and commit in Git.
+The only excluded path is that newly added regular, non-executable, byte-exact manifest.
+Generate the pre-commit `WORKTREE` manifest as shown above so a squash can change the commit
+ID. Regenerate after any change to the base or files. Never submit the ledger or raw events.
+
+When merging, maintainers must copy all six trailers unchanged into the squash message.
+CI validates each message independently. It checks the PR before merge and rechecks the actual
+commit on each push to `main`. To reproduce the latter check in a standalone checkout,
+run `./scripts/check-pins-and-provenance.sh --provenance --base HEAD^ --head HEAD` after
+building. Maintainers must confirm the post-merge check passed before releasing.
+
+For a detached local check of a single commit, pass `--attestation FILE` to
+`scripts/check-pins-and-provenance.sh --provenance --base HEAD^ --head HEAD`. CI still
+requires the committed file for self-hosted changes. Other harnesses retain the five-trailer
+policy. Optional digest trailers are syntax checked. See [the CLI reference](docs/reference.md#offline-change-attestation)
+for session selection, historical NDJSON, receipt freshness and the limits of offline verification.
 
 ### C. Approved Multi-Harness Roster
 `Agent-Harness:` must match one of the approved harnesses (with optional `/<version>` suffix):
@@ -69,8 +110,10 @@ in a commit message (reserved for `///` contract docstrings or non-behavioral si
 ### E. Tier-1 External Spec-Issue Intake (No Unsolicited External Code PRs)
 To preserve deterministic provenance, sandbox invariants, and Blood `0.0.26` store hygiene,
 **unsolicited external code pull requests are never merged directly** and are automatically closed
-by [`.github/workflows/external-pr-gate.yml`](.github/workflows/external-pr-gate.yml) without
-executing untrusted code.
+by [`.github/workflows/external-pr-gate.yml`](.github/workflows/external-pr-gate.yml).
+Keep GitHub Actions fork approval set to **all external contributors**. Do not approve
+unsolicited fork runs. The CI job separately checks owner, member or collaborator status
+before checkout. The intake workflow only uses PR metadata and never checks out PR code.
 
 External contributors participate through **Tier-1 Spec-Issue Intake**:
 1. Open a **Specification Proposal** or **Bug Report** detailing the contract, edge cases, security

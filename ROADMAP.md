@@ -69,6 +69,12 @@ verification, and system-packaging gate without expanding the trusted surface:
 
 ## 3. Post-`1.0` Horizon (`v1.1+`)
 
+The `v1.1` review series separates module cleanup, typed tool calls and snapshot compatibility,
+config and trust proofs with offline protocol fixtures, and first-party change attestation.
+The [attestation command](docs/reference.md#offline-change-attestation) connects signed-off
+self-hosted commits to WAL edits and fresh verification receipts. External contributions
+continue through [specification and bug reports](CONTRIBUTING.md).
+
 Planned post-`1.0` capabilities that preserve the single-binary, loopback-only, zero-Zone-0-bloat
 architecture:
 

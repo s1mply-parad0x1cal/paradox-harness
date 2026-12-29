@@ -34,9 +34,9 @@
   <text x="24" y="352" class="mono" fill="#e3b341" xml:space="preserve">     if port == 0 || port &gt; 65535 || &quot;$port&quot; != trimmed { fail .Invalid }</text>
   <text x="24" y="374" class="mono" fill="#8b949e" xml:space="preserve">After b3-9c41f7e2a0b8412d6f10e3a9 · existed=true  ·  &quot;fs_edit src/config.blood&quot;</text>
   <text x="24" y="396" class="mono" fill="#e6edf3" xml:space="preserve">• c2  fs_edit src/config.blood · committed (WAL pre-image saved for /undo)</text>
-  <text x="24" y="418" class="mono" fill="#e6edf3" xml:space="preserve">• c3  shell_exec blood test --engine native · exit 0 · 174/174 passed</text>
+  <text x="24" y="418" class="mono" fill="#e6edf3" xml:space="preserve">• c3  shell_exec blood test --engine native · exit 0 · 188/188 passed</text>
   <text x="24" y="440" class="mono" fill="#56d364" xml:space="preserve">• verify  Pass · verifier 127.0.0.1:18080 · 143 ms (tool-free receipts)</text>
-  <text x="24" y="462" class="mono" fill="#e6edf3" xml:space="preserve">Updated port trimming in src/config.blood; all 174 native tests pass.</text>
+  <text x="24" y="462" class="mono" fill="#e6edf3" xml:space="preserve">Updated port trimming in src/config.blood; all 188 native tests pass.</text>
   <rect x="18" y="496" width="924" height="30" rx="5" fill="#2b210e" stroke="#d29922" stroke-width="1"/>
   <text x="28" y="516" class="bar" fill="#f2cc60" xml:space="preserve">Approve?  y once   s scope   n reject   N note   · 30s   (.pdxh/approve.sock ready)</text>
   <rect x="18" y="538" width="924" height="32" rx="5" fill="#161b22" stroke="#30363d" stroke-width="1"/>

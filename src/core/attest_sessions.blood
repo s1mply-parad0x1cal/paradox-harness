@@ -1,0 +1,180 @@
+namespace pdxh
+
+@derive(sql.Row)
+priv struct SessionKey { session: str }
+
+@derive(sql.Row)
+priv struct ChatLineage { parent_session: str, fork_turn: i64 }
+
+@derive(std.Json)
+priv struct AttestEvent {
+    event: str, session_id: str = "", zone0_blake3: str = "",
+}
+
+priv fn resolve_attest_session(key: str) -> str needs { sql.Db } fails { sql.Error, AttestError } {
+    if !valid_id(key) { fail AttestError { detail: "invalid --session identifier" } }
+    let rows = sql.query_as<SessionKey>(
+        "SELECT session FROM sessions WHERE substr(session,1,length(?))=? ORDER BY session LIMIT 2",
+        [sql.text(key), sql.text(key)])?
+    if rows.is_empty() { fail AttestError { detail: "session not found in ledger" } }
+    if rows.len() > 1 && rows[0].session != key { fail AttestError { detail: "ambiguous session prefix" } }
+    rows[0].session.clone()
+}
+
+priv fn read_attest_events(events: str) -> Vec<AttestedSession> fails { AttestError } {
+    let starts: Vec<AttestedSession> = []
+    for line in events.lines() {
+        if line.trim().is_empty() { continue }
+        let .Ok(e) = try std.json.decode<AttestEvent>(line) else {
+            fail AttestError { detail: "malformed NDJSON event" }
+        }
+        if e.event != "session_start" { continue }
+        if !valid_id(e.session_id) || !is_b3_digest(e.zone0_blake3) || starts.len() >= 256 {
+            fail AttestError { detail: "invalid or excessive NDJSON session_start events" }
+        }
+        for old in starts {
+            if old.session == e.session_id { fail AttestError { detail: "duplicate NDJSON session_start event" } }
+        }
+        starts.push(AttestedSession { session: e.session_id.clone(), zone0_blake3: e.zone0_blake3.clone() })
+    }
+    if !events.is_empty() && starts.is_empty() { fail AttestError { detail: "missing NDJSON session_start" } }
+    move starts
+}
+
+priv fn historical_zone(id: str, starts: Vec<AttestedSession>, mut sessions: Vec<AttestedSession>) -> ChatLineage
+    needs { sql.Db } fails { sql.Error, AttestError } {
+    let zone = for e in starts { if e.session == id { break e.zone0_blake3.clone() } } else { "" }
+    let lineage = ChatLineage { parent_session: "", fork_turn: 0 }
+    if sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='chat_sessions'", [])? != 0 &&
+        sql.scalar<i64>("SELECT count(*) FROM chat_sessions WHERE session=?", [sql.text(id)])? != 0 {
+        let turns = sql.scalar<i64>("SELECT count(*) FROM turns WHERE session=? AND turn>0", [sql.text(id)])?
+        if turns == 0 || turns != sql.scalar<i64>("SELECT MAX(turn) FROM turns WHERE session=?", [sql.text(id)])? {
+            fail AttestError { detail: "incomplete session turn history" }
+        }
+        let saved: Option<ChatSnapshot> = try ledger.verified(id)
+        let .Some(snap) = move saved else {
+            fail AttestError { detail: "corrupted chat_sessions checkpoint" }
+        }
+        let saved_zone = zone0_hash(snap.context)
+        if !zone.is_empty() && zone != saved_zone { fail AttestError { detail: "NDJSON Zone 0 disagrees with checkpoint" } }
+        zone = move saved_zone
+        if sql.scalar<str>("SELECT sql FROM sqlite_master WHERE type='table' AND name='chat_sessions'", [])?.contains("parent_session") {
+            lineage = sql.query_one<ChatLineage>("SELECT parent_session,fork_turn FROM chat_sessions WHERE session=?", [sql.text(id)])?
+        }
+        if lineage.parent_session != snap.parent_session || lineage.fork_turn != snap.fork_turn ||
+            lineage.fork_turn < 0 || lineage.fork_turn > snap.turn || lineage.parent_session.is_empty() != (lineage.fork_turn == 0) {
+            fail AttestError { detail: "invalid session fork metadata" }
+        }
+    }
+    if zone.is_empty() { fail AttestError { detail: "missing historical Zone 0, supply --events with matching session_start" } }
+    sessions.push(AttestedSession { session: id.clone(), zone0_blake3: move zone })
+    move lineage
+}
+
+// A pinned child inherits surviving edits only through its fork turn. Later
+// parent turns may appear as proved edit/reversal pairs, never as surviving edits.
+priv fn attest_sessions(evidence: WalEvidence, selected: str, pinned: bool, events: str) -> (Vec<AttestedSession>, i64)
+    needs { sql.Db } fails { sql.Error, AttestError } {
+    let starts = read_attest_events(events)?
+    let sessions: Vec<AttestedSession> = []
+    let seen: Vec<str> = []
+    let id = selected.clone()
+    let fork = 0i64
+    let cutoff = std.i64.MAX
+    let child_turn = 0i64
+    loop {
+        if !valid_id(id) || seen.contains(id) || seen.len() >= 256 ||
+            sql.scalar<i64>("SELECT count(*) FROM sessions WHERE session=?", [sql.text(id)])? != 1 {
+            fail AttestError { detail: "invalid, excessive or cyclic session lineage" }
+        }
+        if child_turn > 0 && sql.scalar<i64>("SELECT count(*) FROM turns WHERE session=? AND turn=?",
+            [sql.text(id), sql.int(child_turn)])? != 1 {
+            fail AttestError { detail: "missing fork turn in parent session" }
+        }
+        seen.push(id.clone())
+        let edge = historical_zone(id, starts, mut sessions)?
+        if id == selected { fork = edge.fork_turn }
+        for edit in evidence.edits {
+            if edit.session == id && (edit.first <= edge.fork_turn || edit.surviving > cutoff) {
+                fail AttestError { detail: "WAL edit outside selected session fork boundary" }
+            }
+        }
+        if edge.parent_session.is_empty() { break }
+        child_turn = edge.fork_turn
+        cutoff = std.num.min(cutoff, edge.fork_turn)
+        id = edge.parent_session.clone()
+    }
+    for edit in evidence.edits {
+        if seen.contains(edit.session) { continue }
+        if pinned { fail AttestError { detail: "WAL edits outside selected session lineage" } }
+        let edge = historical_zone(edit.session, starts, mut sessions)?
+        if !edge.parent_session.is_empty() { fail AttestError { detail: "WAL edits from a separate fork" } }
+    }
+    for e in starts {
+        let matches = for s in sessions { if s.session == e.session { break true } } else { false }
+        if !matches { fail AttestError { detail: "unrelated NDJSON session_start" } }
+    }
+    sessions.sort_by { a, b => a.session.cmp(b.session) }
+    (move sessions, fork)
+}
+
+priv fn pass_receipt(output: str) -> bool {
+    let lines = output.lines()
+    if lines.is_empty() || lines[0] != "Pass" { return false }
+    let metadata = false
+    let context = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        if context || !line.ends_with("]") { return false }
+        if line.starts_with("[ctx: ") { context = true }
+        else if !metadata && (line == "[redacted]" || line.starts_with("[verifier: ")) { metadata = true }
+        else { return false }
+    }
+    true
+}
+
+priv fn receipt_digest(text: str) -> str {
+    "b3-${ledger.digest(std.bytes.of_str(text))}"
+}
+
+// A receipt row can predate publication. Require the same workspace-wide WAL
+// sequence even when a reverted file disappeared from the Git diff.
+priv fn attest_checks(evidence: WalEvidence, id: str, fork: i64) -> Vec<AttestedReceipt>
+    needs { sql.Db } fails { sql.Error, AttestError } {
+    let last = 1i64
+    for edit in evidence.edits {
+        if edit.session == id { last = edit.last }
+    }
+    let latest = sql.scalar<i64>("SELECT COALESCE(MAX(seq),0) FROM mutation_intents WHERE state='COMMITTED'", [])?
+    let rows = sql.query_as<gate.ToolReceipt>("""
+SELECT r.* FROM tool_receipts r JOIN turns t ON t.session=r.session AND t.turn=r.turn
+JOIN verification_stamps v ON v.session=r.session AND v.turn=r.turn AND v.call_id=r.call_id
+WHERE r.session=? AND r.status=0 AND r.rowid>? AND r.turn>=? AND r.turn>? AND v.committed_seq=?
+ AND r.tool IN ('shell_exec','verifier','harness_ctl')
+ AND length(r.output)<=16384 AND length(r.target)<=32768 AND length(r.call_id)<=128
+ORDER BY r.rowid DESC LIMIT 4097
+""", [sql.text(id), sql.int(evidence.last_receipt), sql.int(last), sql.int(fork), sql.int(latest)])?
+    if rows.len() > 4096 { fail AttestError { detail: "excessive verification receipts" } }
+    let receipts: Vec<AttestedReceipt> = []
+    for r in rows {
+        if !valid_id(r.call_id) || r.target.trim().is_empty() { continue }
+        let check = r.tool == "verifier" || (r.tool == "harness_ctl" &&
+            (r.target == "verify_subagent" || r.target.starts_with("verify_subagent ")))
+        let kind = if check && pass_receipt(r.output) { "verifier" }
+            else if r.tool == "shell_exec" && r.output.starts_with("exit: 0\n") { "shell_exec" }
+            else { continue }
+        let target = if check { "verifier" } else { terminal.sanitize(scrub(r.target)).trim() }
+        let output = if check { "Pass" } else { terminal.sanitize(scrub(r.output)).trim() }
+        let fields: Vec<str> = [kind.clone(), target.clone(), output.clone()]
+        receipts.push(AttestedReceipt {
+            session: id.clone(), turn: r.turn, call_id: receipt_digest(r.call_id), tool: kind,
+            target: receipt_digest(target), summary_blake3: receipt_digest(std.json.encode(fields)),
+        })
+    }
+    if receipts.is_empty() {
+        fail AttestError { detail: "missing status-0 shell_exec or Pass verifier receipt after the final WAL edit" }
+    }
+    receipts.sort_by { a, b => receipt_order(a, b) }
+    move receipts
+}

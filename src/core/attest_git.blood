@@ -1,0 +1,165 @@
+namespace pdxh
+
+priv struct AttestRange {
+    base: str, head: str, files: Vec<AttestedFile>,
+}
+
+priv fn attest_git(options: AttestOptions, args: Vec<str>) -> Vec<u8>
+    needs { std.sys.Process } fails { AttestError } {
+    let cmd = std.sys.command(options.binary)
+    cmd.cwd = options.workspace.clone()
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    cmd.args = ["__git_sandbox", "--no-replace-objects", "--literal-pathspecs", "-c", "core.fileMode=true"]
+    cmd.args.append_cloned(args)
+    cmd.timeout_ns = 17000000000
+    let .Ok(out) = try std.sys.run_bytes(cmd, 4194304) else {
+        fail AttestError { detail: "failed to start sandboxed Git inspection" }
+    }
+    if out.truncated || out.status != .Code(0) {
+        fail AttestError { detail: "sandboxed git ${args[0]} failed or exceeded its output limit" }
+    }
+    move out.stdout
+}
+
+priv fn attest_revision(options: AttestOptions, flag: str, rev: str) -> str
+    needs { std.sys.Process } fails { AttestError } {
+    if !valid_rev(rev) || rev.contains("..") { fail AttestError { detail: "invalid $flag revision" } }
+    let raw = attest_git(options, ["rev-parse", "--verify", "--end-of-options", "$rev^{commit}"])?
+    let oid = (std.text.from_utf8_slice(raw) ?? "").trim()
+    if !is_git_oid(oid) { fail AttestError { detail: "unable to resolve $flag commit" } }
+    move oid
+}
+
+// Raw, NUL-delimited diff separates literal paths from object names and preserves mode-only changes.
+priv fn git_records(options: AttestOptions, args: Vec<str>) -> Vec<str>
+    needs { std.sys.Process } fails { AttestError } {
+    let raw = attest_git(options, args)?
+    let .Ok(text) = try std.text.from_utf8_slice(raw) else {
+        fail AttestError { detail: "non-UTF-8 path in Git output" }
+    }
+    let start = 0u64
+    let fields: Vec<str> = []
+    for i in 0..text.len() {
+        if text.byte(i) != 0 { continue }
+        if start == i { fail AttestError { detail: "malformed Git path list" } }
+        fields.push(text[start..i].clone())
+        start = i+1
+    }
+    if start != text.len() { fail AttestError { detail: "truncated Git path list" } }
+    move fields
+}
+
+priv fn git_blob_digest(options: AttestOptions, mode: str, oid: str, path: str) -> str
+    needs { std.sys.Process } fails { AttestError } {
+    if mode == "absent" { return "absent" }
+    if (mode != "100644" && mode != "100755") || !is_git_oid(oid) {
+        fail AttestError { detail: "unattested non-regular Git entry '$path'" }
+    }
+    let bytes = attest_git(options, ["cat-file", "blob", oid.clone()])?
+    if bytes.len() > 1048576 { fail AttestError { detail: "oversized Git blob '$path'" } }
+    "b3-${ledger.digest(bytes)}"
+}
+
+priv fn worktree_state(path: str) -> (str, str) needs { std.sys.Fs } fails { AttestError } {
+    try {
+        if !inspect(path)? { return ("absent", "absent") }
+        let meta = std.sys.Fs.lstat(path)?
+        let mode = if (meta.mode & 64) != 0 { "100755" } else { "100644" }
+        let bytes = std.sys.Fs.read(path)?
+        if meta != std.sys.Fs.lstat(path)? || meta.len != bytes.len() { fail Problem.Stale }
+        (mode, "b3-${ledger.digest(bytes)}")
+    } catch {
+        _ => fail AttestError { detail: "unattested unsafe, changed or oversized file '$path'" },
+    }
+}
+
+priv fn checked_git_path(path: str) fails { AttestError } {
+    if !relative(path) || path.contains("\t") || path.contains("\n") {
+        fail AttestError { detail: "unattested restricted path '${terminal.sanitize_visible(path)}'" }
+    }
+}
+
+priv fn git_mode(value: str) -> str {
+    if value == "000000" { "absent" } else { value.clone() }
+}
+
+priv fn attest_range(options: AttestOptions, sidecar: Option<AttestationManifest>) -> AttestRange
+    needs { std.sys.Process, std.sys.Fs } fails { AttestError } {
+    let base = attest_revision(options, "--base", options.base_revision)?
+    let head = if options.head_revision is .Some(rev) { attest_revision(options, "--head", rev)? } else { "WORKTREE" }
+    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
+        "--ignore-submodules=none", "--raw", "--no-abbrev", "-z", base.clone()]
+    if head != "WORKTREE" { args.push(head.clone()) }
+    args.push("--")
+    let fields = git_records(options, args)?
+    if fields.len() % 2 != 0 || fields.len() > 8194 { fail AttestError { detail: "invalid or excessive Git changes" } }
+    let files: Vec<AttestedFile> = []
+    for i in 0..(fields.len()/2) {
+        let header = fields[i*2].split(" ")
+        let path = fields[i*2+1]
+        checked_git_path(path)?
+        if header.len() != 5 || !header[0].starts_with(":") || header[0].len() != 7 ||
+            !is_git_oid(header[2]) || !is_git_oid(header[3]) ||
+            (header[4] != "A" && header[4] != "D" && header[4] != "M") {
+            fail AttestError { detail: "unattested Git change '$path'" }
+        }
+        let initial_mode = git_mode(header[0][1..7].clone())
+        let final_mode = git_mode(header[1])
+        if sidecar is .Some(m) {
+            if path == "attestations/${m.attestation_blake3}.json" {
+                if initial_mode != "absent" || final_mode != "100644" ||
+                    attest_git(options, ["cat-file", "blob", header[3].clone()])? != std.bytes.of_str("${std.json.encode(m)}\n") {
+                    fail AttestError { detail: "invalid committed attestation file '$path'" }
+                }
+                continue
+            }
+        }
+        let initial_blake3 = git_blob_digest(options, initial_mode, header[2], path)?
+        let final_blake3 = if head == "WORKTREE" {
+            let (mode, digest) = worktree_state(path)?
+            if mode != final_mode { fail AttestError { detail: "inconsistent workspace mode for '$path'" } }
+            move digest
+        } else { git_blob_digest(options, final_mode, header[3], path)? }
+        files.push(AttestedFile { path: path.clone(), initial_mode, final_mode, initial_blake3, final_blake3, intent_count: 0 })
+    }
+    if head == "WORKTREE" {
+        for entry in git_records(options, ["ls-files", "-v", "-z"])? {
+            if !entry.starts_with("H ") { fail AttestError { detail: "unmerged, hidden or sparse Git index entries" } }
+        }
+        for path in git_records(options, ["ls-files", "--others", "--exclude-standard", "--exclude=/.pdxh/",
+            "--exclude=/.blood/", "--exclude=/.toolchain/", "-z"])? {
+            checked_git_path(path)?
+            let (mode, digest) = worktree_state(path)?
+            files.push(AttestedFile { path: path.clone(), initial_mode: "absent", initial_blake3: "absent",
+                final_mode: mode, final_blake3: digest, intent_count: 0 })
+        }
+    }
+    if files.is_empty() || files.len() > 4096 { fail AttestError { detail: "expected 1..4096 changed files" } }
+    files.sort_by { a, b => a.path.cmp(b.path) }
+    for i in 0..files.len() {
+        let f = files[i]
+        if !valid_attested_file(f) || (i > 0 && f.path == files[i-1].path) {
+            fail AttestError { detail: "unattested file mode or metadata change '${f.path}'" }
+        }
+    }
+    AttestRange { base, head, files }
+}
+
+/// Binds a verified manifest to an exact Git range, including paths, file modes and both blob digests.
+pub fn verify_attestation_git(manifest: AttestationManifest, options: AttestOptions)
+    needs { std.sys.Process, std.sys.Fs } fails { AttestError } {
+    if options.head_revision.is_none() { fail AttestError { detail: "Git verification requires --head" } }
+    let range = attest_range(options, .Some(manifest.clone()))?
+    if manifest.base_commit != range.base || (manifest.head_commit != "WORKTREE" && manifest.head_commit != range.head) ||
+        manifest.files.len() != range.files.len() {
+        fail AttestError { detail: "attestation commit range or file set differs from Git" }
+    }
+    for i in 0..range.files.len() {
+        let f = range.files[i]
+        let m = manifest.files[i]
+        if m.path != f.path || m.initial_blake3 != f.initial_blake3 || m.final_blake3 != f.final_blake3 ||
+            m.initial_mode != f.initial_mode || m.final_mode != f.final_mode {
+            fail AttestError { detail: "unattested Git change '${f.path}'" }
+        }
+    }
+}

@@ -19,6 +19,7 @@
 - `Human-Spec-Author`: *(Name `<email>`)*
 - `Verification-Receipt`: *(summary of passing offline local CI gate)*
 - `Signed-off-by`: *(Name `<email>` — Inbound=Outbound MIT + DCO v1.1 attestation)*
+- For `pdxh`, submit one final commit on the current base with the `Attestation-Digest` trailer and [matching manifest](CONTRIBUTING.md#self-hosted-commits). Regenerate after rebasing. Preserve all six trailers in the squash. Keep raw ledgers and event streams private.
 
 ## Local Verification Receipts (Blood `0.0.26`, 100% Offline)
 

@@ -131,10 +131,16 @@ priv fn create_stage(stage: std.os.DirFd, temp: str, data: Vec<u8>, previous: Op
 
 priv fn publish(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>, data: Vec<u8>, previous: Option<std.sys.Stat>, before: Option<Vec<u8>>) -> Publication
     needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { std.sys.IoError } {
-    let leaf = parts[parts.len() - 1]
     confirm_parent(root, dir, parts)?
     let stage = directory(root, ".pdxh/stage")?
     defer std.os.DirFd.close_quiet(move stage)
+    publish_from_stage(root, dir, parts, stage, data, previous, before)?
+}
+
+priv fn publish_from_stage(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>, stage: std.os.DirFd,
+    data: Vec<u8>, previous: Option<std.sys.Stat>, before: Option<Vec<u8>>) -> Publication
+    needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { std.sys.IoError } {
+    let leaf = parts[parts.len() - 1]
     let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
     let temp = "publish-$pid-$nonce.tmp"
     let fd = create_stage(stage, temp, data, previous)?
