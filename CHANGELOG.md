@@ -2,6 +2,29 @@
 
 All notable changes to `paradox-harness` (`pdxh`) are documented in this file.
 
+## [v1.1.0]
+
+### Added
+- `pdxh attest-pr` generates and verifies offline change manifests from Git, committed
+  workspace edits and a fresh successful check. See the [CLI reference](docs/reference.md#offline-change-attestation)
+  for privacy limits and the [contribution guide](CONTRIBUTING.md#self-hosted-commits)
+  for the single-commit workflow and post-squash checks.
+- Configuration and trust model checks now run alongside filesystem tests and offline
+  fixtures for streaming, compaction and structured events.
+
+### Changed
+- Tool calls use typed arguments and shared authorization rules. Restoring or forking
+  an existing v1.0 session preserves its original tool schemas.
+- Blood modules use one namespace per file. Native tests synchronize on events.
+- PR builds check contributor eligibility before checkout. CI verifies provenance
+  on the PR and again on the resulting commits on `main`.
+
+### Upgrade notes
+- Existing ledgers remain usable. Run a new successful check after the last edit before
+  attesting older work. Earlier receipts lack the required mutation sequence.
+- Use a standalone Git checkout for Git-backed attestation. Absolute export paths
+  require a caller-owned directory with mode `0700`.
+
 ## [v1.0.0] — 2026-12-29 (Public 1.0 Stabilization Release — Blood 0.0.26)
 
 ### Added

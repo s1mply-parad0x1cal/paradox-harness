@@ -1,6 +1,6 @@
 namespace pdxh
 
-pub const VERSION: str = "1.0.0"
+pub const VERSION: str = "1.1.0"
 
 pub fn banner() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("pdxh (paradox-harness)\n")?

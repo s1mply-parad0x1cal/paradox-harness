@@ -20,7 +20,7 @@ Enforces Blood toolchain / pdxh version synchronization and Hybrid AI-only
 commit provenance + test-delta invariants.
 
 Options:
-  --pins                 Verify Blood (0.0.26) and pdxh (1.0.0) version pins
+  --pins                 Verify Blood (0.0.26) and pdxh (1.1.0) version pins
                          across manifest, source, scripts, packaging, and CI
   --provenance           Validate Hybrid AI-only commit trailers and test-delta
                          rules for a PR or squash (pdxh requires one direct commit)
