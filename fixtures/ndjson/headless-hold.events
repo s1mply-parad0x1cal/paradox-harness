@@ -1,0 +1,10 @@
+session_start
+turn_start
+thinking_summary
+tool_call
+tool_receipt
+turn_end
+turn_start
+turn_end
+verifier_result
+run_exit

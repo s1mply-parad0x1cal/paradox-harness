@@ -168,6 +168,7 @@ test "json NDJSON stream scrubs secrets and ANSI omits raw thinking by default e
         let reqs2b: Vec<str> = []
         let (st2, out2, _) = serve_and_drain(c2, srv, [write_event("w1", "blocked")], mut reqs2b)?
         assert st2 == 2
+        assert golden_event_names(out2)? == std.sys.Fs.read_text("fixtures/ndjson/headless-denied.events")?
         let lines2 = parse_ndjson_lines(out2)?
         assert (find_event(lines2, "tool_call") ?? "").contains("\"gate\":\"ask\"")
         assert (find_event(lines2, "tool_receipt") ?? "").contains("\"exit_code\":1")
@@ -188,6 +189,7 @@ test "json NDJSON stream scrubs secrets and ANSI omits raw thinking by default e
         let hold_ev = "data: {\"choices\":[{\"delta\":{\"content\":\"Hold: incomplete evidence\"}}]}\n\ndata: [DONE]\n\n"
         let (st3, out3, _) = serve_and_verify_drain(c3, srv, [ev0a.clone(), fixture_answer()], vsrv, hold_ev)?
         assert st3 == 3
+        assert golden_event_names(out3)? == std.sys.Fs.read_text("fixtures/ndjson/headless-hold.events")?
         let lines3 = parse_ndjson_lines(out3)?
         let vr3 = find_event(lines3, "verifier_result") ?? ""
         assert vr3.contains("\"verdict\":\"Hold\"") && vr3.contains("\"model\":\"ver-m\"") && vr3.contains("\"port\":$vport")

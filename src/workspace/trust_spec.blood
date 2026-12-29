@@ -1,0 +1,205 @@
+namespace pdxh
+
+@derive(Copy, Eq, Hash)
+priv enum RepoConfigKind { Absent, First, Second, Malformed, Disallowed }
+
+@derive(Copy, Eq, Hash)
+priv enum RepoPromptKind { Absent, First, Second }
+
+@derive(Copy, Eq, Hash)
+priv struct TrustRevision {
+    config: RepoConfigKind, prompt: RepoPromptKind,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum TrustApproval { Absent, OtherRevision, Revision(TrustRevision) }
+
+@derive(Copy, Eq, Hash)
+priv enum TrustStatus { NoFiles, Untrusted, Trusted, Changed }
+
+@derive(Copy, Eq, Hash)
+priv enum TrustAction { Inspect, Approve, EditConfig, EditPrompt, CorruptToml, Revoke, Resolve }
+
+@derive(Copy, Eq, Hash)
+priv struct TrustState {
+    live: TrustRevision, approved: TrustApproval, action: Option<TrustAction> = .None,
+}
+
+@derive(Copy)
+priv struct WorkspaceTrustModel {}
+
+priv fn repo_config_text(kind: RepoConfigKind) -> Option<str> {
+    match kind {
+        .Absent => .None,
+        .First => .Some("default_model = \"repo-trusted\"\nengine_port = 18091\ncontext_cap = 16384\n"),
+        .Second => .Some("default_model = \"repo-trusted\"\nengine_port = 18092\ncontext_cap = 16384\n"),
+        .Malformed => .Some("engine_port = [unclosed\n"),
+        .Disallowed => .Some("tier = \"host\"\n"),
+    }
+}
+
+priv fn repo_prompt_text(kind: RepoPromptKind) -> Option<str> {
+    match kind {
+        .Absent => .None,
+        .First => .Some("# Repo check\nInspect $$1 carefully.\n"),
+        .Second => .Some("# Repo check\nInspect $$2 carefully.\n"),
+    }
+}
+
+priv fn trust_model_files(revision: TrustRevision) -> (str, bool) {
+    let files: Vec<TrustFile> = []
+    let invalid = false
+    if repo_config_text(revision.config) is .Some(text) {
+        invalid = (try parse_config_toml(".pdxh/config.toml", text)).is_err()
+        let bytes = std.bytes.of_str(text)
+        files.push(TrustFile { rel_path: ".pdxh/config.toml", bytes_len: bytes.len(),
+            blake3: "b3-${ledger.digest(bytes)}", preview: "" })
+    }
+    if repo_prompt_text(revision.prompt) is .Some(text) {
+        let bytes = std.bytes.of_str(text)
+        files.push(TrustFile { rel_path: ".pdxh/prompts/check.md", bytes_len: bytes.len(),
+            blake3: "b3-${ledger.digest(bytes)}", preview: "" })
+    }
+    (combined_trust_digest(files), invalid)
+}
+
+priv fn trust_model_status(s: TrustState) -> TrustStatus {
+    let (live, invalid) = trust_model_files(s.live)
+    if live.is_empty() && !invalid { return .NoFiles }
+    let saved = match s.approved {
+        .Absent => return .Untrusted,
+        .OtherRevision => "b3-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        .Revision(rev) => { let (digest, _) = trust_model_files(rev); move digest },
+    }
+    if !invalid && saved == live { .Trusted } else { .Changed }
+}
+
+priv fn trust_has_files(revision: TrustRevision) -> bool {
+    revision.config != .Absent || revision.prompt != .Absent
+}
+
+priv fn trust_approvable(revision: TrustRevision) -> bool {
+    trust_has_files(revision) && revision.config != .Malformed && revision.config != .Disallowed
+}
+
+priv fn trust_transition(s: TrustState, action: TrustAction) -> TrustState {
+    let next = TrustState { action: .None, ..s }
+    match action {
+        .Inspect => (),
+        .Approve => {
+            let (digest, invalid) = trust_model_files(s.live)
+            if !invalid && !digest.is_empty() { next.approved = .Revision(s.live) }
+        },
+        .EditConfig => next.live.config = if s.live.config == .First { .Second } else { .First },
+        .EditPrompt => next.live.prompt = if s.live.prompt == .First { .Second } else { .First },
+        .CorruptToml => next.live.config = if s.live.config == .Malformed { .Disallowed } else { .Malformed },
+        .Revoke => next.approved = .Absent,
+        .Resolve => (),
+    }
+    next
+}
+
+priv fn trust_model_resolve(revision: TrustRevision, status: TrustStatus) -> (EffectiveConfig, bool) {
+    let xdg = ConfigLayer { default_model: .Some("xdg-base"), engine_port: .Some(18081), context_cap: .Some(8192) }
+    let repo = ConfigLayer {}
+    let trusted = status == .Trusted
+    if trusted {
+        if repo_config_text(revision.config) is .Some(text) {
+            if (try parse_config_toml(".pdxh/config.toml", text)) is .Ok(layer) { apply_layer(mut repo, layer) }
+        }
+    }
+    let effective = merge_config(xdg, repo, ConfigLayer {}, ConfigLayer {}, false)
+    effective.repo_trusted = trusted
+    (move effective, trusted && repo_prompt_text(revision.prompt).is_some())
+}
+
+impl verify.Model<TrustState, TrustAction> for WorkspaceTrustModel {
+    fn init(m: Self, mut out: Vec<TrustState>) {
+        let _ = m
+        let revisions: Vec<TrustRevision> = []
+        for config in [RepoConfigKind.Absent, .First, .Second, .Malformed, .Disallowed] {
+            for prompt in [RepoPromptKind.Absent, .First, .Second] {
+                revisions.push(TrustRevision { config, prompt })
+            }
+        }
+        for live in revisions {
+            out.push(TrustState { live, approved: .Absent })
+            out.push(TrustState { live, approved: .OtherRevision })
+            for approved in revisions {
+                if trust_approvable(approved) { out.push(TrustState { live, approved: .Revision(approved) }) }
+            }
+        }
+    }
+
+    fn actions(m: Self, s: TrustState, mut out: Vec<TrustAction>) {
+        let _ = m
+        if s.action is .Some(action) { out.push(action) }
+        else {
+            for action in [TrustAction.Inspect, .Approve, .EditConfig, .EditPrompt, .CorruptToml, .Revoke, .Resolve] {
+                out.push(action)
+            }
+        }
+    }
+
+    fn step(m: Self, s: TrustState, action: TrustAction) -> Option<TrustState> {
+        let _ = m
+        if s.action.is_none() { .Some(TrustState { action: .Some(action), ..s }) }
+        else { .Some(trust_transition(s, action)) }
+    }
+
+    fn check(m: Self, s: TrustState, mut broken: Vec<verify.FailureId>) {
+        let _ = m
+        let .Some(action) = s.action else { return }
+        let next = trust_transition(s, action)
+        let status = trust_model_status(next)
+        let can_trust = trust_approvable(next.live) && next.approved == .Revision(next.live)
+        let expected = if !trust_has_files(next.live) { TrustStatus.NoFiles }
+            else if next.approved == .Absent { TrustStatus.Untrusted }
+            else if can_trust { TrustStatus.Trusted } else { TrustStatus.Changed }
+        if status != expected {
+            broken.push(verify.FailureId.invariant("trust_status", .Custom("revision and digest checks disagree")))
+        }
+        match action {
+            .Approve => {
+                let approval = if trust_approvable(s.live) { TrustApproval.Revision(s.live) } else { s.approved }
+                if next.approved != approval {
+                    broken.push(verify.FailureId.invariant("approval", .Custom("approval did not preserve or replace the recorded revision as required")))
+                }
+            },
+            .EditConfig | .EditPrompt | .CorruptToml => {
+                if next.approved != s.approved || next.live == s.live ||
+                    (s.approved == .Revision(s.live) && status != .Changed) {
+                    broken.push(verify.FailureId.invariant("byte_invalidation", .Custom("changed bytes did not invalidate matching approval")))
+                }
+            },
+            .Revoke => {
+                if next.approved != .Absent || status == .Trusted {
+                    broken.push(verify.FailureId.invariant("revoke", .Custom("revocation left approval active")))
+                }
+            },
+            .Inspect => (),
+            .Resolve => check_trust_resolution(next.live, status, can_trust, mut broken),
+        }
+    }
+}
+
+priv fn check_trust_resolution(live: TrustRevision, status: TrustStatus, trusted: bool, mut broken: Vec<verify.FailureId>) {
+    let (effective, prompt_allowed) = trust_model_resolve(live, status)
+    let config_allowed = trusted && live.config != .Absent
+    let model = if config_allowed { "repo-trusted" } else { "xdg-base" }
+    let port = if !config_allowed { 18081u16 } else if live.config == .First { 18091u16 } else { 18092u16 }
+    let cap = if config_allowed { 16384u64 } else { 8192u64 }
+    if effective.repo_trusted != trusted || effective.default_model != model || effective.engine_port != port ||
+        effective.context_cap != cap || prompt_allowed != (trusted && live.prompt != .Absent) {
+        broken.push(verify.FailureId.invariant("trust_isolation", .Custom("workspace approval did not gate config and prompts")))
+    }
+}
+
+test "workspace trust exhausts revision and approval transitions" {
+    let spec = verify.spec<WorkspaceTrustModel, TrustState, TrustAction>(WorkspaceTrustModel {})
+    let space = spec.explore(.{ name: "pdxh.workspace.trust" })
+    assert space.is_exhausted()
+    // Each of 15 live revisions has eight sampled approvals, an unsampled approval, or no approval.
+    // Every pair is explored before and during each of the seven actions.
+    assert space.states_len() == (5 * 3) * (8 + 2) * (1 + 7)
+}

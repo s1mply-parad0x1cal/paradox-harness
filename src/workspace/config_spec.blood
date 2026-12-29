@@ -1,0 +1,289 @@
+namespace pdxh
+
+@derive(Copy, Eq, Hash)
+priv enum TomlLayerKind { Absent, Full, Partial, BadHost, BadMask, BadTier, BadRange }
+
+@derive(Copy, Eq, Hash)
+priv enum EnvLayerKind { Absent, Full, Partial, BadRange }
+
+@derive(Copy, Eq, Hash)
+priv enum CliLayerKind { Absent, Full, Partial, BadRange }
+
+@derive(Copy, Eq, Hash)
+priv enum WorkerProbe { Unknown, Small, Minimum, Props, Catalog, Large, Maximum, Oversize }
+
+@derive(Copy, Eq, Hash)
+priv enum ConfigAction { Resolve, Probe(WorkerProbe) }
+
+@derive(Copy, Eq, Hash)
+priv struct ConfigLatticeState {
+    xdg: TomlLayerKind, repo: TomlLayerKind, trusted: bool, env: EnvLayerKind, cli: CliLayerKind,
+    resolved: bool = false, rejected: bool = false,
+    model: u8 = 0, port: u16 = 0, verifier_model: u8 = 0, verifier_port: u16 = 0,
+    custom_verifier_port: bool = false, custom_verifier_model: bool = false,
+    thinking: u8 = 0, profile: u8 = 0, filesystem: u8 = 0, cache: bool = false,
+    max_mib: u64 = 0, cap: u64 = 0, mask: bool = false,
+    probe: Option<WorkerProbe> = .None, worker: u64 = 0, budget_valid: bool = false,
+    limit: u64 = 0, smaller_limit: u64 = 0,
+}
+
+@derive(Copy)
+priv struct ConfigLatticeModel {}
+
+priv fn proof_toml(kind: TomlLayerKind, repo: bool) -> ConfigLayer fails { ConfigError } {
+    let body = match kind {
+        .Absent => return ConfigLayer {},
+        .Full => if repo {
+            "default_model = \"m-repo\"\nengine_port = 18082\nverifier_port = 19082\nverifier_model = \"v-repo\"\nthinking = \"on\"\nsandbox_profile = \"build\"\nsandbox_fs = \"overlay\"\nbuild_cache = true\ncache_max_mib = 1024\ncontext_cap = 32768\n"
+        } else {
+            "default_model = \"m-xdg\"\nengine_port = 18081\nverifier_port = 19081\nverifier_model = \"v-xdg\"\nthinking = \"off\"\nsandbox_profile = \"strict\"\nsandbox_fs = \"memfd\"\nbuild_cache = false\ncache_max_mib = 512\ncontext_cap = 16384\n"
+        },
+        .Partial => if repo {
+            "verifier_model = \"v-repo\"\nsandbox_profile = \"strict\"\ncontext_cap = 262144\n"
+        } else {
+            "default_model = \"m-xdg\"\nsandbox_fs = \"memfd\"\ncontext_cap = 2048\n"
+        },
+        .BadHost => if repo { "engine_host = \"0.0.0.0\"\n" } else { "host = \"10.0.0.5\"\n" },
+        .BadMask => if repo { "unmask = [\".git\", \".ssh\", \".env\"]\n" } else { "mask_toolchain = false\n" },
+        .BadTier => if repo { "tier = \"host\"\n" } else { "sandbox_profile = \"host\"\n" },
+        .BadRange => if repo { "context_cap = 999999\n" } else { "unknown_ceiling_key = true\n" },
+    }
+    parse_config_toml(if repo { ".pdxh/config.toml" } else { "xdg/config.toml" }, body)?
+}
+
+priv layer ScopedConfigEnv(kind: EnvLayerKind): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        match kind {
+            .Absent => .None,
+            .Full => {
+                if name == "PDXH_DEFAULT_MODEL" { return .Some("m-env") }
+                if name == "PDXH_ENGINE_PORT" { return .Some("18083") }
+                if name == "PDXH_VERIFIER_PORT" { return .Some("19083") }
+                if name == "PDXH_VERIFIER_MODEL" { return .Some("v-env") }
+                if name == "PDXH_THINK" { return .Some("verifier") }
+                if name == "PDXH_SANDBOX_PROFILE" { return .Some("strict") }
+                if name == "PDXH_SANDBOX_FS" { return .Some("memfd") }
+                if name == "PDXH_BUILD_CACHE" { return .Some("false") }
+                if name == "PDXH_CACHE_MAX_MIB" { return .Some("4096") }
+                if name == "PDXH_CONTEXT_CAP" { return .Some("49152") }
+                if name == "PDXH_MASK_TOOLCHAIN" { return .Some("1") }
+                .None
+            },
+            .Partial => {
+                if name == "PDXH_ENGINE_PORT" { return .Some("18083") }
+                if name == "PDXH_VERIFIER_MODEL" { return .Some("v-env") }
+                if name == "PDXH_MASK_TOOLCHAIN" { return .Some("0") }
+                .None
+            },
+            .BadRange => if name == "PDXH_CONTEXT_CAP" { .Some("1024") } else { .None },
+        }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { let _ = name; .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(i: u64) -> Option<str> { let _ = i; .None }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { .None }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { let _ = i; .None }
+    fn hostname() -> str fails { std.sys.IoError } { "localhost" }
+}
+
+priv fn proof_config(s: ConfigLatticeState) -> EffectiveConfig fails { ConfigError } {
+    let args: Vec<str> = match s.cli {
+        .Absent => [],
+        .Full => ["--model=m-cli", "--engine-port=18084", "--verifier-port=19084", "--verifier-model=v-cli",
+            "--think=on", "--sandbox-profile=build", "--sandbox-fs=overlay", "--build-cache=true",
+            "--cache-max-mib=8192", "--context-cap=65536"],
+        .Partial => ["--model=m-cli", "--think=on"],
+        .BadRange => ["--context-cap=262145"],
+    }
+    let cli = parse_cli_opts(args)?
+    let xdg = proof_toml(s.xdg, false)?
+    let repo = if s.trusted { proof_toml(s.repo, true)? } else { ConfigLayer {} }
+    let (env, mask) = provide { ScopedConfigEnv(s.env) } { env_config_layer()? }
+    merge_config(xdg, repo, env, cli.cli_cfg, mask)
+}
+
+priv fn config_model_source(id: str, prefix: str, fallback: str) -> u8 {
+    if id == "$prefix-cli" { 4 } else if id == "$prefix-env" { 3 } else if id == "$prefix-repo" { 2 }
+    else if id == "$prefix-xdg" { 1 } else if id == fallback { 0 } else { 99 }
+}
+
+priv fn config_choice(value: str, first: str, second: str) -> u8 {
+    if value == first { 0 } else if value == second { 1 } else { 99 }
+}
+
+priv fn probe_capacity(probe: WorkerProbe) -> u64 {
+    match probe {
+        .Unknown => 0,
+        .Small => paradox_state_capacity("{\"max_ctx\":1024}") ?? 0,
+        .Minimum => paradox_state_capacity("{\"max_ctx\":2048}") ?? 0,
+        .Props => llama_props_capacity("{\"n_ctx\":8192}") ?? 0,
+        .Catalog => worker_capacity("{\"data\":[{\"id\":\"m\",\"context_length\":24576}]}", "m") ?? 0,
+        .Large => paradox_state_capacity("{\"max_ctx\":65536}") ?? 0,
+        .Maximum => paradox_state_capacity("{\"max_ctx\":262144}") ?? 0,
+        .Oversize => paradox_state_capacity("{\"max_ctx\":524288}") ?? 0,
+    }
+}
+
+priv fn resolve_config_state(s: ConfigLatticeState) -> ConfigLatticeState {
+    let .Ok(effective) = try proof_config(s) else {
+        return ConfigLatticeState { resolved: true, rejected: true, ..s }
+    }
+    let sandbox = effective_sandbox_config(effective)
+    let verifier = effective_verifier_config(effective, effective.engine_port, "primary")
+    let thinking = if effective.thinking == "on" { 4 } else if effective.thinking == "verifier" { 3 }
+        else if effective.thinking == "off" { 1 } else if effective.thinking == "default" { 0 } else { 99 }
+    ConfigLatticeState {
+        resolved: true, model: config_model_source(effective.default_model, "m", ""), port: effective.engine_port,
+        verifier_model: config_model_source(verifier.model, "v", "primary"), verifier_port: verifier.port,
+        custom_verifier_port: verifier.custom_port, custom_verifier_model: verifier.custom_model,
+        thinking, profile: config_choice(sandbox.profile, "build", "strict"),
+        filesystem: config_choice(sandbox.fs, "overlay", "memfd"), cache: sandbox.cache,
+        max_mib: sandbox.max_mib, cap: effective.context_cap, mask: sandbox.mask_toolchain, ..s
+    }
+}
+
+impl verify.Model<ConfigLatticeState, ConfigAction> for ConfigLatticeModel {
+    fn init(m: Self, mut out: Vec<ConfigLatticeState>) {
+        let _ = m
+        let tomls: Vec<TomlLayerKind> = [.Absent, .Full, .Partial, .BadHost, .BadMask, .BadTier, .BadRange]
+        for xdg in tomls {
+            for repo in tomls {
+                for trusted in [false, true] {
+                    for env in [EnvLayerKind.Absent, .Full, .Partial, .BadRange] {
+                        for cli in [CliLayerKind.Absent, .Full, .Partial, .BadRange] {
+                            out.push(ConfigLatticeState { xdg, repo, trusted, env, cli })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn actions(m: Self, s: ConfigLatticeState, mut out: Vec<ConfigAction>) {
+        let _ = m
+        if !s.resolved { out.push(.Resolve) }
+        else if !s.rejected && s.probe.is_none() {
+            for probe in [WorkerProbe.Unknown, .Small, .Minimum, .Props, .Catalog, .Large, .Maximum, .Oversize] {
+                out.push(.Probe(probe))
+            }
+        }
+    }
+
+    fn step(m: Self, s: ConfigLatticeState, action: ConfigAction) -> Option<ConfigLatticeState> {
+        let _ = m
+        match action {
+            .Resolve => .Some(resolve_config_state(s)),
+            .Probe(probe) => {
+                let worker = probe_capacity(probe)
+                let smaller = if worker > 1 { worker / 2 } else { 1 }
+                let context = Context { prefix: "", tools: "[]", budget: ContextBudget { worker } }
+                let valid = provide { ScopedConfigEnv(.Absent) } {
+                    (try configure_budget_with(mut context, EffectiveConfig { context_cap: s.cap })).is_ok()
+                }
+                .Some(ConfigLatticeState { probe: .Some(probe), worker, budget_valid: valid, limit: context.limit,
+                    smaller_limit: effective_limit(ContextBudget { requested: s.cap, worker: smaller }), ..s })
+            },
+        }
+    }
+
+    fn check(m: Self, s: ConfigLatticeState, mut broken: Vec<verify.FailureId>) {
+        let _ = m
+        if !s.resolved { return }
+        let xdg_bad = s.xdg != .Absent && s.xdg != .Full && s.xdg != .Partial
+        let repo_bad = s.trusted && s.repo != .Absent && s.repo != .Full && s.repo != .Partial
+        if s.rejected != (xdg_bad || repo_bad || s.env == .BadRange || s.cli == .BadRange) {
+            broken.push(verify.FailureId.invariant("security_ceiling", .Custom("configuration acceptance mismatch")))
+            return
+        }
+        if s.rejected { return }
+        check_config_winners(s, mut broken)
+        if s.probe is .Some(probe) { check_config_capacity(s, probe, mut broken) }
+    }
+}
+
+priv fn check_config_winners(s: ConfigLatticeState, mut broken: Vec<verify.FailureId>) {
+    let cli = s.cli == .Full
+    let env = s.env == .Full
+    let repo = s.trusted && s.repo == .Full
+    let repo_partial = s.trusted && s.repo == .Partial
+    let xdg = s.xdg == .Full
+    let xdg_partial = s.xdg == .Partial
+    let model = if cli || s.cli == .Partial { 4u8 } else if env { 3u8 } else if repo { 2u8 }
+        else if xdg || xdg_partial { 1u8 } else { 0u8 }
+    let port = if cli { 18084u16 } else if env || s.env == .Partial { 18083u16 } else if repo { 18082u16 }
+        else if xdg { 18081u16 } else { 18080u16 }
+    let verifier_model = if cli { 4u8 } else if env || s.env == .Partial { 3u8 } else if repo || repo_partial { 2u8 }
+        else if xdg { 1u8 } else { 0u8 }
+    let verifier_port = if cli { 19084u16 } else if env { 19083u16 } else if repo { 19082u16 }
+        else if xdg { 19081u16 } else { port }
+    let thinking = if cli || s.cli == .Partial { 4u8 } else if env { 3u8 } else if repo { 4u8 }
+        else if xdg { 1u8 } else { 0u8 }
+    let profile = if cli { 0u8 } else if env || repo_partial { 1u8 } else if repo { 0u8 }
+        else if xdg { 1u8 } else { 0u8 }
+    let filesystem = if cli { 0u8 } else if env { 1u8 } else if repo { 0u8 }
+        else if xdg || xdg_partial { 1u8 } else { 0u8 }
+    let cache = cli || (!env && (repo || !xdg))
+    let max_mib = if cli { 8192u64 } else if env { 4096u64 } else if repo { 1024u64 }
+        else if xdg { 512u64 } else { 2048u64 }
+    let cap = if cli { 65536u64 } else if env { 49152u64 } else if repo { 32768u64 } else if repo_partial { 262144u64 }
+        else if xdg { 16384u64 } else if xdg_partial { 2048u64 } else { 0u64 }
+    if s.model != model || s.port != port || s.verifier_model != verifier_model || s.verifier_port != verifier_port ||
+        s.custom_verifier_model != (verifier_model != 0) || s.custom_verifier_port != (cli || env || repo || xdg) ||
+        s.thinking != thinking || s.profile != profile || s.filesystem != filesystem || s.cache != cache ||
+        s.max_mib != max_mib || s.cap != cap || s.mask != env {
+        broken.push(verify.FailureId.invariant("precedence", .Custom("configuration winner or verifier fallback mismatch")))
+    }
+}
+
+priv fn check_config_capacity(s: ConfigLatticeState, probe: WorkerProbe, mut broken: Vec<verify.FailureId>) {
+    let worker = match probe {
+        .Unknown => 0u64,
+        .Small => 1024u64,
+        .Minimum => 2048u64,
+        .Props => 8192u64,
+        .Catalog => 24576u64,
+        .Large => 65536u64,
+        .Maximum => 262144u64,
+        .Oversize => 262144u64,
+    }
+    let expected = if s.cap == 0 && worker == 0 { 32768u64 }
+        else if s.cap == 0 || (worker > 0 && worker < s.cap) { worker } else { s.cap }
+    if s.worker != worker || !s.budget_valid || s.limit != expected || s.limit > 262144 {
+        broken.push(verify.FailureId.invariant("context_capacity", .Custom("worker probe, requested cap or default resolved incorrectly")))
+    }
+    if s.smaller_limit > s.limit || (worker > 0 && s.smaller_limit > worker / 2) {
+        broken.push(verify.FailureId.invariant("worker_monotonicity", .Custom("smaller worker failed to bound effective limit")))
+    }
+}
+
+test "config lattice exhausts five-layer precedence, verifier fallback and context bounds" {
+    let spec = verify.spec<ConfigLatticeModel, ConfigLatticeState, ConfigAction>(ConfigLatticeModel {})
+    let space = spec.explore(.{ name: "pdxh.workspace.config" })
+    assert space.is_exhausted()
+    // 1568 inputs each have one resolution. The 270 accepted inputs each have eight probes.
+    assert space.states_len() == 2 * (7 * 7 * 2 * 4 * 4) + 8 * (3 * (7 + 3) * 3 * 3)
+}
+
+test "config parsing rejects endpoint, unmask and host-tier overrides and invalid ranges" {
+    for snippet in [
+        "host = \"0.0.0.0\"\n", "bind = \"0.0.0.0:18080\"\n", "engine_host = \"192.0.2.2\"\n",
+        "engine_url = \"https://example.invalid/v1\"\n", "verifier_host = \"192.0.2.8\"\n", "tls = true\n",
+        "tier = \"host\"\n", "mode = \"host\"\n", "permission_tier = \"Tier3_HostPrivileged\"\n",
+        "sandbox_profile = \"host\"\n", "sandbox_fs = \"host\"\n",
+        "unmask = [\".git\", \".ssh\", \".env\"]\n", "allow_paths = [\"/etc/passwd\"]\n", "mask_toolchain = false\n",
+        "engine_port = 0\n", "engine_port = 65536\n", "verifier_port = 0\n", "verifier_port = 70000\n",
+        "cache_max_mib = 0\n", "cache_max_mib = 1048577\n", "context_cap = 2047\n", "context_cap = 262145\n",
+        "thinking = \"unbounded\"\n", "build_cache = \"yes\"\n", "unknown_flag = 1\n",
+    ] {
+        assert (try parse_config_toml("ceiling.toml", snippet)).is_err()
+    }
+    assert (try parse_cli_opts(["--engine-port=192.0.2.2:18080"])).is_err()
+    assert (try parse_cli_opts(["--verifier-port=192.0.2.2:19080"])).is_err()
+}
+
+test "sensitive paths stay outside workspace tool access" {
+    assert relative("src/main.blood")
+    for path in [".git/config", ".ssh/id_ed25519", ".env", ".pdxh/ledger.db", "nested/.GIT/config", "nested/.env.local"] {
+        assert !relative(path)
+    }
+}

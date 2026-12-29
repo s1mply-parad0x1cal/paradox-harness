@@ -1,0 +1,132 @@
+namespace pdxh
+
+priv layer ScopedTrustEnv(root: str): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "XDG_CONFIG_HOME" { return .Some("$root/config") }
+        if name == "XDG_DATA_HOME" { return .Some("$root/data") }
+        if name == "XDG_DATA_DIRS" { return .Some("$root/system") }
+        if name == "HOME" { return .Some(root.clone()) }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { let _ = name; .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(i: u64) -> Option<str> { let _ = i; .None }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { .None }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { let _ = i; .None }
+    fn hostname() -> str fails { std.sys.IoError } { "localhost" }
+}
+
+priv fn assert_workspace_boundary(base: str, status: str, config: RepoConfigKind, prompt: RepoPromptKind)
+    needs { std.sys.Env, std.os.Libc, std.sys.Random } fails { ConfigError, std.sys.IoError, std.Malformed } {
+    let effective = load_effective_config(base, ConfigLayer {})?
+    assert effective.trust_status == status
+    assert effective.repo_trusted == (status == "trusted")
+    assert effective.config_notice.is_empty() == (status == "none" || status == "trusted")
+    let port = if config == .Absent { 18081u16 } else if config == .First { 18091u16 } else { 18092u16 }
+    assert effective.engine_port == port
+    assert effective.default_model == (if config == .Absent { "xdg-base" } else { "repo-trusted" })
+    assert effective.context_cap == (if config == .Absent { 8192u64 } else { 16384u64 })
+    let prompts = discover_prompts(base, effective.repo_trusted)
+    let found = false
+    for candidate in prompts {
+        if candidate.scope == "workspace" { assert prompt != .Absent && candidate.name == "check" }
+        if candidate.name != "check" { continue }
+        found = true
+        assert candidate.scope == (if prompt == .Absent { "user" } else { "workspace" })
+        assert candidate.body == (repo_prompt_text(prompt) ?? "# User check\n")
+    }
+    assert found
+}
+
+priv fn assert_approval_rejected(base: str, message: str)
+    needs { std.sys.Env, std.os.Libc, std.sys.Random, SandboxSys }
+    fails { std.sys.IoError, std.Malformed } {
+    let rejected = try {
+        let _ = approve_workspace_trust(base)?
+        false
+    } catch {
+        ConfigError { detail } => detail.contains(message),
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "workspace trust gates real config and prompt discovery after approval, byte edits and revoke" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let workspace = "$root/workspace"
+        let xdg_config = "$root/config/pdxh/config.toml"
+        let config = "$workspace/.pdxh/config.toml"
+        let prompt = "$workspace/.pdxh/prompts/check.md"
+        let ledger_path = "$root/data/pdxh/trust.toml"
+        std.sys.Fs.make_dir_all("$root/config/pdxh/prompts")?
+        std.sys.Fs.make_dir_all("$root/data")?
+        std.sys.Fs.make_dir_all("$root/system")?
+        std.sys.Fs.make_dir_all(workspace)?
+        std.sys.Fs.create_dir_mode("$workspace/.pdxh", 448)?
+        std.sys.Fs.create_dir_mode("$workspace/.pdxh/prompts", 448)?
+        std.sys.write_text(xdg_config, "default_model = \"xdg-base\"\nengine_port = 18081\ncontext_cap = 8192\n")?
+        std.sys.write_text("$root/config/pdxh/prompts/check.md", "# User check\n")?
+
+        provide { ScopedTrustEnv(root) } {
+            assert_workspace_boundary(workspace, "none", .Absent, .Absent)?
+            assert_approval_rejected(workspace, "no repo-local config")?
+            assert !std.sys.Fs.exists(ledger_path)?
+
+            std.sys.write_text(config, repo_config_text(.First) ?? "")?
+            std.sys.write_text(prompt, repo_prompt_text(.First) ?? "")?
+            assert_workspace_boundary(workspace, "untrusted", .Absent, .Absent)?
+
+            let approved = approve_workspace_trust(workspace)?
+            assert approved.status == "trusted" && approved.digest == approved.stored_digest && approved.files.len() == 2
+            let trust_ledger = std.sys.Fs.read_text(ledger_path)?
+            assert_workspace_boundary(workspace, "trusted", .First, .First)?
+
+            std.sys.write_text(config, repo_config_text(.Second) ?? "")?
+            let changed_config = inspect_workspace_trust(workspace)?
+            assert changed_config.config_errors.is_empty() && changed_config.digest != approved.digest
+            assert changed_config.stored_digest == approved.digest
+            assert_workspace_boundary(workspace, "changed", .Absent, .Absent)?
+            assert approve_workspace_trust(workspace)?.digest == changed_config.digest
+            assert_workspace_boundary(workspace, "trusted", .Second, .First)?
+            std.sys.write_text(config, repo_config_text(.First) ?? "")?
+            assert_workspace_boundary(workspace, "changed", .Absent, .Absent)?
+            assert approve_workspace_trust(workspace)?.digest == approved.digest
+            assert_workspace_boundary(workspace, "trusted", .First, .First)?
+
+            std.sys.write_text(prompt, repo_prompt_text(.Second) ?? "")?
+            let changed_prompt = inspect_workspace_trust(workspace)?
+            assert changed_prompt.digest != approved.digest && changed_prompt.stored_digest == approved.digest
+            assert_workspace_boundary(workspace, "changed", .Absent, .Absent)?
+            std.sys.write_text(prompt, repo_prompt_text(.First) ?? "")?
+            assert_workspace_boundary(workspace, "trusted", .First, .First)?
+
+            for kind in [RepoConfigKind.Malformed, .Disallowed] {
+                std.sys.write_text(config, repo_config_text(kind) ?? "")?
+                let invalid = inspect_workspace_trust(workspace)?
+                assert invalid.config_errors.len() == 1 && invalid.stored_digest == approved.digest
+                assert_workspace_boundary(workspace, "changed", .Absent, .Absent)?
+                assert_approval_rejected(workspace, "invalid config")?
+                assert std.sys.Fs.read_text(ledger_path)? == trust_ledger
+            }
+
+            std.sys.write_text(config, repo_config_text(.First) ?? "")?
+            assert_workspace_boundary(workspace, "trusted", .First, .First)?
+            assert revoke_workspace_trust(workspace)?
+            assert inspect_workspace_trust(workspace)?.stored_digest.is_empty()
+            assert_workspace_boundary(workspace, "untrusted", .Absent, .Absent)?
+            assert !revoke_workspace_trust(workspace)?
+
+            std.sys.write_text(config, repo_config_text(.Disallowed) ?? "")?
+            assert_workspace_boundary(workspace, "untrusted", .Absent, .Absent)?
+            assert_approval_rejected(workspace, "invalid config")?
+            assert inspect_workspace_trust(workspace)?.stored_digest.is_empty()
+
+            std.sys.write_text(xdg_config, "engine_host = \"192.0.2.2\"\n")?
+            let cli = ConfigLayer { engine_port: .Some(18084) }
+            assert (try load_effective_config_checked(workspace, cli)).is_err()
+        }
+    }
+}

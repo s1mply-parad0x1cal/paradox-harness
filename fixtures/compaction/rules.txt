@@ -1,0 +1,2 @@
+[sub/AGENTS.md]
+Always preserve this rule.

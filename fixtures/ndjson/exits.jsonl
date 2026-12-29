@@ -1,0 +1,10 @@
+{"event":"session_start","session_id":"session","mode":"headless","tier":"Tier0_PureSim","model":"model","port":0,"zone0_blake3":"digest"}
+{"event":"turn_start","turn":1,"estimated_prompt_tokens":12,"budget_limit":1024}
+{"event":"turn_end","turn":1,"assistant_text":"Done\n[redacted]","prompt_tokens":5,"cached_tokens":2,"completion_tokens":1,"ttft_ms":0,"total_ms":0}
+{"event":"run_exit","code":0,"reason":"completed"}
+{"event":"tool_call","turn":1,"call_id":"call","tool":"fs_write","gate":"ask"}
+{"event":"tool_receipt","turn":1,"call_id":"call","tool":"fs_write","exit_code":1,"stamp":"","elapsed_ms":0}
+{"event":"run_exit","code":2,"reason":"permission or approval gate rejected"}
+{"event":"verifier_result","turn":1,"model":"model","port":0,"verdict":"Hold","elapsed_ms":0}
+{"event":"run_exit","code":3,"reason":"verifier returned Hold"}
+{"event":"run_exit","code":4,"reason":"context budget exhausted or max_turns reached"}
