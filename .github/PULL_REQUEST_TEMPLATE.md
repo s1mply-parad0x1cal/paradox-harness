@@ -20,7 +20,7 @@
 - `Verification-Receipt`: *(summary of passing offline local CI gate)*
 - `Signed-off-by`: *(Name `<email>` — Inbound=Outbound MIT + DCO v1.1 attestation)*
 
-## Local Verification Receipts (Blood `0.0.25`, 100% Offline)
+## Local Verification Receipts (Blood `0.0.26`, 100% Offline)
 
 - [ ] `./scripts/check-pins-and-provenance.sh --pins --self-test`
 - [ ] `./scripts/check-pins-and-provenance.sh --provenance --base origin/main --head HEAD`

@@ -212,7 +212,7 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
         ledger.save(r, img)?
         r.status = 100
     } else {
-        if (try std.path.parent(call.path)) is .Ok(parent) { run.fs.files.make_dir_all(parent)? }
+        if (try std.path.parent(call.path)) is .Ok(parent) && !parent.is_empty() { run.fs.files.make_dir_all(parent)? }
         run.fs.files.write(call.path, std.bytes.of_str(after))?
     }
     "stamp: ${stamp(after)}\n$delta"
@@ -330,7 +330,7 @@ pub fn execute_ev(mut run: Run, call: Call) -> gate.ToolReceipt
         errdefer { if !run.dry { let _ = (try ledger.abandon(r)).is_ok() } }
         let img = ledger.staged(r)?
         if run.dry {
-            if (try std.path.parent(call.path)) is .Ok(parent) { run.fs.files.make_dir_all(parent)? }
+            if (try std.path.parent(call.path)) is .Ok(parent) && !parent.is_empty() { run.fs.files.make_dir_all(parent)? }
             run.fs.files.write(call.path, img.expected)?
             for i in 0..run.fs.changed.len() {
                 if run.fs.changed[i].target == r.target {

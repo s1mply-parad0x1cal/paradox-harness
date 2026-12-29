@@ -1,11 +1,11 @@
-# Write Blood `0.0.25`, Not Rust (`pdxh` Cheatsheet)
+# Write Blood `0.0.26`, Not Rust (`pdxh` Cheatsheet)
 
 High-density delta guide for agents editing `.blood` sources in `paradox-harness`. Consult
 `.toolchain/share/skill/SKILL.md` or `blood guide <topic>` before guessing unfamiliar syntax.
 
 ## Syntax & Ownership Delta Table
 
-| Concept | Write in Blood `0.0.25` | Never Write (Rust/Legacy Trap) |
+| Concept | Write in Blood `0.0.26` | Never Write (Rust/Legacy Trap) |
 | --- | --- | --- |
 | Local bindings | `let n = 0u64` then `n += 1` | `let mut n = 0` (`let mut` rejected) |
 | Closures | `xs.filter { x => x.ok }`, `sql.tx_write({ mut tx => ... })?` | `\|x\| x.ok`, `\|mut tx: sql.Tx\| -> ()` |

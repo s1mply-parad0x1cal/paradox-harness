@@ -70,7 +70,7 @@ priv fn tick(mut p: Panel, mut host: terminal.Host, fd: i32, writing: bool, dela
 
 priv struct Screen { panel: Panel, host: terminal.Host, thinking: str = "default" }
 
-priv fn open_screen(initial: Panel) -> std.sync.Mutex<Screen> needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn open_screen(initial: Panel) -> std.sync.Mutex<Screen> needs { std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, probes: false, kitty: false })
     std.sync.Mutex.new(Screen { panel: initial.clone(), host: move host })
 }
@@ -81,7 +81,7 @@ priv fn shutdown(move screen: std.sync.Mutex<Screen>) needs { terminal.HostSys, 
 }
 
 pub layer Dashboard(initial: Panel): Console needs {
-    std.sys.Stdio, std.sys.Clock, std.os.Libc, terminal.HostSys, std.os.ExitCleanup, SandboxSys
+    std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, terminal.HostSys, std.os.ExitCleanup, SandboxSys
 } {
     let screen: std.sync.Mutex<Screen> = open_screen(initial)
     defer shutdown(move screen)

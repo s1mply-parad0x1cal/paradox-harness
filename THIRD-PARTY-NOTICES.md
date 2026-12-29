@@ -10,9 +10,9 @@ packages listed below.
 
 ## Blood Compiler, Standard Library & First-Party Packages — MIT License
 
-`pdxh` is compiled with [Blood `v0.0.25`](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
+`pdxh` is compiled with [Blood `v0.0.26`](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
 and incorporates code from Blood's `std` library and first-party `pkg/` modules (`ansi`,
-`bsqlite`, `diff`, `fuzzy`, `html`, `http`, `regex`, `schedule`, `sql`, `sql.sqlite`, `terminal`, `tls`,
+`bsqlite`, `diff`, `fuzzy`, `git.config`, `html`, `http`, `regex`, `schedule`, `sql`, `sql.sqlite`, `terminal`, `tls`,
 `tls.io`, `toml`, `tui`, `ui.doc`, `ui.tokens`, `walk`, `yaml`; plus test-only `pty`, `verify`, `vt`).
 
 - Copyright (c) 2026 Anomaly

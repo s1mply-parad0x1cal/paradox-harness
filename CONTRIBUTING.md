@@ -1,7 +1,7 @@
 # Contributing to `paradox-harness` (`pdxh`)
 
 `paradox-harness` (`pdxh`) enforces strict kernel-sandbox, pinned-VFS, transactional SQLite WAL, and
-offline verification boundaries in [Blood `0.0.25`](https://github.com/anomalyco/blood/releases/tag/v0.0.25).
+offline verification boundaries in [Blood `0.0.26`](https://github.com/anomalyco/blood/releases/tag/v0.0.26).
 Every contribution follows our **Hybrid AI-Only Contribution Policy** and automated provenance gates.
 
 ---
@@ -44,7 +44,7 @@ invariants, diff inspection, and local CI execution. Every non-merge commit **mu
 trailers (enforced in CI by `scripts/check-pins-and-provenance.sh --provenance`):
 
 ```text
-Agent-Harness: pdxh/0.9.4
+Agent-Harness: pdxh/0.9.5
 Agent-Model: <exact-model-id>
 Human-Spec-Author: Jane Doe <jane@example.com>
 Verification-Receipt: ci_local.sh PASS (native/docker, 0 lint, libc+libm)
@@ -67,7 +67,7 @@ Any PR or commit range modifying production `src/**/*.blood` (excluding `*_tests
 in a commit message (reserved for `///` contract docstrings or non-behavioral signature cleanups).
 
 ### E. Tier-1 External Spec-Issue Intake (No Unsolicited External Code PRs)
-To preserve deterministic provenance, sandbox invariants, and Blood `0.0.25` store hygiene,
+To preserve deterministic provenance, sandbox invariants, and Blood `0.0.26` store hygiene,
 **unsolicited external code pull requests are never merged directly** and are automatically closed
 by [`.github/workflows/external-pr-gate.yml`](.github/workflows/external-pr-gate.yml) without
 executing untrusted code.
@@ -83,7 +83,7 @@ External contributors participate through **Tier-1 Spec-Issue Intake**:
 ## 4. Toolchain, Architecture Rules & Local CI Verification
 
 Do not duplicate ad-hoc build steps or skip binary rebuilds before native subprocess tests:
-- **Operational Invariants & Blood `0.0.25` Idioms:** Follow [AGENTS.md](AGENTS.md),
+- **Operational Invariants & Blood `0.0.26` Idioms:** Follow [AGENTS.md](AGENTS.md),
   [src/ffi/AGENTS.md](src/ffi/AGENTS.md), and [docs/blood-cheatsheet.md](docs/blood-cheatsheet.md).
 - **Single-Command Local CI Gate (Required Before Push/PR):**
   ```sh

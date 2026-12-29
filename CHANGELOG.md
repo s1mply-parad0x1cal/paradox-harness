@@ -2,6 +2,28 @@
 
 All notable changes to `paradox-harness` (`pdxh`) are documented in this file.
 
+## [v0.9.5] — 2026-12-28 (Blood 0.0.26, Pre-v1.0.0 Ergonomics & Local CI Parity)
+
+### Changed
+- Upgraded the pinned compiler and all 23 first-party Blood packages (adding `git.config`) to
+  **Blood `0.0.26`** (`#9278c48e`, `CACHE_FORMAT` 43), updating pinned SHA-256 digests in
+  `scripts/bootstrap-toolchain.sh`, `scripts/check-pins-and-provenance.sh`, CI/release workflows,
+  tests, visuals, and documentation.
+- Added `std.sys.Env` to `open_screen` and `Dashboard` in `src/ui/console.blood` for Blood `0.0.26`
+  `terminal.Host.open_options` capability requirements.
+- Shipped pre-v1.0.0 performance, tool-call, context, and governance upgrades: scoped `code_search`,
+  self-healing `fs_edit`, structured `scrub()`, compaction hysteresis, parent-`DirFd` sandbox walks,
+  Ubuntu 24.04 Docker local CI parity (`scripts/ci_local.sh`), AI-first docs split (`docs/`), and
+  Hybrid AI-only provenance gates (`scripts/check-pins-and-provenance.sh`).
+
+### Fixed
+- Guarded empty `std.path.parent()` results before calling `MemFs.make_dir_all()` in
+  `src/tools/execute.blood` for Blood `0.0.26` root-path strictness.
+- Restored `PRAGMA integrity_check` in `src/tools/doctor.blood` (`bsqlite` implements
+  `integrity_check`, not `quick_check`).
+
+---
+
 ## [v0.9.4] — 2026-12-27 (Blood 0.0.25)
 
 ### Changed

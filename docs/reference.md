@@ -56,7 +56,7 @@ full-screen TUI. No inference request is sent until you submit a prompt.
 | `--cache-max-mib` | `1..1048576` | Pre-launch `.pdxh/build-cache/` quota in MiB |
 | `--think` | `off` \| `on` \| `auto` \| `default` \| `verifier` | Model reasoning policy (`auto` normalizes to `default`) |
 | `--context-cap` | `2048..262144` | Session context window cap (smaller worker limit always wins) |
-| `-V`, `--version` | *(top-level)* | Print `pdxh <version> (Blood 0.0.25)` and exit `0` |
+| `-V`, `--version` | *(top-level)* | Print `pdxh <version> (Blood 0.0.26)` and exit `0` |
 | `-h`, `--help` | *(top-level)* | Print CLI usage summary and exit `0` |
 
 ### Execution Mode Matrix

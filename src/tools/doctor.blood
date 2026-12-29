@@ -50,14 +50,14 @@ priv fn probe_ledger_and_cache(opts: DoctorOptions, mut checks: Vec<DoctorCheck>
     } else if !opts.has_db {
         checks.push(DoctorCheck { id: "ledger.sqlite", status: "PASS", detail: "ledger.db not yet created" })
     } else {
-        let integrity: Option<str> = try sql.scalar<str>("PRAGMA quick_check", [])
+        let integrity: Option<str> = try sql.scalar<str>("PRAGMA integrity_check", [])
         let journal: Option<str> = try sql.scalar<str>("PRAGMA journal_mode", [])
         let pending: Option<i64> = try {
             if sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='mutation_intents'", [])? == 0 { 0i64 }
             else { sql.scalar<i64>("SELECT count(*) FROM mutation_intents WHERE state='PENDING'", [])? }
         }
         if integrity != .Some("ok") {
-            checks.push(DoctorCheck { id: "ledger.sqlite", status: "FAIL", detail: "SQLite quick_check failed on .pdxh/ledger.db", hint: "preserve .pdxh/ledger.db* and restore from a verified backup" })
+            checks.push(DoctorCheck { id: "ledger.sqlite", status: "FAIL", detail: "SQLite integrity_check failed on .pdxh/ledger.db", hint: "preserve .pdxh/ledger.db* and restore from a verified backup" })
         } else if (pending ?? 0) > 0 {
             let count = pending ?? 0
             checks.push(DoctorCheck { id: "ledger.sqlite", status: "WARN", detail: "SQLite ${journal ?? "db"} healthy · $count PENDING mutation intent(s)", hint: "open workspace in pdxh to reconcile pending WAL intent" })

@@ -1,7 +1,7 @@
 # `paradox-harness` (`pdxh`)
 
 `pdxh` is a local-first, kernel-sandboxed coding agent harness written in
-[Blood `0.0.25`](https://github.com/anomalyco/blood/releases/tag/v0.0.25) for `paradox-engine` and
+[Blood `0.0.26`](https://github.com/anomalyco/blood/releases/tag/v0.0.26) for `paradox-engine` and
 OpenAI-compatible `127.0.0.1` streaming inference servers (`llama-server`, `llama-swap`, `vLLM`,
 `SGLang`, `Ollama`).
 
@@ -24,7 +24,7 @@ never touches shell rc files, and runs `pdxh doctor`:
 
 ```sh
 ./scripts/install.sh                                       # Install or upgrade latest release
-./scripts/install.sh --version v0.9.4 --prefix ~/.local/bin
+./scripts/install.sh --version v0.9.5 --prefix ~/.local/bin
 ./scripts/install.sh --from-dist ./dist                    # Offline install from local tarball
 ./scripts/install.sh --uninstall
 ```
@@ -41,7 +41,7 @@ Installs `/usr/bin/pdxh`, `/usr/share/pdxh/templates/...`, `/usr/share/doc/pdxh/
 cd packaging/arch && makepkg -si
 ```
 
-### Source Build (Pinned Blood `0.0.25`)
+### Source Build (Pinned Blood `0.0.26`)
 
 Requires Linux x86-64 (`kernel >= 5.9`), `clang`, `lld`, `readelf`, `curl`, `tar`, `sha256sum`, and `git`:
 
@@ -54,7 +54,7 @@ BLOOD_CPU=generic blood build -o ./pdxh
 ```
 
 To build a verified release tarball (`dist/pdxh-<version>-linux-x86_64.tar.gz` + `SHA256SUMS.txt`),
-run `./scripts/package-release.sh --version v0.9.4`.
+run `./scripts/package-release.sh --version v0.9.5`.
 
 > **Ubuntu 24.04+ / Hardened Debian:** If `pdxh doctor` reports `EPERM`/`EACCES` on `sandbox.userns`
 > (`kernel.apparmor_restrict_unprivileged_userns=1`), grant `userns,` via a local AppArmor profile
