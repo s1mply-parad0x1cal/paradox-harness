@@ -1,5 +1,18 @@
 namespace pdxh
 
+priv fn golden_stream_result(tape: str) -> str needs { engine.Monitor } fails { engine.Error } {
+    try {
+        let _ = engine.replay(tape)?
+        "success"
+    } catch {
+        engine.Error.Invalid => "invalid",
+        engine.Error.Incomplete => "incomplete",
+        engine.Error.Limit => "limit",
+        std.json.Bad { .. } => "malformed JSON",
+        _ => ?
+    }
+}
+
 test "golden malformed SSE fixtures use real framing and parsing" {
     provide { std.sys.Host, engine.Silent } {
         let good = std.sys.Fs.read_text("fixtures/malformed_sse/complete.sse")?
@@ -7,9 +20,13 @@ test "golden malformed SSE fixtures use real framing and parsing" {
         let truncated = std.sys.Fs.read_text("fixtures/malformed_sse/truncated.sse")?
         let response = engine.replay(good)?
         assert response.done && response.answer == "visible" && response.thinking_text == "hidden"
-        let bad_result: Option<engine.Response> = try engine.replay(bad)
-        let truncated_result: Option<engine.Response> = try engine.replay(truncated)
-        assert bad_result.is_none() && truncated_result.is_none()
+        assert golden_stream_result(bad)? == "malformed JSON"
+        assert golden_stream_result(truncated)? == "incomplete"
+        let dir = "fixtures/malformed_sse"
+        assert golden_stream_result(std.sys.Fs.read_text("$dir/unclosed_think.sse")?)? == "incomplete"
+        assert golden_stream_result(std.sys.Fs.read_text("$dir/length_cutoff.sse")?)? == "incomplete"
+        assert golden_stream_result(std.sys.Fs.read_text("$dir/mismatched_call_id.sse")?)? == "invalid"
+        assert golden_stream_result(std.sys.Fs.read_text("$dir/oversized_tool_index.sse")?)? == "limit"
         for i in 0..good.len() {
             let partial: Option<engine.Response> = try engine.replay(good[0..i])
             assert partial.is_none()
@@ -23,10 +40,12 @@ test "golden compaction retains rules stamp and complete tool pairs" {
         provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
             ledger.init()?
             let run = fixture_run()
+            let frozen = zone0_hash(run.context)
             let tag = stamp("original")
             add_exchange(mut run, "fs_read", "file", "stamp: $tag\nlong file body to omit", 0)?
             add_exchange(mut run, "fs_read", "rules", rules, 0)?
             reduce_fixture(mut run)?
+            assert zone0_hash(run.context) == frozen
             let after = projected(run.context)
             assert valid_projection(run.context) && after.len() == 8
             assert after[1] == run.context.messages[1] && tool_id(after[2]) == "file"

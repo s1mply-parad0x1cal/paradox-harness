@@ -1,0 +1,36 @@
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-0"}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call-1"}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":2,"id":"call-2"}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":3,"id":"call-3"}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":4,"id":"call-4"}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":5,"id":"call-5"}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":6,"id":"call-6"}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":7,"id":"call-7"}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":8,"id":"call-8"}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":9,"id":"call-9"}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":10,"id":"call-10"}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":11,"id":"call-11"}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":12,"id":"call-12"}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":13,"id":"call-13"}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":14,"id":"call-14"}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":15,"id":"call-15"}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":16,"id":"call-16"}]}}]}
+
+data: [DONE]
+

@@ -1,1 +1,4 @@
 * text=auto eol=lf
+
+# Each complete SSE frame ends with a blank line, including the last frame.
+fixtures/malformed_sse/*.sse whitespace=-blank-at-eof

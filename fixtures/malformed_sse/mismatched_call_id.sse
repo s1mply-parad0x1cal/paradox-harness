@@ -1,0 +1,6 @@
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"one"}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"two"}]}}]}
+
+data: [DONE]
+
