@@ -1,0 +1,66 @@
+namespace pdxh
+
+// Host-selected absolute paths may reside on a different filesystem. Pin
+// each directory without following links before accessing the final name.
+priv fn attest_host_parent(parts: Vec<str>) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.sys.IoError } {
+    let dir = root_dir("/")?
+    for i in 0..parts.len() - 1 {
+        let next = try { dir.open_dir_at_nofollow(parts[i])? } catch {
+            std.os.Errno { code } => {
+                std.os.DirFd.close_quiet(move dir)
+                fail std.sys.io_of(code, parts[i])
+            },
+        }
+        std.os.DirFd.close_quiet(move dir)
+        dir = move next
+    }
+    move dir
+}
+
+priv fn read_attest_input(path: str) -> str
+    needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { AttestError } {
+    try {
+        let absolute = path.starts_with("/")
+        let name = if absolute { path[1..path.len()].clone() } else { path.clone() }
+        let parts = components(name)?
+        let dir = if absolute { attest_host_parent(parts)? } else { root_dir(".")? }
+        defer std.os.DirFd.close_quiet(move dir)
+        let fd = pinned_open(dir, if absolute { parts[parts.len()-1].clone() } else { name.clone() }, .Read, 0)?
+        defer std.os.close_quiet(move fd)
+        let text = std.text.from_utf8(read_fd(fd, path, 4194304)?)?
+        if text.trim().is_empty() { fail std.sys.io(.Invalid, path) }
+        move text
+    } catch {
+        _ => fail AttestError { detail: "expected a nonempty regular UTF-8 input of at most 4 MiB" },
+    }
+}
+
+priv fn publish_attestation(path: str, body: str)
+    needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { AttestError } {
+    try {
+        if path.starts_with("/") {
+            let host = path[1..path.len()].clone()
+            if !relative(host) { fail Problem.Outside }
+            let parts = components(host)?
+            let dir = attest_host_parent(parts)?
+            defer std.os.DirFd.close_quiet(move dir)
+            let leaf = parts[parts.len()-1].clone()
+            require_durable(publish_from_stage(dir, dir, [leaf], dir, std.bytes.of_str(body), .None, .None)?)?
+            let fresh = attest_host_parent(parts)?
+            defer std.os.DirFd.close_quiet(move fresh)
+            if leaf_stat(dir, ".")?.file_id() != leaf_stat(fresh, ".")?.file_id() { fail Problem.Conflict }
+        } else {
+            if !valid_export_target(path) { fail Problem.Outside }
+            if path.starts_with(".pdxh/exports/") { ensure_export_dirs()? }
+            let root = root_dir(".")?
+            defer std.os.DirFd.close_quiet(move root)
+            let parts = components(path)?
+            let dir = descend(root, parts, parts.len()-1)?
+            defer std.os.DirFd.close_quiet(move dir)
+            require_durable(publish(root, dir, parts, std.bytes.of_str(body), .None, .None)?)?
+        }
+    } catch {
+        _ => fail AttestError { detail: "cannot publish --out safely (check parent, permissions and existing file)" },
+    }
+}

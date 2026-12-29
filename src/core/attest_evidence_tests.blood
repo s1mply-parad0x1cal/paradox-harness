@@ -1,0 +1,293 @@
+namespace pdxh
+
+priv fn example_range() -> AttestRange {
+    AttestRange {
+        base: "1234567890123456789012345678901234567890", head: "WORKTREE",
+        files: [AttestedFile { path: "file", initial_mode: "100644", final_mode: "100644",
+            initial_blake3: receipt_digest("before"), final_blake3: receipt_digest("after"), intent_count: 0 }],
+    }
+}
+
+priv fn start_event(id: str, zone: str) -> str {
+    "{\"event\":\"session_start\",\"session_id\":\"$id\",\"zone0_blake3\":\"$zone\",\"model\":\"hidden\"}\n"
+}
+
+priv fn assert_unattested(filter: Option<str>, events: str) needs { sql.Db } fails { sql.Error } {
+    try {
+        let _ = seal_attestation(example_range(), filter, events)?
+        assert false
+    } catch {
+        AttestError { .. } => return,
+        _ => ?
+    }
+}
+
+priv fn check_receipt(id: str, turn: i64, call: str, tool: str, output: str) needs { sql.Db } fails { sql.Error } {
+    ledger.record(gate.ToolReceipt { session: id.clone(), turn, call_id: call.clone(), tool: tool.clone(),
+        target: "hidden", status: gate.STATUS_COMMITTED, output: output.clone() })?
+}
+
+test "attest evidence rejects early operator sibling bogus Pass and unrelated NDJSON receipts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges } {
+        ledger.init()?
+        ledger.begin("session1", 1)?
+        ledger.begin("session2", 1)?
+        check_receipt("session1", 1, "early", "shell_exec", "exit: 0\n")?
+        std.sys.write_text("file", "before")?
+        stage_and_commit_wal("session1", 1, "edit", "fs_edit", "file", true, "before", "after")?
+        check_receipt("session2", 1, "sibling", "shell_exec", "exit: 0\n")?
+        check_receipt("session1", 1, "operator", "operator_shell", "exit: 0\n")?
+        check_receipt("session1", 1, "fake", "verifier", "Passable\n")?
+        check_receipt("session1", 1, "bad", "shell_exec", "exit: 1\n")?
+        let events = start_event("session1", receipt_digest("original"))
+        assert_unattested(.None, events)?
+        check_receipt("session1", 1, "hidden", "verifier", "Pass\n[verifier: hidden]\n")?
+        assert_unattested(.Some("session"), events)?
+        assert_unattested(.Some("session2"), events)?
+        assert_unattested(.None, "")?
+        assert_unattested(.None, start_event("session2", receipt_digest("original")))?
+        assert_unattested(.None, "$events$events")?
+        assert_unattested(.None, "$events{")?
+        let manifest = seal_attestation(example_range(), .None, "${events}{\"event\":\"run_exit\",\"code\":0}")?
+        assert manifest.zone0_blake3 == receipt_digest("original")
+        assert manifest.receipts.len() == 1 && manifest.receipts[0].tool == "verifier"
+        assert !std.json.encode(manifest).contains("hidden")
+        let _ = sql.exec("UPDATE tool_receipts SET status=1 WHERE call_id='hidden'", [])?
+        assert_unattested(.None, events)?
+    }
+}
+
+test "attest evidence verifies mutation status receipt and actual WAL and undo bytes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges } {
+        ledger.init()?
+        ledger.begin("test", 1)?
+        std.sys.write_text("file", "before")?
+        stage_and_commit_wal("test", 1, "edit", "fs_edit", "file", true, "before", "after")?
+        check_receipt("test", 1, "check", "shell_exec", "exit: 0\n")?
+        let events = start_event("test", receipt_digest("zone"))
+        let valid = seal_attestation(example_range(), .None, events)?
+        let original = std.json.encode(valid)
+        assert valid.events_blake3 == receipt_digest(events)
+        assert (try verify_attestation_json(original.replace(valid.events_blake3, receipt_digest("different")))).is_err()
+        assert std.json.encode(seal_attestation(example_range(), .None, events)?) == original
+        assert (try verify_attestation_json(original.replace("\"schema\":", "\"schema\":\"other\",\"schema\":"))).is_err()
+        assert (try verify_attestation_json(" $original")).is_err()
+        valid.receipts[0].session = "unknown"
+        valid.attestation_blake3 = compute_attestation_digest(valid)
+        assert (try verify_attestation_json(std.json.encode(valid))).is_err()
+        valid.receipts[0].session = "test"
+        valid.files[0].final_mode = "100755"
+        valid.attestation_blake3 = compute_attestation_digest(valid)
+        assert (try verify_attestation_json(std.json.encode(valid))).is_err()
+    }
+}
+
+test "attest evidence validates a real rewind child and rejects surviving parent edits beyond cutoff" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
+        ledger.init()?
+        std.sys.write_text("file", "before")?
+        let run = Run { session: "parent", turn: 1, fs: overlay(), context: freeze() }
+        let model = Model { id: "fixture", port: 8111 }
+        run.prompts.push(0)
+        run.context.messages.push(message("user", "edit one"))
+        ledger.checkpoint(run, model, true)?
+        assert execute(mut run, Call.fs_write("a", "file", "after"))?.status == gate.STATUS_COMMITTED
+        run.turn = 2
+        run.prompts.push(run.context.messages.len())
+        run.context.messages.push(message("user", "edit twice"))
+        ledger.checkpoint(run, model, true)?
+        assert execute(mut run, Call.fs_write("b", "file", "wrong"))?.status == gate.STATUS_COMMITTED
+        assert execute(mut run, Call.fs_write("c", "file", "worse"))?.status == gate.STATUS_COMMITTED
+        ledger.checkpoint(run, model, false)?
+        check_receipt("parent", 2, "stale", "shell_exec", "exit: 0\n")?
+        let child = rewind_session(mut run, model, 1, "retry")?
+        assert std.sys.Fs.read_text("file")? == "after"
+        assert_unattested(.Some(child.clone()), "")?
+        check_receipt(child, 1, "inherited", "shell_exec", "exit: 0\n")?
+        assert_unattested(.Some(child.clone()), "")?
+        let saved = ledger.verified(child)?
+        let resumed = Run { session: child.clone(), turn: 2, fs: overlay(), context: saved.context.clone(),
+            parent_session: "parent", fork_turn: 1, prompts: saved.prompts.clone() }
+        resumed.prompts.push(resumed.context.messages.len())
+        resumed.context.messages.push(message("user", "check"))
+        ledger.checkpoint(resumed, model, true)?
+        check_receipt(child, 2, "fresh", "shell_exec", "exit: 0\n")?
+        assert_unattested(.Some("parent"), "")?
+        let m = seal_attestation(example_range(), .Some(child.clone()), "")?
+        assert m.events_blake3.is_empty() && !std.json.encode(m).contains("events_blake3")
+        assert m.sessions.len() == 2 && m.files[0].intent_count == 5 && m.receipts[0].session == child
+        assert_unattested(.Some(child.clone()), start_event("parent", receipt_digest("tampered")))?
+        let _ = sql.exec("UPDATE mutation_intents SET preimage_blob=x'00' WHERE undo=1", [])?
+        assert_unattested(.Some(child.clone()), "")?
+        let _ = sql.exec("UPDATE mutation_intents SET preimage_blob=(SELECT expected FROM undo_blobs u WHERE u.call_id=mutation_intents.call_id) WHERE undo=1", [])?
+        let _ = sql.exec("UPDATE chat_sessions SET fork_turn=2 WHERE session=?", [sql.text(child)])?
+        assert_unattested(.Some(child.clone()), "")?
+        let _ = sql.exec("UPDATE chat_sessions SET fork_turn=1 WHERE session=?", [sql.text(child)])?
+        assert seal_attestation(example_range(), .Some(child.clone()), "")?.files[0].intent_count == 5
+        let evidence = WalEvidence { edits: [SessionEdits { session: "parent", first: 1, last: 2, surviving: 2 }] }
+        let invalid: Option<(Vec<AttestedSession>, i64)> = try attest_sessions(evidence, child, true, "")
+        assert invalid.is_none()
+    }
+}
+
+test "attest evidence fails closed on damaged mutation receipts or intents" {
+    let statements: Vec<str> = [
+        "UPDATE tool_receipts SET status=101 WHERE call_id='edit'",
+        "UPDATE tool_receipts SET status=100 WHERE call_id='edit'",
+        "UPDATE tool_receipts SET tool='fs_read' WHERE call_id='edit'",
+        "UPDATE tool_receipts SET target='other' WHERE call_id='edit'",
+        "UPDATE tool_receipts SET output='stamp: invalid' WHERE call_id='edit'",
+        "UPDATE mutation_intents SET preimage_blob=x'00'",
+        "UPDATE undo_blobs SET original=x'00'",
+        "UPDATE undo_blobs SET expected=x'00'",
+        "UPDATE undo_blobs SET existed=0",
+        "DELETE FROM undo_blobs",
+        "UPDATE mutation_intents SET undo=1",
+        "UPDATE mutation_intents SET state='ABORTED'",
+        "UPDATE mutation_intents SET state='PENDING'",
+    ]
+    for statement in statements {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges } {
+            ledger.init()?
+            ledger.begin("test", 1)?
+            std.sys.write_text("file", "before")?
+            stage_and_commit_wal("test", 1, "edit", "fs_edit", "file", true, "before", "after")?
+            check_receipt("test", 1, "check", "shell_exec", "exit: 0\n")?
+            let events = start_event("test", receipt_digest("zone"))
+            let _ = sql.exec(statement, [])?
+            assert_unattested(.None, events)?
+        }
+    }
+}
+
+test "attest evidence checks exact Git modes and paths even for WORKTREE manifests" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs, sql.sqlite.Memory } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let _ = attest_test_git(root, ["init", "-q"])?
+        let _ = attest_test_git(root, ["config", "user.name", "Fixture"])?
+        let _ = attest_test_git(root, ["config", "user.email", "fixture@example.invalid"])?
+        std.sys.write_text("$root/file", "before")?
+        let _ = attest_test_git(root, ["add", "file"])?
+        let _ = attest_test_git(root, ["commit", "-qm", "base"])?
+        let base = attest_test_git(root, ["rev-parse", "HEAD"])?
+        let options = AttestOptions { binary: std.sys.Fs.resolve("pdxh")?, workspace: root.clone(),
+            base_revision: base.clone(), head_revision: .None, session_filter: .None }
+        let manifest = provide { WorkspaceFs(root), WorkspaceChanges(root) } {
+            std.sys.Fs.create_dir_mode(".pdxh", 448)?
+            std.sys.Fs.create_dir_mode(".pdxh/stage", 448)?
+            ledger.init()?
+            ledger.begin("fixture", 1)?
+            stage_and_commit_wal("fixture", 1, "edit", "fs_edit", "file", true, "before", "after")?
+            check_receipt("fixture", 1, "test", "shell_exec", "exit: 0\n")?
+            options.events = start_event("fixture", receipt_digest("zone"))
+            build_attestation(options)?
+        }
+        options.head_revision = .Some("HEAD")
+        let _ = attest_test_git(root, ["commit", "-qam", "edit"])?
+        verify_attestation_git(manifest, options)?
+        let _ = attest_test_git(root, ["update-index", "--chmod=+x", "file"])?
+        let _ = attest_test_git(root, ["commit", "-qm", "mode"])?
+        assert (try verify_attestation_git(manifest, options)).is_err()
+        let _ = attest_test_git(root, ["update-index", "--chmod=-x", "file"])?
+        std.sys.write_text("$root/extra", "extra")?
+        let _ = attest_test_git(root, ["add", "extra"])?
+        let _ = attest_test_git(root, ["commit", "-qm", "extra"])?
+        assert (try verify_attestation_git(manifest, options)).is_err()
+    }
+}
+
+test "attest evidence pairs an undo of a file created before the Git base" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges } {
+        ledger.init()?
+        ledger.begin("test", 1)?
+        stage_and_commit_wal("test", 1, "create", "fs_write", "file", false, "", "before")?
+        undo_turn("test", 1)?
+        ledger.begin("test", 2)?
+        check_receipt("test", 2, "check", "shell_exec", "exit: 0\n")?
+        let range = example_range()
+        range.files[0].final_mode = "absent"
+        range.files[0].final_blake3 = "absent"
+        let events = start_event("test", receipt_digest("zone"))
+        assert seal_attestation(range, .None, events)?.files[0].intent_count == 1
+        let _ = sql.exec("DELETE FROM mutation_intents WHERE undo=0", [])?
+        let rejected: Option<AttestationManifest> = try seal_attestation(range, .None, events)
+        assert rejected.is_none()
+    }
+}
+
+test "attest evidence rejects checks before undo on the same path or a reverted temporary path" {
+    for path in ["file", "temporary"] {
+        for turn in [2i64, 3i64] {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges } {
+                ledger.init()?
+                ledger.begin("test", 1)?
+                std.sys.write_text("file", "before")?
+                stage_and_commit_wal("test", 1, "edit", "fs_edit", "file", true, "before", "after")?
+                ledger.begin("test", 2)?
+                let initial = if path == "file" { "after" } else { "" }
+                stage_and_commit_wal("test", 2, "write", "fs_write", path, path == "file", initial, "bad")?
+                if turn == 3 { ledger.begin("test", 3)? }
+                check_receipt("test", turn, "stale", "shell_exec", "exit: 0\n")?
+                undo_turn("test", 2)?
+                let events = start_event("test", receipt_digest("zone"))
+                assert_unattested(.None, events)?
+                check_receipt("test", turn, "fresh", "shell_exec", "exit: 0\n")?
+                let m = seal_attestation(example_range(), .None, events)?
+                assert m.receipts.len() == 1 && m.receipts[0].call_id == receipt_digest("fresh")
+            }
+        }
+    }
+}
+
+test "attest evidence requires fresh stamps after additive migration and rolls back checks during pending changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges } {
+        ledger.init()?
+        ledger.begin("test", 1)?
+        std.sys.write_text("file", "before")?
+        stage_and_commit_wal("test", 1, "edit", "fs_edit", "file", true, "before", "after")?
+        check_receipt("test", 1, "old", "verifier", "Pass")?
+        let _ = sql.exec("DROP TABLE verification_stamps", [])?
+        let events = start_event("test", receipt_digest("zone"))
+        assert_unattested(.None, events)?
+        ledger.init()?
+        assert_unattested(.None, events)?
+        assert ledger.used("test", 1, "old")?
+        ledger.record(gate.ToolReceipt { session: "test", turn: 1, call_id: "new", tool: "harness_ctl",
+            target: "verify_subagent task", status: gate.STATUS_COMMITTED, output: "Pass\n[redacted]\n[ctx: 1/2]" })?
+        assert seal_attestation(example_range(), .None, events)?.receipts.len() == 1
+        assert !pass_receipt("Pass\n[redacted]\n[redacted]")
+        let images = ledger.committed("test", 1)?
+        ledger.journal("test", 1, images[0], true)?
+        assert (try check_receipt("test", 1, "pending", "verifier", "Pass")).is_err()
+        assert !ledger.used("test", 1, "pending")?
+        assert_unattested(.None, events)?
+    }
+}
+
+test "attest evidence validates staged creation and editing only after publication and a fresh check" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
+        ledger.init()?
+        ledger.begin("dry", 1)?
+        let run = Run { session: "dry", turn: 1, dry: true, fs: overlay(), context: freeze() }
+        assert execute(mut run, Call.fs_write("a", "file", "draft"))?.status == gate.STATUS_STAGED
+        assert execute(mut run, Call.fs_edit("b", "file", stamp("draft"), "draft", "after"))?.status == gate.STATUS_STAGED
+        check_receipt("dry", 1, "early", "verifier", "Pass")?
+        flush(mut run)?
+        let range = example_range()
+        range.files[0].initial_mode = "absent"
+        range.files[0].initial_blake3 = "absent"
+        let events = start_event("dry", receipt_digest("zone"))
+        let stale: Option<AttestationManifest> = try seal_attestation(range, .None, events)
+        assert stale.is_none()
+        let command = "123456789"
+        for _ in 0..10 { command = "$command$command" }
+        ledger.record(gate.ToolReceipt { session: "dry", turn: 1, call_id: "fresh", tool: "shell_exec",
+            target: command, status: gate.STATUS_COMMITTED, output: "exit: 0\n" })?
+        assert seal_attestation(range, .None, events)?.receipts.len() == 1
+        let _ = sql.exec("UPDATE tool_receipts SET status=100 WHERE call_id='a'", [])?
+        let broken: Option<AttestationManifest> = try seal_attestation(range, .None, events)
+        assert broken.is_none()
+    }
+}

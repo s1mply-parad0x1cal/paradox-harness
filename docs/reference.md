@@ -31,6 +31,8 @@ full-screen TUI. No inference request is sent until you submit a prompt.
 ./pdxh trust [status|inspect|approve|revoke]     # Inspect, BLAKE3-approve, or revoke repo config/prompts
 ./pdxh sessions                                  # List saved sessions, fork lineage, tokens & titles
 ./pdxh export [SESSION] --format md|jsonl|json [--out PATH]  # Atomic 0600 session export
+./pdxh attest-pr --base REV [--head REV] [--session ID] [--events NDJSON] [--out PATH]
+./pdxh attest-pr --verify MANIFEST.json [--base REV --head REV]
 ./pdxh /undo SESSION_ID [TURN]                   # Verify committed bytes & roll back a turn from CLI
 ./pdxh cache [status|clean]                      # Inspect or clean .pdxh/build-cache/ under lock
 ./pdxh doctor [--json] [--require-engine]        # Run local kernel, sandbox, ledger & endpoint checks
@@ -87,6 +89,46 @@ Headless and `--json` runs enforce deterministic process exit codes:
 - `3`: Verifier returned `Hold`
 - `4`: Context budget exhausted or `--max-turns` reached before completion
 - `5`: Engine transport / HTTP / stream error
+
+### Offline change attestation
+
+Run `attest-pr` from the root of a standalone Git checkout with its own `.git/` directory.
+Sandboxed Git cannot follow a linked worktree's pointer to an external repository. Close the
+workspace session first. Generation takes the workspace lock and reads a private in-memory
+snapshot of the ledger and WAL (128 MiB combined). It never migrates or repairs the source
+database. Neither generation nor verification calls a model.
+
+- `--base REV` compares the base commit with current files, including non-ignored untracked
+  files. `--head REV` compares two commits instead. Every changed path must have a continuous
+  committed edit history matching both endpoints, including any undo or rewind reversals.
+  Pending edits, unexpected bytes, symlinks, mode changes and unsupported paths fail closed.
+  Limits include 4,096 paths, 1 MiB per file and 4 MiB per Git response.
+- `--session ID` accepts an exact ID or unique prefix and restricts evidence to that session
+  and its verified ancestors. Otherwise the latest contributing session supplies the check.
+  Provide `--events FILE` with matching NDJSON `session_start` records when a session lacks a
+  saved chat checkpoint. The historical Zone 0 digest must agree with any saved checkpoint.
+- The selected session needs a successful `shell_exec` or passing verifier receipt recorded
+  after the last committed workspace mutation, including reversals and dry-run publication.
+  This build adds `verification_stamps` during normal ledger initialization. Older receipts
+  lack the sequence information needed to establish freshness. Run a fresh check before
+  attesting. Reviewers still need to assess whether the check covers the change.
+- By default JSON goes to stdout and the `Attestation-Digest` trailer to stderr. With
+  `--out`, a new mode-0600 file receives the JSON and stdout carries the trailer. Existing
+  files are never replaced. Use a new name under `.pdxh/exports/` to keep evidence private.
+  Manifest and event inputs are limited to 4 MiB each.
+
+`--verify FILE` checks canonical `pdxh.attest.v1` JSON, field consistency and the BLAKE3
+digest over the payload without its digest field. Add both `--base` and `--head` to compare
+the paths, modes and blob contents with Git. A `WORKTREE` manifest binds the proposed change
+without a circular dependency on its future commit ID. A commit-based manifest also pins the
+head ID. Verification needs no ledger. It checks integrity, while authorship and the provenance
+of the underlying ledger still rely on the trusted operator. The provenance script checks
+the DCO sign-off. Verify commit signatures separately.
+
+The manifest exposes session IDs, file paths, versions, commit IDs, turn numbers and check
+types. File contents, call IDs, targets, scrubbed summaries and any supplied event stream
+are represented by digests. Inspect the manifest before sharing it and keep the ledger
+and raw NDJSON private. See [the contribution procedure](../CONTRIBUTING.md#self-hosted-commits).
 
 ### Unix Socket Approval Protocol (`.pdxh/approve.sock`)
 
@@ -235,6 +277,8 @@ in under 50 ms:
   `pidfd_open`, `close_range`, `flock`, `F_SETLEASE` (optional; falls back to `statx` + BLAKE3
   comparison), unprivileged user namespaces (`CLONE_NEWUSER`), OverlayFS `userxattr` (optional;
   falls back to sealed `memfd` copies), and BPF `seccomp`.
+- Hosts with submounts under `/usr` also need recursive read-only `mount_setattr` support
+  (Linux 5.12 or a backport). The sandbox fails closed if it cannot lock those mounts.
 - **Ubuntu 24.04+ / Debian AppArmor Note:** Ubuntu 24.04 restricts unprivileged user namespaces by
   default (`kernel.apparmor_restrict_unprivileged_userns=1`), causing `sandbox.userns` in
   `pdxh doctor` to report `EPERM`/`EACCES`. Either install a local AppArmor profile granting

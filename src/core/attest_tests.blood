@@ -1,0 +1,262 @@
+namespace pdxh
+
+priv fn attest_test_git(dir: str, args: Vec<str>) -> str
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"])
+    cmd.args = args.clone()
+    cmd.timeout_ns = 15000000000
+    let out = std.sys.run_bytes(cmd, 65536)?
+    if out.status != .Code(0) { fail std.sys.io(.Invalid, "git test fixture") }
+    (std.text.from_utf8_slice(out.stdout) ?? "").trim().clone()
+}
+
+priv fn stage_and_commit_wal(session: str, turn: i64, call_id: str, tool: str, path: str, existed: bool, before: str, after: str)
+    needs { Changes, sql.Db, std.sys.Fs } fails { sql.Error, Problem, std.sys.IoError } {
+    let r = gate.ToolReceipt {
+        session: session.clone(), turn, call_id: call_id.clone(), tool: tool.clone(),
+        target: path.clone(), status: 100, output: "stamp: ${stamp(after)}\n",
+    }
+    ledger.record(r)?
+    let img = ledger.Image {
+        call_id: call_id.clone(), path: path.clone(), existed,
+        original: std.bytes.of_str(before), expected: std.bytes.of_str(after),
+    }
+    ledger.save(r, img)?
+    commit_image(session, turn, img, false)?
+}
+
+test "pdxh attest-pr attests multi-turn WAL chain scrubs receipts exports 0600 manifest and verifies offline" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let _ = attest_test_git(root, ["init", "-q"])?
+        let _ = attest_test_git(root, ["config", "user.name", "Tester"])?
+        let _ = attest_test_git(root, ["config", "user.email", "tester@example.invalid"])?
+        std.sys.write_text("$root/.gitignore", ".pdxh/\n")?
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/src/lib.blood", "namespace demo\npub fn answer() -> i32 { 1 }\n")?
+        let _ = attest_test_git(root, ["add", ".gitignore", "src/lib.blood"])?
+        let _ = attest_test_git(root, ["commit", "-q", "-m", "initial base"])?
+        let base_sha = attest_test_git(root, ["rev-parse", "HEAD"])?
+
+        std.sys.Fs.create_dir_mode("$root/.pdxh", 448)?
+        std.sys.Fs.create_dir_mode("$root/.pdxh/stage", 448)?
+        provide { WorkspaceFs(root), WorkspaceChanges(root), sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
+            let lock = lock_workspace()?
+            defer std.sys.Fs.close_quiet(move lock)
+            open_ledger()?
+            let target = Model { id: "local-coder", port: 18080 }
+            let run = Run { session: "s_attest_1", turn: 1, title: "implement v1", fs: overlay(), context: freeze() }
+            run.prompts.push(0)
+            run.context.messages.push(message("user", "update answer and add tests"))
+            ledger.checkpoint(run, target, true)?
+            stage_and_commit_wal("s_attest_1", 1, "c1", "fs_edit", "src/lib.blood", true,
+                "namespace demo\npub fn answer() -> i32 { 1 }\n",
+                "namespace demo\npub fn answer() -> i32 { 2 }\n")?
+            ledger.checkpoint(run, target, false)?
+
+            run.turn = 2
+            run.prompts.push(run.context.messages.len())
+            run.context.messages.push(message("user", "set final answer to 42 and add unit test"))
+            ledger.checkpoint(run, target, true)?
+            stage_and_commit_wal("s_attest_1", 2, "c2", "fs_edit", "src/lib.blood", true,
+                "namespace demo\npub fn answer() -> i32 { 2 }\n",
+                "namespace demo\npub fn answer() -> i32 { 42 }\n")?
+            stage_and_commit_wal("s_attest_1", 2, "c3", "fs_write", "src/lib_tests.blood", false,
+                "", "namespace demo\ntest \"answer\" { assert answer() == 42 }\n")?
+            // Failing closed check: before any status-0 verification receipt exists, build_attestation MUST fail!
+            let missing_rcpt = try build_attestation(AttestOptions {
+                binary: bin.clone(), workspace: root.clone(),
+                base_revision: base_sha.clone(), head_revision: .None, session_filter: .None,
+            })
+            assert missing_rcpt.is_err()
+
+            // Record a status-0 shell_exec receipt carrying ANSI escape + secret token to verify scrubbing.
+            ledger.record(gate.ToolReceipt {
+                session: "s_attest_1", turn: 2, call_id: "sh1", tool: "shell_exec",
+                target: "\x1b[32mblood test --engine native\x1b[0m",
+                status: 0, output: "exit: 0\nAPI_KEY=sk-abcdefghijklmnopqrstuvwxyz123456\nall passed\n",
+            })?
+            ledger.checkpoint(run, target, false)?
+        }
+
+        // 1. CLI attest-pr against WORKTREE (--head omitted) writing atomic 0600 file inside .pdxh/exports/.
+        let out_rel = ".pdxh/exports/pr-worktree.json"
+        let original = std.sys.Fs.read("$root/.pdxh/ledger.db")?
+        std.sys.write_text("$root/.pdxh/stage/publish-held.tmp", "untouched")?
+        let gen_cmd = std.sys.command(bin)
+        gen_cmd.cwd = root.clone()
+        gen_cmd.args = ["attest-pr", "--base", base_sha.clone(), "--session", "s_attest", "--out", out_rel.clone()]
+        let gen_out = std.sys.run_bytes(gen_cmd, 16384)?
+        assert std.text.from_utf8_slice(gen_out.stderr)? == ""
+        assert gen_out.status == .Code(0)
+        assert std.sys.Fs.read("$root/.pdxh/ledger.db")? == original
+        assert std.sys.Fs.read_text("$root/.pdxh/stage/publish-held.tmp")? == "untouched"
+        let gen_stdout = std.text.from_utf8_slice(gen_out.stdout)?.trim()
+        assert gen_stdout.starts_with("Attestation-Digest: b3-") && gen_stdout.len() == 87
+
+        let manifest_path = "$root/$out_rel"
+        assert (std.sys.Fs.lstat(manifest_path)?.mode & 63) == 0
+        let manifest_text = std.sys.Fs.read_text(manifest_path)?
+        assert !manifest_text.contains("\x1b") && !manifest_text.contains("sk-abcdefghijklm")
+        let decoded = verify_attestation_json(manifest_text)?
+        assert decoded.schema == "pdxh.attest.v1" && decoded.base_commit == base_sha && decoded.head_commit == "WORKTREE"
+        assert decoded.files.len() == 2
+        assert decoded.files[0].path == "src/lib.blood" && decoded.files[0].intent_count == 2
+        assert decoded.files[1].path == "src/lib_tests.blood" && decoded.files[1].initial_blake3 == "absent" && decoded.files[1].intent_count == 1
+        assert decoded.receipts.len() == 1 && decoded.receipts[0].target.starts_with("b3-")
+
+        // Re-running with existing --out path MUST fail closed (RENAME_NOREPLACE / no overwrite).
+        let dup_cmd = std.sys.command(bin)
+        dup_cmd.cwd = root.clone()
+        dup_cmd.args = ["attest-pr", "--base", base_sha.clone(), "--out", out_rel.clone()]
+        assert std.sys.run_bytes(dup_cmd, 8192)?.status == .Code(1)
+
+        // Leading-dash revision injection MUST fail closed.
+        let dash_cmd = std.sys.command(bin)
+        dash_cmd.cwd = root.clone()
+        dash_cmd.args = ["attest-pr", "--base=--upload-pack=/bin/false"]
+        assert std.sys.run_bytes(dash_cmd, 8192)?.status == .Code(1)
+
+        // 2. Offline verification (`pdxh attest-pr --verify`) from outside workspace without .pdxh/ledger.db!
+        let ext_dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move ext_dir)?
+        let ver_cmd = std.sys.command(bin)
+        ver_cmd.cwd = ext_dir.path()
+        ver_cmd.args = ["attest-pr", "--verify", manifest_path.clone()]
+        let ver_out = std.sys.run_bytes(ver_cmd, 8192)?
+        assert ver_out.status == .Code(0)
+        assert std.text.from_utf8_slice(ver_out.stdout)?.trim() == gen_stdout
+
+        // 3. Commit the attested changes and verify `--head HEAD` resolves exact commit SHA and external `--out /abs/...`.
+        let _ = attest_test_git(root, ["add", "src/lib.blood", "src/lib_tests.blood"])?
+        let _ = attest_test_git(root, ["commit", "-q", "-m", "feat: answer 42"])?
+        let head_sha = attest_test_git(root, ["rev-parse", "HEAD"])?
+        let ext_manifest = "${ext_dir.path()}/committed-attest.json"
+        let head_cmd = std.sys.command(bin)
+        head_cmd.cwd = root.clone()
+        head_cmd.args = ["attest-pr", "--base", base_sha.clone(), "--head", "HEAD", "--out", ext_manifest.clone()]
+        let head_out = std.sys.run_bytes(head_cmd, 8192)?
+        assert head_out.status == .Code(0)
+        assert (std.sys.Fs.lstat(ext_manifest)?.mode & 63) == 0
+        let head_decoded = verify_attestation_json(std.sys.Fs.read_text(ext_manifest)?)?
+        assert head_decoded.head_commit == head_sha
+        check_manifest_commit(root, base_sha, manifest_path, decoded.attestation_blake3)?
+    }
+}
+
+test "pdxh attest-pr fails closed on out-of-band manual edits reconciles /undo reversals and rejects tampered manifests" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let _ = attest_test_git(root, ["init", "-q"])?
+        let _ = attest_test_git(root, ["config", "user.name", "Tester"])?
+        let _ = attest_test_git(root, ["config", "user.email", "tester@example.invalid"])?
+        std.sys.write_text("$root/.gitignore", ".pdxh/\n")?
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/src/core.blood", "namespace demo\npub fn v() -> i32 { 10 }\n")?
+        let _ = attest_test_git(root, ["add", ".gitignore", "src/core.blood"])?
+        let _ = attest_test_git(root, ["commit", "-q", "-m", "base"])?
+        let base_sha = attest_test_git(root, ["rev-parse", "HEAD"])?
+
+        std.sys.Fs.create_dir_mode("$root/.pdxh", 448)?
+        std.sys.Fs.create_dir_mode("$root/.pdxh/stage", 448)?
+        provide { WorkspaceFs(root), WorkspaceChanges(root), sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
+            let lock = lock_workspace()?
+            defer std.sys.Fs.close_quiet(move lock)
+            open_ledger()?
+            ledger.begin("s_u", 1)?
+            stage_and_commit_wal("s_u", 1, "e1", "fs_edit", "src/core.blood", true,
+                "namespace demo\npub fn v() -> i32 { 10 }\n",
+                "namespace demo\npub fn v() -> i32 { 20 }\n")?
+            ledger.record(gate.ToolReceipt {
+                session: "s_u", turn: 1, call_id: "v1", tool: "verifier",
+                target: "local-verifier:18081", status: 0, output: "Pass\n",
+            })?
+
+            // Turn 2 makes a bad edit to src/core.blood and creates src/temp.blood, then /undo reverses Turn 2!
+            ledger.begin("s_u", 2)?
+            stage_and_commit_wal("s_u", 2, "e2", "fs_edit", "src/core.blood", true,
+                "namespace demo\npub fn v() -> i32 { 20 }\n",
+                "namespace demo\npub fn v() -> i32 { 999 }\n")?
+            stage_and_commit_wal("s_u", 2, "w_tmp", "fs_write", "src/temp.blood", false,
+                "", "namespace demo\npub fn bad() {}\n")?
+            undo_turn("s_u", 2)?
+            assert !std.sys.Fs.exists("src/temp.blood")?
+            ledger.begin("s_u", 3)?
+            ledger.record(gate.ToolReceipt {
+                session: "s_u", turn: 3, call_id: "sh3", tool: "shell_exec",
+                target: "blood check", status: 0, output: "exit: 0\nok\n",
+            })?
+        }
+
+        // 1. After /undo reversal of Turn 2, src/core.blood reconciles cleanly across 3 COMMITTED intents (10->20->999->20)!
+        let z0 = zone0_hash(freeze())
+        std.sys.write_text("$root/.pdxh/run.ndjson", """
+{"event":"session_start","session_id":"s_u","zone0_blake3":"$z0"}
+{"event":"run_exit","code":0}
+""")?
+        let ok_cmd = std.sys.command(bin)
+        ok_cmd.cwd = root.clone()
+        ok_cmd.args = ["attest-pr", "--base", base_sha.clone(), "--events", ".pdxh/run.ndjson"]
+        let ok_out = std.sys.run_bytes(ok_cmd, 16384)?
+        if ok_out.status != .Code(0) { assert std.text.from_utf8_slice(ok_out.stderr)? == "" }
+        assert ok_out.status == .Code(0)
+        let raw_json = std.text.from_utf8_slice(ok_out.stdout)?
+        let reconciled = verify_attestation_json(raw_json)?
+        assert reconciled.files.len() == 1
+        assert reconciled.files[0].path == "src/core.blood" && reconciled.files[0].intent_count == 3
+
+        let impossible = reconciled.clone()
+        impossible.receipts[0].tool = "verifier"
+        impossible.attestation_blake3 = compute_attestation_digest(impossible)
+        assert (try verify_attestation_json(std.json.encode(impossible))).is_err()
+
+        // 2. Out-of-band manual edit on tracked file bypassing WAL -> exit 1 naming src/core.blood!
+        std.sys.write_text("$root/src/core.blood", "namespace demo\npub fn v() -> i32 { 777 }\n")?
+        let drift_cmd = std.sys.command(bin)
+        drift_cmd.cwd = root.clone()
+        drift_cmd.args = ["attest-pr", "--base", base_sha.clone(), "--events", ".pdxh/run.ndjson"]
+        let drift_out = std.sys.run_bytes(drift_cmd, 8192)?
+        assert drift_out.status == .Code(1)
+        assert std.text.from_utf8_slice(drift_out.stderr)?.contains("src/core.blood")
+
+        // Restore src/core.blood, then add an out-of-band untracked file src/rogue.blood -> exit 1 naming src/rogue.blood!
+        std.sys.write_text("$root/src/core.blood", "namespace demo\npub fn v() -> i32 { 20 }\n")?
+        std.sys.write_text("$root/src/rogue.blood", "namespace demo\npub fn backdoor() {}\n")?
+        let rogue_cmd = std.sys.command(bin)
+        rogue_cmd.cwd = root.clone()
+        rogue_cmd.args = ["attest-pr", "--base", base_sha, "--events", ".pdxh/run.ndjson"]
+        let rogue_out = std.sys.run_bytes(rogue_cmd, 8192)?
+        assert rogue_out.status == .Code(1)
+        assert std.text.from_utf8_slice(rogue_out.stderr)?.contains("src/rogue.blood")
+
+        // 3. Tampered and empty-receipt manifest JSON files MUST fail `--verify` (exit 1)!
+        let tampered_path = "$root/tampered.json"
+        std.sys.write_text(tampered_path, raw_json.replace("\"intent_count\":3", "\"intent_count\":1"))?
+        let t_cmd = std.sys.command(bin)
+        t_cmd.cwd = root.clone()
+        t_cmd.args = ["attest-pr", "--verify", tampered_path]
+        assert std.sys.run_bytes(t_cmd, 8192)?.status == .Code(1)
+
+        let empty_rcpt = AttestationManifest {
+            schema: "pdxh.attest.v1", pdxh_version: reconciled.pdxh_version.clone(),
+            base_commit: reconciled.base_commit.clone(), head_commit: "WORKTREE",
+            zone0_blake3: reconciled.zone0_blake3.clone(), sessions: reconciled.sessions.clone(),
+            files: reconciled.files.clone(), receipts: [], attestation_blake3: "",
+        }
+        empty_rcpt.attestation_blake3 = compute_attestation_digest(empty_rcpt)
+        let empty_path = "$root/empty-rcpt.json"
+        std.sys.write_text(empty_path, std.json.encode(empty_rcpt))?
+        let e_cmd = std.sys.command(bin)
+        e_cmd.cwd = root.clone()
+        e_cmd.args = ["attest-pr", "--verify", empty_path]
+        assert std.sys.run_bytes(e_cmd, 8192)?.status == .Code(1)
+    }
+}

@@ -1,0 +1,131 @@
+namespace pdxh
+
+priv struct ParsedAttestCli {
+    verify_path: str = "",
+    base_revision: str = "",
+    head_revision: Option<str> = .None,
+    session_filter: Option<str> = .None,
+    events_path: str = "",
+    out_path: str = "",
+}
+
+priv fn attest_cli_usage() -> str {
+    """
+Usage:
+  pdxh attest-pr --base <REV> [--head <REV>] [--session <ID>] [--events <NDJSON>] [--out <PATH>]
+  pdxh attest-pr --verify <MANIFEST.json> [--base <REV> --head <REV>]
+"""
+}
+
+priv fn parse_attest_cli(args: Vec<str>) -> ParsedAttestCli fails { AttestError } {
+    let parsed = ParsedAttestCli {}
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        let sep = arg.find_from("=", 0) ?? arg.len()
+        let flag = arg[0..sep]
+        let value = if sep < arg.len() { arg[sep+1..arg.len()].clone() } else {
+            if i >= args.len() { fail AttestError { detail: attest_cli_usage() } }
+            i += 1
+            args[i-1].clone()
+        }
+        if flag == "--out" || flag == "--verify" || flag == "--events" {
+            let start = 0u64
+            while start+2 <= value.len() && value.byte(start) == 46 && value.byte(start+1) == 47 { start += 2 }
+            if start > 0 {
+                value = value[start..value.len()].clone()
+                if value.starts_with("/") { fail AttestError { detail: "invalid attest-pr path" } }
+            }
+        }
+        if value.trim().is_empty() || value.starts_with("-") || value.contains("\0") || terminal.has_term_hazard(value) {
+            fail AttestError { detail: "invalid attest-pr option value" }
+        }
+        if flag == "--verify" && parsed.verify_path.is_empty() { parsed.verify_path = move value }
+        else if flag == "--base" && parsed.base_revision.is_empty() { parsed.base_revision = move value }
+        else if flag == "--head" && parsed.head_revision.is_none() { parsed.head_revision = .Some(move value) }
+        else if flag == "--session" && parsed.session_filter.is_none() { parsed.session_filter = .Some(move value) }
+        else if flag == "--events" && parsed.events_path.is_empty() { parsed.events_path = move value }
+        else if flag == "--out" && parsed.out_path.is_empty() { parsed.out_path = move value }
+        else { fail AttestError { detail: "unknown or repeated attest-pr option" } }
+    }
+    if !parsed.verify_path.is_empty() {
+        if parsed.base_revision.is_empty() != parsed.head_revision.is_none() || parsed.session_filter.is_some() ||
+            !parsed.events_path.is_empty() || !parsed.out_path.is_empty() {
+            fail AttestError { detail: "--verify accepts only a paired --base and --head" }
+        }
+    } else if parsed.base_revision.is_empty() { fail AttestError { detail: attest_cli_usage() } }
+    move parsed
+}
+
+// The SQLite layer opens a writer even for read-only queries. Snapshot the
+// database and its WAL under the workspace lock, leaving both untouched.
+priv fn attest_snapshot(options: AttestOptions) -> AttestationManifest
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, LinuxFs }
+    fails { std.sys.IoError, sql.Error, AttestError } {
+    let db = ".pdxh/ledger.db"
+    if std.sys.Fs.exists("$db-journal")? { fail AttestError { detail: "ledger requires recovery" } }
+    let fd = std.sys.Fs.open(db, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let data = read_fd(fd, db, 134217728)?
+    let wal = if std.sys.Fs.exists("$db-wal")? {
+        let log = std.sys.Fs.open("$db-wal", .Read)?
+        defer std.sys.Fs.close_quiet(move log)
+        read_fd(log, "$db-wal", 134217728 - data.len())?
+    } else { [] }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("ledger.db", data)?
+        if !wal.is_empty() { std.sys.Fs.write("ledger.db-wal", wal)? }
+        provide { sql.sqlite.Open("ledger.db", .{}), sql.ReadOnly } {
+            provide { std.sys.SystemFs, WorkspaceFs(".") } { build_attestation(options)? }
+        }
+    }
+}
+
+priv fn attest_command(parsed: ParsedAttestCli) -> i32
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, LinuxFs }
+    fails { AttestError, sql.Error, std.sys.IoError } {
+    let options = AttestOptions {
+        binary: "/proc/self/exe", workspace: ".",
+        base_revision: parsed.base_revision.clone(), head_revision: parsed.head_revision.clone(),
+        session_filter: parsed.session_filter.clone(),
+        events: if parsed.events_path.is_empty() { "" } else { read_attest_input(parsed.events_path)? },
+    }
+    if !parsed.verify_path.is_empty() {
+        let manifest = verify_attestation_json(read_attest_input(parsed.verify_path)?)?
+        if options.head_revision.is_some() { verify_attestation_git(manifest, options)? }
+        return write_stdout_line("Attestation-Digest: ${manifest.attestation_blake3}\n")
+    }
+    provide { WorkspaceFs(".") } {
+        let db = ".pdxh/ledger.db"
+        if !std.sys.Fs.exists(db)? { fail AttestError { detail: "missing workspace ledger" } }
+        let lock = std.sys.Fs.open(".pdxh/workspace.lock", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move lock)
+        if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() {
+            fail AttestError { detail: "workspace lock unavailable" }
+        }
+        let manifest = attest_snapshot(options)?
+        let body = "${std.json.encode(manifest)}\n"
+        if body.len() > 4194304 { fail AttestError { detail: "manifest exceeds 4 MiB" } }
+        let trailer = "Attestation-Digest: ${manifest.attestation_blake3}"
+        if parsed.out_path.is_empty() {
+            std.sys.Stdio.eprintln(trailer)
+            write_stdout_line(body)
+        } else {
+            publish_attestation(parsed.out_path, body)?
+            write_stdout_line("$trailer\n")
+        }
+    }
+}
+
+priv fn run_attest_cli(arguments: Vec<str>) -> i32
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, LinuxFs } {
+    if arguments.len() == 2 && (arguments[1] == "--help" || arguments[1] == "-h") {
+        return write_stdout_line(attest_cli_usage())
+    }
+    try { attest_command(parse_attest_cli(arguments)?)? } catch {
+        AttestError { detail } => { std.sys.Stdio.eprintln("error: ${terminal.sanitize(detail)}"); 1i32 },
+        sql.Error.Busy | sql.Error.Timeout => { std.sys.Stdio.eprintln("error: workspace ledger busy"); 1i32 },
+        _ => { std.sys.Stdio.eprintln("error: cannot read workspace ledger or lock safely"); 1i32 },
+    }
+}

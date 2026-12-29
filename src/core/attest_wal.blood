@@ -1,0 +1,169 @@
+namespace pdxh
+
+@derive(sql.Row)
+priv struct MutationProof {
+    receipt: i64, status: i64, tool: str, stamp_line: str, existed: i64,
+    original: Vec<u8>, expected: Vec<u8>, preimage_blob: Vec<u8>,
+}
+
+priv struct SessionEdits {
+    session: str, first: i64, last: i64, surviving: i64 = 0,
+}
+
+priv struct WalEvidence {
+    edits: Vec<SessionEdits> = [], last_seq: i64 = 0, last_session: str = "", last_receipt: i64 = 0,
+}
+
+priv fn add_edit(mut evidence: WalEvidence, item: ledger.Intent, receipt: i64, undone: bool) fails { AttestError } {
+    evidence.last_receipt = std.num.max(evidence.last_receipt, receipt)
+    if item.seq > evidence.last_seq {
+        evidence.last_seq = item.seq
+        evidence.last_session = item.session.clone()
+    }
+    let index = for i in 0..evidence.edits.len() {
+        if evidence.edits[i].session == item.session { break i }
+    } else { evidence.edits.len() }
+    if index == evidence.edits.len() {
+        if index >= 256 { fail AttestError { detail: "excessive WAL sessions" } }
+        evidence.edits.push(SessionEdits { session: item.session.clone(), first: item.turn, last: item.turn })
+    }
+    evidence.edits[index].first = std.num.min(evidence.edits[index].first, item.turn)
+    evidence.edits[index].last = std.num.max(evidence.edits[index].last, item.turn)
+    if !undone {
+        evidence.edits[index].surviving = std.num.max(evidence.edits[index].surviving, item.turn)
+    }
+}
+
+@derive(sql.Row)
+priv struct StagedCreation {
+    status: i64, stamp_line: str, existed: i64, original_size: i64, expected: Vec<u8>,
+}
+
+// A dry-run edit supersedes the staged write and inherits its absent disk image.
+// Check the previous write and its undo image before accepting this special case.
+priv fn staged_creation(item: ledger.Intent, receipt: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_opt<StagedCreation>("""
+SELECT r.status,substr(r.output,1,35) AS stamp_line,u.existed,length(u.original) AS original_size,u.expected
+FROM tool_receipts r JOIN undo_blobs u ON u.session=r.session AND u.turn=r.turn AND u.call_id=r.call_id AND u.path=r.target
+WHERE r.session=? AND r.turn<=? AND r.target=? AND r.rowid<? AND r.tool='fs_write'
+ AND length(u.expected)<=1048576 ORDER BY r.rowid DESC LIMIT 1
+""", [sql.text(item.session), sql.int(item.turn), sql.text(item.target_path), sql.int(receipt)])?
+    let .Some(prior) = move row else { return false }
+    let digest = ledger.digest(prior.expected)
+    prior.status == gate.STATUS_ABANDONED && prior.existed == 0 && prior.original_size == 0 &&
+        prior.stamp_line == "stamp: b3-${digest[0..24]}\n"
+}
+
+// Load byte images one mutation at a time. An inner join here cannot hide a broken
+// link because the sequence list comes directly from mutation_intents.
+priv fn mutation_proof(item: ledger.Intent) -> MutationProof needs { sql.Db } fails { AttestError, sql.Error } {
+    let row = sql.query_opt<MutationProof>("""
+SELECT r.rowid AS receipt, r.status, r.tool, substr(r.output,1,35) AS stamp_line,
+       u.existed, u.original, u.expected, m.preimage_blob
+FROM mutation_intents m
+JOIN tool_receipts r ON r.session=m.session AND r.turn=m.turn AND r.call_id=m.call_id AND r.target=m.target_path
+JOIN undo_blobs u ON u.session=m.session AND u.turn=m.turn AND u.call_id=m.call_id AND u.path=m.target_path
+JOIN turns t ON t.session=m.session AND t.turn=m.turn
+JOIN sessions s ON s.session=m.session
+WHERE m.seq=? AND m.state='COMMITTED' AND m.undo IN (0,1) AND r.tool IN ('fs_edit','fs_write')
+ AND u.existed IN (0,1) AND length(u.original)<=1048576 AND length(u.expected)<=1048576
+ AND length(m.preimage_blob)<=1048576 AND r.status IN (0,101)
+""", [sql.int(item.seq)])?
+    let path = item.target_path
+    let .Some(r) = move row else {
+        fail AttestError { detail: "missing or invalid mutation receipt or undo image for '$path'" }
+    }
+    let claims = sql.scalar<i64>("SELECT count(*) FROM mutation_intents WHERE session=? AND turn=? AND call_id=? AND state='COMMITTED'",
+        [sql.text(item.session), sql.int(item.turn), sql.text(item.call_id)])?
+    if claims != (if r.status == gate.STATUS_UNDONE { 2i64 } else { 1i64 }) { fail AttestError { detail: "duplicate or missing WAL receipt for '$path'" } }
+    let initial = if r.existed == 1 { ledger.digest(r.original) } else { "absent" }
+    let edited = ledger.digest(r.expected)
+    let stamp_line = "stamp: b3-${edited[0..24]}\n"
+    if item.turn <= 0 || item.seq <= 0 || r.receipt <= 0 || !valid_id(item.session) || !valid_id(item.call_id) ||
+        (r.existed == 0 && (!r.original.is_empty() || (r.tool == "fs_edit" && !staged_creation(item, r.receipt)?))) ||
+        r.stamp_line != stamp_line ||
+        item.expected_blake3 != (if item.undo { edited } else { initial }) ||
+        item.new_blake3 != (if item.undo { initial } else { edited }) ||
+        (item.undo && (r.status != gate.STATUS_UNDONE || r.preimage_blob != r.expected)) ||
+        (!item.undo && r.preimage_blob != r.original) {
+        fail AttestError { detail: "inconsistent WAL bytes or mutation receipt for '$path'" }
+    }
+    move r
+}
+
+// Walk the complete suffix backwards from Git. Undo rows reuse their original
+// receipt, so the reverse traversal must pair them in LIFO order before returning.
+priv fn check_wal_file(file: AttestedFile, mut evidence: WalEvidence) -> u64
+    needs { sql.Db } fails { AttestError, sql.Error } {
+    let path = file.path
+    let rows = sql.query_as<ledger.Intent>("""
+SELECT seq,session,turn,call_id,target_path,expected_blake3,new_blake3,undo FROM mutation_intents
+WHERE target_path=? AND state='COMMITTED' ORDER BY seq DESC LIMIT 4097
+""", [sql.text(path)])?
+    let next = file.final_blake3.clone()
+    let reversals: Vec<i64> = []
+    let count = 0u64
+    let anchor = 0u64
+    for item in rows {
+        if count == 4096 { break }
+        if format_b3_or_absent(item.new_blake3) != next {
+            fail AttestError { detail: "unattested file change '$path' differs from WAL post-image at sequence ${item.seq}" }
+        }
+        let proof = mutation_proof(item)?
+        if item.undo {
+            reversals.push(proof.receipt)
+        } else if proof.status == gate.STATUS_UNDONE {
+            if reversals.try_pop() != .Some(proof.receipt) {
+                fail AttestError { detail: "unpaired status-101 WAL edit for '$path'" }
+            }
+        } else if !reversals.is_empty() {
+            fail AttestError { detail: "invalid undo order for '$path'" }
+        }
+        add_edit(mut evidence, item, proof.receipt, proof.status == gate.STATUS_UNDONE)?
+        next = format_b3_or_absent(item.expected_blake3)
+        count += 1
+        // The original edit may predate the base commit. Check its proof too,
+        // but count only the suffix from the base to the final image.
+        if anchor == 0 && next == file.initial_blake3 { anchor = count }
+        if anchor != 0 && reversals.is_empty() { return anchor }
+    }
+    fail AttestError { detail: "unattested file change '$path' lacks a complete COMMITTED WAL chain from the base blob" }
+}
+
+priv fn seal_attestation(range: AttestRange, filter: Option<str>, events: str) -> AttestationManifest
+    needs { sql.Db } fails { AttestError, sql.Error } {
+    let tables = sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('sessions','turns','tool_receipts','mutation_intents','undo_blobs')", [])?
+    if tables != 5 { fail AttestError { detail: "workspace ledger is missing required WAL tables" } }
+    if sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='verification_stamps'", [])? != 1 {
+        fail AttestError { detail: "ledger lacks verification stamps, run a fresh check with this pdxh version" }
+    }
+    if ledger.unresolved()?.is_some() { fail AttestError { detail: "unresolved PENDING WAL mutation_intent in ledger" } }
+    let evidence = WalEvidence {}
+    let files = range.files.clone()
+    for file in mut files {
+        file.intent_count = check_wal_file(file, mut evidence)?
+    }
+    let selected = if filter is .Some(key) { resolve_attest_session(key)? } else { evidence.last_session.clone() }
+    let (sessions, fork) = attest_sessions(evidence, selected, filter.is_some(), events)?
+    let receipts = attest_checks(evidence, selected, fork)?
+    let manifest = AttestationManifest {
+        schema: "pdxh.attest.v1", pdxh_version: VERSION, base_commit: range.base.clone(), head_commit: range.head.clone(),
+        events_blake3: if events.is_empty() { "" } else { receipt_digest(events) },
+        zone0_blake3: compute_top_zone0(sessions), sessions, files, receipts, attestation_blake3: "",
+    }
+    manifest.attestation_blake3 = compute_attestation_digest(manifest)
+    verify_attestation_json(std.json.encode(manifest))?
+}
+
+/// Reads Git and the locked workspace ledger without initializing, migrating or resolving any intents.
+pub fn build_attestation(options: AttestOptions) -> AttestationManifest
+    needs { sql.Db, std.sys.Fs, std.sys.Process } fails { AttestError } {
+    try {
+        let range = attest_range(options, .None)?
+        seal_attestation(range, options.session_filter, options.events)?
+    } catch {
+        AttestError { detail } => fail AttestError { detail },
+        sql.Error.Busy | sql.Error.Timeout => fail AttestError { detail: "workspace ledger is busy" },
+        _ => fail AttestError { detail: "workspace database read failure during attestation" },
+    }
+}

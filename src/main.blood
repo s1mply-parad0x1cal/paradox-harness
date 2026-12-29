@@ -18,6 +18,7 @@ priv fn run_cli(raw_args: Vec<str>) -> i32
         let h = cli_usage()
         return write_stdout_line(if h.ends_with("\n") { h } else { "$h\n" })
     }
+    if !raw_args.is_empty() && raw_args[0] == "attest-pr" { return run_attest_cli(raw_args) }
     let want_json = for a in raw_args { if a == "--json" { break true } } else { false }
     let parsed_res = try parse_cli_opts(raw_args)
     let .Ok(opts) = parsed_res else {

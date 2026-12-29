@@ -1,0 +1,215 @@
+namespace pdxh
+
+/// Session identity and frozen Zone-0 prefix digest bound into a `pdxh.attest.v1` manifest.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AttestedSession {
+    pub session: str,
+    pub zone0_blake3: str,
+}
+
+/// Per-file `COMMITTED` WAL edit chain summary reconciling multi-turn edits, `/undo`, and `/rewind` against base and final bytes.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AttestedFile {
+    pub path: str,
+    pub initial_blake3: str,
+    pub final_blake3: str,
+    pub initial_mode: str,
+    pub final_mode: str,
+    pub intent_count: u64,
+}
+
+/// Scrubbed, ANSI-free status-`0` verification receipt summary bound into a `pdxh.attest.v1` manifest.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AttestedReceipt {
+    pub session: str,
+    pub turn: i64,
+    pub call_id: str,
+    pub tool: str,
+    pub target: str,
+    pub summary_blake3: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AttestationPayload {
+    schema: str,
+    pdxh_version: str,
+    base_commit: str,
+    head_commit: str,
+    @std.Json(omit_empty)
+    events_blake3: str = "",
+    zone0_blake3: str,
+    sessions: Vec<AttestedSession>,
+    files: Vec<AttestedFile>,
+    receipts: Vec<AttestedReceipt>,
+}
+
+/// Deterministic `pdxh.attest.v1` first-party WAL attestation manifest.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AttestationManifest {
+    pub schema: str,
+    pub pdxh_version: str,
+    pub base_commit: str,
+    pub head_commit: str,
+    @std.Json(omit_empty)
+    pub events_blake3: str = "",
+    pub zone0_blake3: str,
+    pub sessions: Vec<AttestedSession>,
+    pub files: Vec<AttestedFile>,
+    pub receipts: Vec<AttestedReceipt>,
+    pub attestation_blake3: str,
+}
+
+/// Options controlling read-only Git inspection and SQLite WAL attestation generation.
+pub struct AttestOptions {
+    pub binary: str,
+    pub workspace: str,
+    pub base_revision: str,
+    pub head_revision: Option<str>,
+    pub session_filter: Option<str>,
+    pub events: str = "",
+}
+
+/// Fail-closed diagnostic raised when WAL chain verification, receipt checks, or manifest validation fails.
+pub struct AttestError {
+    pub detail: str,
+}
+
+priv fn is_lower_hex(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b < 48 || b > 57) && (b < 97 || b > 102) { return false }
+    }
+    true
+}
+
+priv fn is_git_oid(text: str) -> bool {
+    (text.len() == 40 || text.len() == 64) && is_lower_hex(text)
+}
+
+priv fn is_b3_digest(text: str) -> bool {
+    text.len() == 67 && text.starts_with("b3-") && is_lower_hex(text[3..67])
+}
+
+priv fn format_b3_or_absent(raw: str) -> str {
+    if raw == "absent" { "absent" } else { "b3-$raw" }
+}
+
+priv fn compute_top_zone0(sessions: Vec<AttestedSession>) -> str {
+    if sessions.is_empty() { return "" }
+    let first = sessions[0].zone0_blake3.clone()
+    let same = for item in sessions {
+        if item.zone0_blake3 != first { break false }
+    } else { true }
+    if same { return move first }
+    let joined: Vec<str> = []
+    for item in sessions { joined.push("${item.session}:${item.zone0_blake3}") }
+    "b3-${ledger.digest(std.bytes.of_str(std.text.join(joined, "\n")))}"
+}
+
+/// Computes the canonical `b3-<64-hex>` BLAKE3 digest over the deterministic `pdxh.attest.v1` manifest payload.
+pub fn compute_attestation_digest(manifest: AttestationManifest) -> str {
+    let payload = AttestationPayload {
+        schema: manifest.schema.clone(), pdxh_version: manifest.pdxh_version.clone(),
+        base_commit: manifest.base_commit.clone(), head_commit: manifest.head_commit.clone(),
+        events_blake3: manifest.events_blake3.clone(),
+        zone0_blake3: manifest.zone0_blake3.clone(), sessions: manifest.sessions.clone(),
+        files: manifest.files.clone(), receipts: manifest.receipts.clone(),
+    }
+    "b3-${ledger.digest(std.bytes.of_str(std.json.encode(payload)))}"
+}
+
+priv fn valid_file_state(mode: str, hash: str) -> bool {
+    if mode == "absent" { return hash == "absent" }
+    (mode == "100644" || mode == "100755") && is_b3_digest(hash)
+}
+
+priv fn valid_attested_file(f: AttestedFile) -> bool {
+    if !relative(f.path) || f.path.contains("\n") || f.path.contains("\t") ||
+        !valid_file_state(f.initial_mode, f.initial_blake3) || !valid_file_state(f.final_mode, f.final_blake3) ||
+        f.initial_blake3 == f.final_blake3 { return false }
+    if f.initial_mode == "absent" { return f.final_mode == "100644" }
+    f.final_mode == f.initial_mode || f.final_mode == "absent"
+}
+
+priv fn receipt_order(a: AttestedReceipt, b: AttestedReceipt) -> std.Ordering {
+    if a.session != b.session { return a.session.cmp(b.session) }
+    if a.turn != b.turn { return a.turn.cmp(b.turn) }
+    a.call_id.cmp(b.call_id)
+}
+
+priv fn attest_version(value: str) -> bool {
+    if value.len() > 64 { return false }
+    let parts = value.split(".")
+    if parts.len() != 3 { return false }
+    for part in parts {
+        let num = std.num.parse_u64(part) ?? std.u64.MAX
+        if "$num" != part { return false }
+    }
+    true
+}
+
+/// Checks canonical JSON, structural invariants and the payload digest without opening Git or SQLite.
+pub fn verify_attestation_json(raw_json: str) -> AttestationManifest fails { AttestError } {
+    if raw_json.len() > 4194304 { fail AttestError { detail: "attestation exceeds 4 MiB" } }
+    let .Ok(m) = try std.json.decode<AttestationManifest>(raw_json) else {
+        fail AttestError { detail: "malformed or schema-invalid attestation manifest JSON" }
+    }
+    let canonical = std.json.encode(m)
+    if raw_json != canonical && raw_json != "$canonical\n" {
+        fail AttestError { detail: "noncanonical attestation manifest JSON" }
+    }
+    if m.schema != "pdxh.attest.v1" || !attest_version(m.pdxh_version) {
+        fail AttestError { detail: "unsupported attestation schema or invalid pdxh_version" }
+    }
+    if !m.events_blake3.is_empty() && !is_b3_digest(m.events_blake3) {
+        fail AttestError { detail: "invalid events_blake3" }
+    }
+    if !is_git_oid(m.base_commit) || (m.head_commit != "WORKTREE" &&
+        (!is_git_oid(m.head_commit) || m.head_commit.len() != m.base_commit.len() || m.head_commit == m.base_commit)) {
+        fail AttestError { detail: "invalid base_commit or head_commit" }
+    }
+    if m.sessions.is_empty() || m.sessions.len() > 256 || m.files.is_empty() || m.files.len() > 4096 ||
+        m.receipts.is_empty() || m.receipts.len() > 4096 {
+        fail AttestError { detail: "missing or excessive sessions, files or status-0 verification receipts" }
+    }
+    let ids: Vec<str> = []
+    for s in m.sessions {
+        if !valid_id(s.session) || !is_b3_digest(s.zone0_blake3) ||
+            (!ids.is_empty() && s.session <= ids[ids.len()-1]) {
+            fail AttestError { detail: "invalid or unsorted sessions in attestation manifest" }
+        }
+        ids.push(s.session.clone())
+    }
+    if m.zone0_blake3 != compute_top_zone0(m.sessions) {
+        fail AttestError { detail: "zone0_blake3 mismatch in attestation manifest" }
+    }
+    let prev_path = ""
+    for f in m.files {
+        if !valid_attested_file(f) || f.intent_count == 0 || f.intent_count > 4096 || f.path <= prev_path {
+            fail AttestError { detail: "invalid or unsorted attested files" }
+        }
+        prev_path = f.path.clone()
+    }
+    let verifier_target = receipt_digest("verifier")
+    let pass_fields: Vec<str> = ["verifier", "verifier", "Pass"]
+    let verifier_summary = receipt_digest(std.json.encode(pass_fields))
+    for i in 0..m.receipts.len() {
+        let r = m.receipts[i]
+        if !ids.contains(r.session) || r.session != m.receipts[0].session || r.turn <= 0 || !is_b3_digest(r.call_id) ||
+            (r.tool == "verifier" && (r.target != verifier_target || r.summary_blake3 != verifier_summary)) ||
+            (r.tool != "shell_exec" && r.tool != "verifier") || !is_b3_digest(r.target) ||
+            !is_b3_digest(r.summary_blake3) || (i > 0 && receipt_order(m.receipts[i-1], r) != .Less) {
+            fail AttestError { detail: "invalid or unsorted verification receipts" }
+        }
+    }
+    if !is_b3_digest(m.attestation_blake3) || m.attestation_blake3 != compute_attestation_digest(m) {
+        fail AttestError { detail: "attestation_blake3 digest mismatch" }
+    }
+    move m
+}

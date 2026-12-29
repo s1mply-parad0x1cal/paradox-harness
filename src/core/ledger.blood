@@ -21,6 +21,7 @@ pub fn init() needs { sql.Db } fails { sql.Error } {
         }
         let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS turns(session TEXT REFERENCES sessions, turn INTEGER, PRIMARY KEY(session, turn))")?
         let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS tool_receipts(session TEXT, turn INTEGER, call_id TEXT, tool TEXT NOT NULL, target TEXT NOT NULL, status INTEGER NOT NULL, output TEXT NOT NULL, PRIMARY KEY(session, turn, call_id), FOREIGN KEY(session, turn) REFERENCES turns)")?
+        let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS verification_stamps(session TEXT NOT NULL, turn INTEGER NOT NULL, call_id TEXT NOT NULL, committed_seq INTEGER NOT NULL CHECK(committed_seq>=0), PRIMARY KEY(session,turn,call_id), FOREIGN KEY(session,turn,call_id) REFERENCES tool_receipts)")?
         let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS undo_blobs(seq INTEGER PRIMARY KEY, session TEXT, turn INTEGER, call_id TEXT, path TEXT NOT NULL, existed INTEGER NOT NULL, original BLOB NOT NULL, expected BLOB NOT NULL, UNIQUE(session, turn, call_id, path), FOREIGN KEY(session, turn) REFERENCES turns)")?
         let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS mutation_intents(seq INTEGER PRIMARY KEY, session TEXT NOT NULL, turn INTEGER NOT NULL, call_id TEXT NOT NULL, target_path TEXT NOT NULL, expected_blake3 TEXT NOT NULL, new_blake3 TEXT NOT NULL, preimage_blob BLOB NOT NULL, undo INTEGER NOT NULL, state TEXT NOT NULL, FOREIGN KEY(session,turn,call_id) REFERENCES tool_receipts)")?
         let _ = tx.exec(sql"CREATE UNIQUE INDEX IF NOT EXISTS only_pending ON mutation_intents(state) WHERE state='PENDING'")?
@@ -37,11 +38,22 @@ pub fn ensure_turn(session: str, turn: i64) needs { sql.Db } fails { sql.Error }
     let _ = sql.exec("INSERT OR IGNORE INTO turns VALUES(?,?)", [sql.text(session), sql.int(turn)])?
 }
 
-/// Inserts a completed (`0`), failed/denied (`1`), or staged (`100`) `ToolReceipt` row for `(session, turn, call_id)`.
+/// Records a tool receipt. Successful checks also capture the latest workspace-wide committed
+/// mutation sequence atomically, including reversals and delayed dry-run publication.
 pub fn record(r: pdxh.gate.ToolReceipt) needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec("INSERT INTO tool_receipts VALUES(?,?,?,?,?,?,?)",
-        [sql.text(r.session), sql.int(r.turn), sql.text(r.call_id), sql.text(r.tool),
-         sql.text(r.target), sql.int(r.status), sql.text(r.output)])?
+    let insert = sql"INSERT INTO tool_receipts VALUES(${r.session},${r.turn},${r.call_id},${r.tool},${r.target},${r.status},${r.output})"
+    let check = r.tool == "shell_exec" || r.tool == "verifier" || (r.tool == "harness_ctl" &&
+        (r.target == "verify_subagent" || r.target.starts_with("verify_subagent ")))
+    if r.status != pdxh.gate.STATUS_COMMITTED || !check {
+        let _ = insert.exec()?
+        return
+    }
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(insert)?
+        if tx.scalar<i64>(sql"SELECT count(*) FROM mutation_intents WHERE state='PENDING'")? != 0 { fail sql.Error.Constraint }
+        let latest = tx.scalar<i64>(sql"SELECT COALESCE(MAX(seq),0) FROM mutation_intents WHERE state='COMMITTED'")?
+        let _ = tx.exec(sql"INSERT INTO verification_stamps VALUES(${r.session},${r.turn},${r.call_id},${latest})")?
+    })?
 }
 
 pub fn check_claim(r: pdxh.gate.ToolReceipt) -> pdxh.gate.Completion needs { sql.Db } fails { sql.Error } {

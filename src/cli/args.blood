@@ -233,6 +233,8 @@ Commands:
   -r, --resume [PREFIX]       Open session picker or resume by prefix
   sessions                    List saved workspace sessions
   export [SESSION] [--format md|jsonl|json] [--out PATH]
+  attest-pr --base <REV> [--head <REV>] [--session <ID>] [--events <NDJSON>] [--out <PATH>]
+  attest-pr --verify <PATH> [--base <REV> --head <REV>]
   /undo <SESSION> [TURN]      Verify bytes and reverse committed turn
   trust [status|inspect|approve|revoke]
   cache [status|clean]        Inspect or clean .pdxh/build-cache

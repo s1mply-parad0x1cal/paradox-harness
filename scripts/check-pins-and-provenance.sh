@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export LC_ALL=C
+export GIT_NO_REPLACE_OBJECTS=1
 
 REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+VERIFIER="$REPO_DIR/pdxh"
+ATTESTATION=""
 RUN_PINS=0
 RUN_PROV=0
 RUN_SELFTEST=0
@@ -23,6 +26,7 @@ Options:
                          rules across non-merge commits in <base>..<head>
   --base <sha>           Base commit/ref for --provenance
   --head <sha>           Head commit/ref for --provenance (default: HEAD)
+  --attestation <path>   Verify a detached manifest for a single non-merge commit
   --repo-dir <dir>       Repository root override (default: parent of scripts/)
   --self-test            Run offline self-test suite in a temporary repository
   -h, --help             Show this help text
@@ -49,6 +53,11 @@ while [[ $# -gt 0 ]]; do
             HEAD_SHA="$2"
             shift 2
             ;;
+        --attestation)
+            [[ $# -ge 2 && -n "$2" && -z "$ATTESTATION" ]] || { echo "error: expected one manifest path" >&2; exit 2; }
+            ATTESTATION="$2"
+            shift 2
+            ;;
         --repo-dir)
             [[ $# -ge 2 ]] || { echo "error: --repo-dir requires a directory" >&2; exit 2; }
             REPO_DIR="$2"
@@ -69,6 +78,11 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ -n "$ATTESTATION" && "$RUN_PROV" -ne 1 ]]; then
+    echo "error: --attestation requires --provenance" >&2
+    exit 2
+fi
 
 if [[ "$RUN_PINS" -eq 0 && "$RUN_PROV" -eq 0 && "$RUN_SELFTEST" -eq 0 ]]; then
     usage >&2
@@ -154,28 +168,74 @@ extract_trailer() {
     '
 }
 
+# The binary belongs to this checkout, even when testing another Git repository.
+verify_manifest() (
+    local root="$1" sha="$2" digest="$3" file="$4" parent actual
+    local path="attestations/$digest.json"
+    parent="$(git -C "$root" rev-parse --verify "$sha^")" || return 1
+    if [[ -z "$file" ]]; then
+        local size temporary
+        size="$(git -C "$root" cat-file -s "$sha:$path")" || return 1
+        [[ "$size" =~ ^[0-9]+$ ]] && (( size > 0 && size <= 4194304 )) || return 1
+        temporary="$(mktemp "${TMPDIR:-/tmp}/pdxh-manifest.XXXXXXXX")" || return 1
+        trap 'rm -f -- "$temporary"' EXIT
+        file="$temporary"
+        git -C "$root" cat-file blob "$sha:$path" > "$file" || return 1
+    fi
+    if [[ "$file" != /* ]]; then
+        while [[ "$file" = ./* ]]; do file="${file#./}"; done
+        [[ -n "$file" && "$file" != /* ]] || return 1
+        file="$PWD/$file"
+    fi
+    actual="$(cd -- "$root" && "$VERIFIER" attest-pr --verify "$file" --base "$parent" --head "$sha")" || return 1
+    [[ "$actual" == "Attestation-Digest: $digest" ]]
+)
+
+# One unambiguous trailer per commit. Only the pdxh harness must supply
+# evidence automatically. Other harnesses may opt in with --attestation.
+check_attestation() {
+    local root="$1" sha="$2" harness="$3" trailers="$4" file="$5" digest
+    local entries=()
+    mapfile -t entries < <(printf '%s\n' "$trailers" | grep -i '^Attestation-Digest:' || true)
+    if [[ "${#entries[@]}" -eq 0 && "${harness%%/*}" != pdxh && -z "$file" ]]; then return 0; fi
+    if [[ "${#entries[@]}" -ne 1 || ! "${entries[0]}" =~ ^Attestation-Digest:\ (b3-[0-9a-f]{48,64})$ ]]; then
+        echo "provenance error (${sha:0:12}): expected one valid Attestation-Digest: b3-<hex> trailer" >&2
+        return 1
+    fi
+    digest="${BASH_REMATCH[1]}"
+    if [[ "${harness%%/*}" == pdxh || -n "$file" ]]; then
+        if ! verify_manifest "$root" "$sha" "$digest" "$file"; then
+            echo "provenance error (${sha:0:12}): missing or invalid manifest, commit range or digest" >&2
+            return 1
+        fi
+    fi
+}
+
 check_provenance() {
     local root="$1"
     local base="$2"
-    local head="$3"
+    local head="$3" file="${4:-}"
     if [[ -z "$base" ]]; then
         echo "provenance error: --base <sha> is required with --provenance" >&2
         return 2
     fi
 
-    git -C "$root" rev-parse --verify "${base}^{commit}" >/dev/null 2>&1 || {
+    git -C "$root" rev-parse --verify --end-of-options "${base}^{commit}" >/dev/null 2>&1 || {
         echo "provenance error: unresolvable --base commit '${base}'" >&2
         return 1
     }
-    git -C "$root" rev-parse --verify "${head}^{commit}" >/dev/null 2>&1 || {
+    git -C "$root" rev-parse --verify --end-of-options "${head}^{commit}" >/dev/null 2>&1 || {
         echo "provenance error: unresolvable --head commit '${head}'" >&2
         return 1
     }
 
-    local commits=()
-    while IFS= read -r sha; do
-        [[ -n "$sha" ]] && commits+=("$sha")
-    done < <(git -C "$root" rev-list --no-merges "${base}..${head}")
+    local commits=() listing
+    listing="$(git -C "$root" rev-list --no-merges --end-of-options "${base}..${head}" --)" || return 1
+    if [[ -n "$listing" ]]; then mapfile -t commits <<< "$listing"; fi
+    if [[ -n "$file" && "${#commits[@]}" -ne 1 ]]; then
+        echo "provenance error: --attestation requires exactly one non-merge commit" >&2
+        return 1
+    fi
 
     if [[ "${#commits[@]}" -eq 0 ]]; then
         echo "ok: provenance check (${base}..${head}: 0 non-merge commits)"
@@ -197,6 +257,11 @@ check_provenance() {
         fi
 
         local harness model spec_author receipt signoff
+        msg="$(printf '%s\n' "$msg" | git -C "$root" interpret-trailers --parse)" || return 1
+        if [[ "$(grep -ic '^Agent-Harness:' <<< "$msg")" != 1 ]]; then
+            echo "provenance error (${short}): expected one Agent-Harness trailer" >&2
+            errs=$((errs + 1))
+        fi
         harness="$(extract_trailer "$msg" "Agent-Harness")"
         model="$(extract_trailer "$msg" "Agent-Model")"
         spec_author="$(extract_trailer "$msg" "Human-Spec-Author")"
@@ -212,6 +277,9 @@ check_provenance() {
             errs=$((errs + 1))
         fi
 
+        if ! check_attestation "$root" "$sha" "$harness" "$msg" "$file"; then
+            errs=$((errs + 1))
+        fi
         if [[ -z "$model" ]]; then
             echo "provenance error (${short}): missing 'Agent-Model:' trailer" >&2
             errs=$((errs + 1))
@@ -302,6 +370,7 @@ EOF
     local g="${tmp}/git"
     mkdir -p "${g}/src" "${g}/tests"
     git -C "$g" init -q
+    git -C "$g" config commit.gpgsign false
     git -C "$g" config user.name "Spec Author"
     git -C "$g" config user.email "spec@example.com"
     echo "base" > "${g}/README.md"
@@ -316,7 +385,7 @@ EOF
     git -C "$g" commit -qm "$(cat <<'EOF'
 Add mod and unit test
 
-Agent-Harness: pdxh/1.0.0
+Agent-Harness: codex-cli/1.0.0
 Agent-Model: mock-coder
 Human-Spec-Author: Spec Author <spec@example.com>
 Verification-Receipt: ci_local.sh PASS
@@ -327,6 +396,34 @@ EOF
 
     local good_sha
     good_sha="$(git -C "$g" rev-parse HEAD)"
+
+    # A local replacement must not hide or substitute the actual commit metadata.
+    git -C "$g" replace "$good_sha" "$base_sha"
+    check_provenance "$g" "$base_sha" "$good_sha" >/dev/null
+    git -C "$g" replace -d "$good_sha" >/dev/null
+
+    # Test trailer dispatch before a binary exists. Native integration tests
+    # exercise the real verifier against committed manifests and changed blobs.
+    (
+        local expected="b3-$(printf '%064d' 1)" ok bad
+        ok="Attestation-Digest: $expected"
+        verify_manifest() { [[ "$3" == "$expected" && "$4" != "wrong-file" ]]; }
+        check_attestation "$g" "$good_sha" pdxh "$ok" ""
+        check_attestation "$g" "$good_sha" pdxh/1.0.0 "$ok" "proof.json"
+        check_attestation "$g" "$good_sha" codex-cli "" ""
+        check_attestation "$g" "$good_sha" antigravity "$ok" ""
+        for bad in "" "Attestation-Digest: b3-abcd" "$ok!" "$ok"$'\n'"$ok" "Attestation-Digest: b3-$(printf '%064d' 2)"; do
+            if check_attestation "$g" "$good_sha" pdxh/1.0.0 "$bad" "" 2>/dev/null; then
+                echo "self-test failure: accepted missing, malformed, duplicate or mismatched digest" >&2
+                exit 1
+            fi
+        done
+        if check_attestation "$g" "$good_sha" codex-cli "Attestation-Digest: invalid" "" 2>/dev/null ||
+           check_attestation "$g" "$good_sha" pdxh "$ok" wrong-file 2>/dev/null; then
+            echo "self-test failure: invalid optional trailer or mismatched manifest" >&2
+            exit 1
+        fi
+    )
 
     echo "pub fn f() -> i32 { 2 }" > "${g}/src/mod.blood"
     git -C "$g" add src/mod.blood
@@ -392,5 +489,5 @@ if [[ "$RUN_SELFTEST" -eq 1 ]]; then
     run_selftest
 fi
 if [[ "$RUN_PROV" -eq 1 ]]; then
-    check_provenance "$REPO_DIR" "$BASE_SHA" "$HEAD_SHA"
+    check_provenance "$REPO_DIR" "$BASE_SHA" "$HEAD_SHA" "$ATTESTATION"
 fi

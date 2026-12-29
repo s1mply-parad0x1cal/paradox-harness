@@ -1,0 +1,76 @@
+namespace pdxh
+
+test "attest-pr requires unambiguous option pairs and rejects injection" {
+    let parsed = parse_attest_cli(["attest-pr", "--base=HEAD", "--session", "s", "--out", "proof.json"])?
+    assert parsed.base_revision == "HEAD" && parsed.session_filter == .Some("s") && parsed.out_path == "proof.json"
+    assert parse_attest_cli(["attest-pr", "--verify", "././proof.json"])?.verify_path == "proof.json"
+    assert (try parse_attest_cli(["attest-pr", "--verify", ".//proof.json"])).is_err()
+    let checked = parse_attest_cli(["attest-pr", "--verify=proof.json", "--head", "HEAD", "--base", "v1.0.0"])?
+    assert checked.head_revision == .Some("HEAD") && checked.verify_path == "proof.json"
+    let cases: Vec<Vec<str>> = [
+        ["attest-pr"], ["attest-pr", "--base=--help"], ["attest-pr", "--base", "HEAD", "--base", "HEAD"],
+        ["attest-pr", "--verify", "file", "--head", "HEAD"], ["attest-pr", "--verify", "file", "--out", "path"],
+        ["attest-pr", "--verify", "file", "--session", "s"], ["attest-pr", "--base", "HEAD", "--events", ""],
+        ["attest-pr", "--verify", "file", "--events", "e"], ["attest-pr", "--base", "HEAD", "--json"],
+    ]
+    for args in cases { assert (try parse_attest_cli(args)).is_err() }
+}
+
+test "attest-pr uses create-only pinned private output and bounded nofollow inputs" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.create_dir("$root/dest")?
+        std.sys.Fs.symlink("$root/dest", "$root/link")?
+        let target = "$root/dest/proof.json"
+        publish_attestation(target, "original")?
+        assert (std.sys.Fs.lstat(target)?.mode & 511) == 384
+        assert (try publish_attestation(target, "changed")).is_err()
+        assert (try publish_attestation("$root/link/other", "changed")).is_err()
+        assert !std.sys.Fs.exists("$root/dest/other")?
+        assert (try read_attest_input("$root/link/proof.json")).is_err()
+        assert read_attest_input(target)? == "original"
+        assert (try publish_attestation("$root/dest/../bad", "changed")).is_err()
+        assert (try publish_attestation("$root/.env", "changed")).is_err()
+    }
+}
+
+priv fn run_provenance_fixture(root: str, base: str, detached: str) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Fs.resolve("scripts/check-pins-and-provenance.sh")?)
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"])
+    cmd.args = ["--repo-dir", root.clone(), "--provenance", "--base", base.clone(), "--head", "HEAD"]
+    if !detached.is_empty() { cmd.args.push("--attestation"); cmd.args.push(detached.clone()) }
+    cmd.timeout_ns = 30000000000
+    let out = std.sys.run_bytes(cmd, 16384)?
+    out.status == .Code(0)
+}
+
+priv fn check_manifest_commit(root: str, base: str, manifest_path: str, digest: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let msg = """
+Attested test change
+
+Agent-Harness: pdxh/1.0.0
+Agent-Model: fixture
+Human-Spec-Author: Test <test@example.invalid>
+Verification-Receipt: offline test
+Attestation-Digest: $digest
+Signed-off-by: Test <test@example.invalid>
+"""
+    let _ = attest_test_git(root, ["commit", "--amend", "-q", "-m", msg.clone()])?
+    assert !run_provenance_fixture(root, base, "")?
+    assert run_provenance_fixture(root, base, manifest_path)?
+    std.sys.Fs.make_dir_all("$root/attestations")?
+    let sidecar = "attestations/$digest.json"
+    std.sys.write_text("$root/$sidecar", std.sys.Fs.read_text(manifest_path)?)?
+    let _ = attest_test_git(root, ["add", sidecar.clone()])?
+    let _ = attest_test_git(root, ["update-index", "--chmod=-x", sidecar])?
+    let _ = attest_test_git(root, ["commit", "--amend", "-q", "--no-edit"])?
+    assert run_provenance_fixture(root, base, "")?
+    std.sys.write_text("$root/src/lib.blood", "unattested\n")?
+    let _ = attest_test_git(root, ["commit", "--amend", "-qa", "--no-edit"])?
+    assert !run_provenance_fixture(root, base, "")?
+    assert !run_provenance_fixture(root, base, manifest_path)?
+}
