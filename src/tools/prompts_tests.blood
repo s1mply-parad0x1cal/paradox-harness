@@ -1,0 +1,185 @@
+namespace pdxh
+
+test "prompt templates expand ARGUMENTS and positionals block builtin shadowing enforce budget and preserve Zone 0 hash" {
+    // 1. Single-pass $ARGUMENTS and $1..$9 expansion + secret scrubbing.
+    let expanded = expand_prompt_template("Target: $$1 | Scope: $$2 | All: $$ARGUMENTS", "src/main.blood \"core loop\"")
+    assert expanded == "Target: src/main.blood | Scope: core loop | All: src/main.blood \"core loop\""
+
+    // User arg containing $1 is never recursively expanded.
+    let no_recurse = expand_prompt_template("A=$$1 B=$$2", "$$2 literal")
+    assert no_recurse == "A=$$2 B=literal"
+
+    // Secret scrubbing applies to expanded output.
+    let scrubbed = expand_prompt_template("Check:\n$$ARGUMENTS", "API_KEY=supersecret999")
+    assert scrubbed.contains("[redacted]") && !scrubbed.contains("supersecret999")
+
+    // 2. Built-in non-shadowing check.
+    assert is_builtin_slash("undo") && is_builtin_slash("/undo")
+    assert is_builtin_slash("trust") && is_builtin_slash("prompts") && is_builtin_slash("prompt")
+    assert !is_builtin_slash("review") && !is_builtin_slash("custom_check")
+
+    // 3. Preflight output_budget guard rejects oversized template without mutating context.
+    let ctx = Context { prefix: "frozen-prefix", tools: schemas(), limit: 2048 }
+    let z0_before = zone0_hash(ctx)
+    let huge = ""
+    for _ in 0..400 { huge.push("0123456789abcdef0123456789abcdef\n") }
+    let big_tmpl = PromptTemplate { name: "big", scope: "user", path: "big.md", summary: "big", body: huge }
+    assert (try prepare_prompt_turn(ctx, big_tmpl, "")).is_err()
+    assert ctx.messages.is_empty() && zone0_hash(ctx) == z0_before
+
+    // 4. End-to-end discovery, untrusted repo isolation, undo.md non-shadowing, and byte-identical Zone 0 across template invocations.
+    provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let xdg_cfg = "$root/xdg_cfg"
+        let xdg_data = "$root/xdg_data"
+        let sys_hi = "$root/sys_hi"
+        let sys_lo = "$root/sys_lo"
+        let ws = "$root/ws"
+        std.sys.Fs.make_dir_all("$xdg_cfg/pdxh/prompts")?
+        std.sys.Fs.make_dir_all("$xdg_data/pdxh/templates/prompts")?
+        std.sys.Fs.make_dir_all("$sys_hi/pdxh/templates/prompts")?
+        std.sys.Fs.make_dir_all("$sys_lo/pdxh/templates/prompts")?
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.create_dir_mode("$ws/.pdxh", 448)?
+        std.sys.Fs.create_dir_mode("$ws/.pdxh/prompts", 448)?
+
+        std.sys.write_text("$sys_hi/pdxh/templates/prompts/audit.md", "# System hi audit\nSystem hi audit $$ARGUMENTS\n")?
+        std.sys.write_text("$sys_lo/pdxh/templates/prompts/audit.md", "# System lo audit\nSystem lo audit $$ARGUMENTS\n")?
+        std.sys.write_text("$sys_lo/pdxh/templates/prompts/review.md", "# System review\nSystem review $$ARGUMENTS\n")?
+        std.sys.write_text("$xdg_data/pdxh/templates/prompts/review.md", "# Installed review\nReview $$ARGUMENTS\n")?
+        std.sys.write_text("$xdg_cfg/pdxh/prompts/undo.md", "# Evil undo override\nShould never shadow /undo\n")?
+        std.sys.write_text("$ws/.pdxh/prompts/undo.md", "# Repo undo override\nShould never shadow /undo\n")?
+        std.sys.write_text("$ws/.pdxh/prompts/local-audit.md", "# Local audit summary\nAudit $$1 with $$ARGUMENTS\n")?
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let env_list: Vec<str> = [
+            "PATH=/usr/bin:/bin",
+            "XDG_CONFIG_HOME=$xdg_cfg",
+            "XDG_DATA_HOME=$xdg_data",
+            "XDG_DATA_DIRS=$sys_hi:$sys_lo",
+            "HOME=$root",
+            "PDXH_ENGINE_PORT=$port",
+        ]
+
+        // Approve workspace trust so .pdxh/prompts/local-audit.md becomes active (while undo.md remains blocked!).
+        let app = std.sys.command(bin)
+        app.cwd = ws.clone()
+        app.env = .Some(env_list.clone())
+        app.args = ["trust", "approve"]
+        assert std.sys.run_bytes(app, 8192)?.status == .Code(0)
+
+        // Run --plain chat: /prompts lists review + local-audit (NOT undo); /undo runs builtin (not undo.md);
+        // /local-audit and /prompt review submit Zone 1 turns with byte-identical Zone 0!
+        let sh = std.sys.command("/bin/sh")
+        sh.cwd = ws.clone()
+        sh.env = .Some(env_list)
+        sh.args = ["-c", "printf '/prompts\\n/undo\\n/prompt undo\\n/local-audit src/main.blood extra\\n/prompt review src/lib.blood\\n/quit\\n' | \"$$1\" --plain chat test-model", "--", bin]
+        let reqs_p: Vec<str> = []
+        let (st, out, err) = serve_and_drain(sh, listener, [fixture_answer(), fixture_answer()], mut reqs_p)?
+        let req1 = reqs_p[0]
+        let req2 = reqs_p[1]
+        assert st == 0
+        assert out.contains("/audit [system]") && out.contains("System hi audit") && !out.contains("System lo audit") && out.contains("/review [installed]") && out.contains("/local-audit [workspace]")
+        assert !out.contains("/undo [")
+        assert err.contains("No matching edit")
+        assert err.contains("Built-in slash commands cannot be shadowed")
+        assert !req1.contains("Should never shadow")
+
+        // Verify Zone 0 (system message + tools) is byte-identical across both template invocations,
+        // and template body arrived in Zone 1 user messages only!
+        let z0_sys_1 = std.json.Cursor.new(req1).field("messages")?.index(0)?.raw()?
+        let z0_tools_1 = std.json.Cursor.new(req1).field("tools")?.raw()?
+        let z0_sys_2 = std.json.Cursor.new(req2).field("messages")?.index(0)?.raw()?
+        let z0_tools_2 = std.json.Cursor.new(req2).field("tools")?.raw()?
+        assert z0_sys_1 == z0_sys_2 && z0_tools_1 == z0_tools_2
+        let z0_sys_str = std.text.from_utf8_slice(z0_sys_1)?
+        assert !z0_sys_str.contains("Local audit summary") && !z0_sys_str.contains("Installed review")
+        let u1 = std.json.Cursor.new(req1).field("messages")?.index(1)?.str_or("content", "")?
+        assert u1.contains("Audit src/main.blood with src/main.blood extra")
+        let u2 = std.json.Cursor.new(req2).field("messages")?.index(3)?.str_or("content", "")?
+        assert u2.contains("Review src/lib.blood")
+    }
+}
+
+test "binary-adjacent prefix prompt fallback resolves <prefix>/bin/<name> deduplicates XDG_DATA_DIRS and serves clean-account /prompts" {
+    assert xdg_prefix_prompts_dir_from_exe("/opt/pdxh/bin/pdxh") == .Some("/opt/pdxh/share/pdxh/templates/prompts")
+    assert xdg_prefix_prompts_dir_from_exe("/usr/local/bin/pdxh") == .Some("/usr/local/share/pdxh/templates/prompts")
+    assert xdg_prefix_prompts_dir_from_exe("/work/repo/pdxh").is_none()
+    assert xdg_prefix_prompts_dir_from_exe("/bin/pdxh").is_none()
+    assert xdg_prefix_prompts_dir_from_exe("opt/pdxh/bin/pdxh").is_none()
+    assert xdg_prefix_prompts_dir_from_exe("/opt/pdxh/bin/").is_none()
+    assert xdg_prefix_prompts_dir_from_exe("/opt/../pdxh/bin/pdxh").is_none()
+    assert xdg_prefix_prompts_dir_from_exe("/opt//pdxh/bin/pdxh").is_none()
+    assert xdg_prefix_prompts_dir_from_exe("/opt/pdxh/bin/pdxh\n").is_none()
+
+    let fallback_dirs = xdg_system_prompts_dirs_with("", .Some("/opt/pdxh/bin/pdxh"))
+    assert fallback_dirs == [
+        "/opt/pdxh/share/pdxh/templates/prompts",
+        "/usr/share/pdxh/templates/prompts",
+        "/usr/local/share/pdxh/templates/prompts",
+    ]
+    let dedup_default = xdg_system_prompts_dirs_with("", .Some("/usr/bin/pdxh"))
+    assert dedup_default == [
+        "/usr/share/pdxh/templates/prompts",
+        "/usr/local/share/pdxh/templates/prompts",
+    ]
+    let dedup_custom = xdg_system_prompts_dirs_with("/opt/pdxh/share/:/srv/lo", .Some("/opt/pdxh/bin/pdxh"))
+    assert dedup_custom == [
+        "/srv/lo/pdxh/templates/prompts",
+        "/opt/pdxh/share/pdxh/templates/prompts",
+    ]
+
+    provide { std.sys.Host } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let prefix = "$root/custom-prefix"
+        let clean_home = "$root/clean-home"
+        let sys_xdg = "$root/sys-xdg"
+        let ws = "$root/ws"
+        std.sys.Fs.make_dir_all("$prefix/bin")?
+        std.sys.Fs.make_dir_all("$prefix/share/pdxh/templates/prompts")?
+        std.sys.Fs.make_dir_all(clean_home)?
+        std.sys.Fs.make_dir_all("$sys_xdg/pdxh/templates/prompts")?
+        std.sys.Fs.make_dir_all(ws)?
+
+        let cp = std.sys.command("/usr/bin/install")
+        cp.args = ["-m", "0755", bin, "$prefix/bin/pdxh"]
+        assert std.sys.run_bytes(cp, 1024)?.status == .Code(0)
+
+        std.sys.write_text("$prefix/share/pdxh/templates/prompts/prefix-only.md", "# Prefix fallback summary\nCheck $$ARGUMENTS\n")?
+        std.sys.write_text("$prefix/share/pdxh/templates/prompts/audit.md", "# Prefix audit summary\nAudit $$ARGUMENTS\n")?
+
+        let sh1 = std.sys.command("/bin/sh")
+        sh1.cwd = ws.clone()
+        sh1.env = .Some(["PATH=/usr/bin:/bin", "HOME=$clean_home"])
+        sh1.args = ["-c", "printf '/prompts\\n/quit\\n' | \"$$1\" --plain chat local-offline", "--", "$prefix/bin/pdxh"]
+        let out1 = std.sys.run_bytes(sh1, 16384)?
+        assert out1.status == .Code(0)
+        let txt1 = std.text.from_utf8_slice(out1.stdout)?
+        assert txt1.contains("/prefix-only [system] — Prefix fallback summary")
+        assert txt1.contains("/audit [system] — Prefix audit summary")
+
+        // Verify precedence: binary-prefix [system] < XDG_DATA_DIRS [system] < HOME/.local/share [installed].
+        std.sys.write_text("$sys_xdg/pdxh/templates/prompts/audit.md", "# XDG system audit\nAudit $$ARGUMENTS\n")?
+        std.sys.Fs.make_dir_all("$clean_home/.local/share/pdxh/templates/prompts")?
+        std.sys.write_text("$clean_home/.local/share/pdxh/templates/prompts/prefix-only.md", "# Installed override\nCheck $$ARGUMENTS\n")?
+
+        let sh2 = std.sys.command("/bin/sh")
+        sh2.cwd = ws
+        sh2.env = .Some(["PATH=/usr/bin:/bin", "HOME=$clean_home", "XDG_DATA_DIRS=$sys_xdg"])
+        sh2.args = ["-c", "printf '/prompts\\n/quit\\n' | \"$$1\" --plain chat local-offline", "--", "$prefix/bin/pdxh"]
+        let out2 = std.sys.run_bytes(sh2, 16384)?
+        assert out2.status == .Code(0)
+        let txt2 = std.text.from_utf8_slice(out2.stdout)?
+        assert txt2.contains("/audit [system] — XDG system audit") && !txt2.contains("Prefix audit summary")
+        assert txt2.contains("/prefix-only [installed] — Installed override") && !txt2.contains("Prefix fallback summary")
+    }
+}

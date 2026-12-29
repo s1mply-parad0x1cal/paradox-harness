@@ -1,0 +1,77 @@
+namespace pdxh
+
+test "operator !cmd and !!cmd run sandboxed preserve !!cmd context scrub secrets stage /pending and refuse disabled modes" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.create_dir_mode("$root/.pdxh", 448)?
+        std.sys.write_text("$root/note.txt", "sandbox-visible\n")?
+
+        provide { WorkspaceFs(root), WorkspaceChanges(root), sql.sqlite.Memory,
+            PosixShellAt(bin, root), DisabledVerifier, gate.HeadlessFailClosedGate } {
+            ledger.init()?
+            let run = Run { session: "esc1", turn: 1, fs: overlay(), context: freeze() }
+            ledger.begin("esc1", 1)?
+            let z0_prefix = run.context.prefix.clone()
+            let z0_tools = run.context.tools.clone()
+            run.context.metrics = engine.Metrics {
+                messages: 0, reductions: 0, policy: "default",
+                usage: .Some(engine.Usage { prompt: 777, generated: 12, cached: .Some(500), reasoning: .None }),
+            }
+
+            // 1. !!cmd runs inside __sandbox_init (/work/.pdxh masked), scrubs secrets, zero context/KV mutation.
+            let inspect_out = run_escape(mut run, "!! set -eu; test ! -r /work/.pdxh; cat note.txt; printf 'API_KEY=topsecret123\\n'")?
+            assert inspect_out.starts_with("!! ") && inspect_out.contains("exit 0")
+            assert inspect_out.contains("sandbox-visible") && inspect_out.contains("[redacted]") && !inspect_out.contains("topsecret123")
+            assert run.context.messages.is_empty() && run.escapes.is_empty()
+            assert (run.context.metrics.usage ?? engine.Usage { prompt: 0, generated: 0, cached: .None, reasoning: .None }).prompt == 777
+            assert sql.scalar<i64>("SELECT count(*) FROM tool_receipts", [])? == 0
+
+            // 2. !cmd runs sandboxed, scrubs, middle-truncates >8 KiB to .pdxh/scratch/, records receipt, stages in /pending.
+            let staged_big = run_escape(mut run, "! awk 'BEGIN { for (i=0; i<450; i++) printf \"row %04d padding text for truncation check\\n\", i; printf \"ghp_secretpat999\\n\" }'")?
+            assert staged_big.starts_with("! ") && staged_big.contains("exit 0") && staged_big.contains("staged (+1)")
+            assert staged_big.contains("[middle omitted]") && staged_big.contains("[log: .pdxh/scratch/")
+            assert staged_big.contains("[redacted]") && !staged_big.contains("ghp_secretpat999")
+            assert run.escapes.len() == 1
+            assert sql.scalar<i64>("SELECT count(*) FROM tool_receipts WHERE tool='operator_shell'", [])? == 1
+            assert pending_command(mut run, "")?.contains("op-1-1")
+
+            // 3. /pending clear drops staged attachment buffer cleanly.
+            assert pending_command(mut run, "clear")?.contains("Cleared 1")
+            assert run.escapes.is_empty()
+            assert pending_command(mut run, "")? == "No staged !cmd outputs"
+
+            // 4. Re-stage !cmd and verify wire_messages() coalesces onto next Zone 1 user prompt without mutating Zone 0.
+            let _ = run_escape(mut run, "! printf 'check_ok\\n'")?
+            assert run.escapes.len() == 1
+            run.context.messages.push(message("user", format_staged_escapes(run.escapes)))
+            run.escapes.clear()
+            run.prompts.push(run.context.messages.len())
+            run.context.messages.push(message("user", "Fix the issue using the staged check."))
+            assert run.context.prefix == z0_prefix && run.context.tools == z0_tools
+            let wire = request(run.context, "q")
+            let msgs = std.json.Cursor.new(wire).field("messages")?
+            assert msgs.index(0)?.str_or("role", "")? == "system"
+            let coalesced = msgs.index(1)?.str_or("content", "")?
+            assert coalesced.contains("[staged operator shell checks]") && coalesced.contains("check_ok")
+            assert coalesced.contains("\n\nFix the issue using the staged check.")
+
+            // 5. Refuse !cmd and !!cmd cleanly in replay, read, and dry modes.
+            run.tier = .Tier0_PureSim
+            let d1: Option<str> = try run_escape(mut run, "!! echo no")
+            let d2: Option<str> = try run_escape(mut run, "! echo no")
+            assert d1.is_none() && d2.is_none()
+            run.tier = .Tier1_ReadOnly
+            let d3: Option<str> = try run_escape(mut run, "!! echo no")
+            let d4: Option<str> = try run_escape(mut run, "! echo no")
+            assert d3.is_none() && d4.is_none()
+            run.tier = .Tier2_WorkspaceWrite
+            run.dry = true
+            let d5: Option<str> = try run_escape(mut run, "!! echo no")
+            let d6: Option<str> = try run_escape(mut run, "! echo no")
+            assert d5.is_none() && d6.is_none()
+        }
+    }
+}

@@ -1,0 +1,180 @@
+namespace pdxh
+
+priv fn ensure_private_subdir(parent: std.os.DirFd, name: str, dev: u64) -> std.os.DirFd
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    try { parent.mkdir_at_bytes(name, 448)? } catch {
+        std.os.Errno { code } => { if code != std.os.EEXIST { fail std.sys.io_of(code, name) } },
+    }
+    open_private_subdir(parent, name, dev)?
+}
+
+priv fn open_private_subdir(parent: std.os.DirFd, name: str, dev: u64) -> std.os.DirFd
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let dir = try { beneath_dir(parent, name)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, name),
+    }
+    let st = try { dir.borrow().fstat()? } catch {
+        std.os.Errno { code } => { std.os.DirFd.close_quiet(move dir); fail std.sys.io_of(code, name) },
+    }
+    if std.sys.stat_dev(st) != dev || (std.sys.stat_mode(st) & 63) != 0 ||
+        std.os.current_euid() != .Some(std.sys.stat_uid(st)) {
+        std.os.DirFd.close_quiet(move dir)
+        fail std.sys.io(.Denied, name)
+    }
+    move dir
+}
+
+pub fn ensure_build_cache_at(base: str) needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let root = root_dir(base)?
+    defer std.os.DirFd.close_quiet(move root)
+    let dev = leaf_stat(root, ".")?.dev
+    let pdxh_dir = ensure_private_subdir(root, ".pdxh", dev)?
+    defer std.os.DirFd.close_quiet(move pdxh_dir)
+    let cache_dir = ensure_private_subdir(pdxh_dir, "build-cache", dev)?
+    defer std.os.DirFd.close_quiet(move cache_dir)
+    for sub in ["xdg", "target"] {
+        let child = ensure_private_subdir(cache_dir, sub, dev)?
+        std.os.DirFd.close_quiet(move child)
+    }
+}
+
+priv fn same_mount_entry(dir: std.os.DirFd, name: str) -> bool needs { LinuxFs, std.os.Libc } {
+    // O_PATH | O_NOFOLLOW | O_CLOEXEC with RESOLVE_BENEATH | RESOLVE_NO_XDEV:
+    // accepts regular files and symlinks on non-samefs OverlayFS while rejecting any mount crossing.
+    let flags = (0x200000 | std.os.o_nofollow() | std.os.O_CLOEXEC).to_u64()
+    let how: Vec<u64> = [flags, 0, 9]
+    provide { std.mem.Arena } {
+        let .Ok(path) = try std.ffi.CStr.from_str(name) else { return false }
+        let .Ok(raw) = try LinuxFs.openat2(437, dir.raw_fd().to_i64(), path, how, 24) else { return false }
+        std.os.close_quiet(std.os.from_raw(raw.to_i32()))
+        true
+    }
+}
+
+priv fn dir_bytes_bounded(dir: std.os.DirFd, dev: u64, depth: u64, stop_after: u64) -> u64
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    if depth > 64 { fail std.sys.io(.Denied, "cache depth") }
+    let entries = try { dir.list_dir()? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "build-cache"),
+    }
+    let total = 0u64
+    for e in entries {
+        let st = try { dir.fstatat(e.name, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT { continue }
+                fail std.sys.io_of(code, e.name)
+            },
+        }
+        let meta = std.sys.stat_meta(st)
+        if std.sys.stat_dev(st) != dev && (meta.kind == .Dir || !same_mount_entry(dir, e.name)) {
+            fail std.sys.io(.Denied, e.name)
+        }
+        if meta.kind == .Dir {
+            let sub = try { beneath_dir(dir, e.name)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, e.name),
+            }
+            defer std.os.DirFd.close_quiet(move sub)
+            let rem = if stop_after == std.u64.MAX { std.u64.MAX }
+                else if total > stop_after { 0 } else { stop_after - total }
+            total += dir_bytes_bounded(sub, dev, depth + 1, rem)?
+        } else {
+            total += meta.len
+        }
+        if total > stop_after { return total }
+    }
+    total
+}
+
+pub fn prepare_build_cache_bytes_at(base: str, limit_bytes: u64) -> u64
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let root = root_dir(base)?
+    defer std.os.DirFd.close_quiet(move root)
+    let dev = leaf_stat(root, ".")?.dev
+    let pdxh_dir = ensure_private_subdir(root, ".pdxh", dev)?
+    defer std.os.DirFd.close_quiet(move pdxh_dir)
+    let cache_dir = ensure_private_subdir(pdxh_dir, "build-cache", dev)?
+    defer std.os.DirFd.close_quiet(move cache_dir)
+    for sub in ["xdg", "target"] {
+        let child = ensure_private_subdir(cache_dir, sub, dev)?
+        std.os.DirFd.close_quiet(move child)
+    }
+    dir_bytes_bounded(cache_dir, dev, 0, limit_bytes)?
+}
+
+pub fn build_cache_bytes_at(base: str) -> u64 needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let root = root_dir(base)?
+    defer std.os.DirFd.close_quiet(move root)
+    let dev = leaf_stat(root, ".")?.dev
+    let cache_dir: Option<std.os.DirFd> = try { .Some(directory(root, ".pdxh/build-cache")?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?
+    }
+    let .Some(dir) = move cache_dir else { return 0 }
+    defer std.os.DirFd.close_quiet(move dir)
+    dir_bytes_bounded(dir, dev, 0, std.u64.MAX)?
+}
+
+priv fn wipe_children(dir: std.os.DirFd, dev: u64, depth: u64)
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    if depth > 64 { fail std.sys.io(.Denied, "cache depth") }
+    let entries = try { dir.list_dir()? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "build-cache"),
+    }
+    for e in entries {
+        let st = try { dir.fstatat(e.name, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT { continue }
+                fail std.sys.io_of(code, e.name)
+            },
+        }
+        let kind = std.sys.stat_meta(st).kind
+        if std.sys.stat_dev(st) != dev && (kind == .Dir || !same_mount_entry(dir, e.name)) {
+            fail std.sys.io(.Denied, e.name)
+        }
+        if kind == .Dir {
+            {
+                let sub = try { beneath_dir(dir, e.name)? } catch {
+                    std.os.Errno { code } => fail std.sys.io_of(code, e.name),
+                }
+                defer std.os.DirFd.close_quiet(move sub)
+                wipe_children(sub, dev, depth + 1)?
+            }
+            try { dir.unlink_at(e.name, 0x200)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, e.name),
+            }
+        } else {
+            try { dir.unlink_at(e.name, 0)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, e.name),
+            }
+        }
+    }
+}
+
+pub fn clean_build_cache_at(base: str) -> u64 needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let root = root_dir(base)?
+    defer std.os.DirFd.close_quiet(move root)
+    let dev = leaf_stat(root, ".")?.dev
+    let cache_dir: Option<std.os.DirFd> = try { .Some(directory(root, ".pdxh/build-cache")?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?
+    }
+    let .Some(dir) = move cache_dir else { return 0 }
+    defer std.os.DirFd.close_quiet(move dir)
+    let before = dir_bytes_bounded(dir, dev, 0, std.u64.MAX)?
+    for sub in ["xdg", "blood", "target"] {
+        // Include pre-0.0.23 stores in explicit cleanup without recreating them.
+        let child = try { open_private_subdir(dir, sub, dev)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => { continue },
+            _ => ?
+        }
+        defer std.os.DirFd.close_quiet(move child)
+        wipe_children(child, dev, 0)?
+        if sub == "blood" {
+            try { dir.unlink_at(sub, 0x200)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, sub),
+            }
+        }
+    }
+    try { dir.sync()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "sync") }
+    before
+}

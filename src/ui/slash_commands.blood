@@ -1,0 +1,220 @@
+namespace pdxh
+
+priv fn update_bar(run: Run) needs { Console, sql.Db } fails { sql.Error } {
+    let tier = if run.dry { "dry" } else if run.tier == .Tier1_ReadOnly { "read" }
+        else if run.tier == .Tier3_HostPrivileged { "host" } else { "chat" }
+    let count = sql.scalar<i64>("SELECT count(*) FROM tool_receipts WHERE session=? AND status=0", [sql.text(run.session)])?
+    Console.staged(run.escapes.len())
+    Console.status(tier, run.turn, estimate(run.context), run.context.limit, count)
+}
+
+priv fn committed_changes(session: str) -> Vec<ledger.Image> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<ledger.Image>("SELECT u.call_id,u.path,u.existed,u.original,u.expected FROM undo_blobs u JOIN tool_receipts r ON r.session=u.session AND r.turn=u.turn AND r.call_id=u.call_id AND r.target=u.path WHERE u.session=? AND r.status=0 ORDER BY u.seq",
+        [sql.text(session)])?
+    let net: Vec<ledger.Image> = []
+    for row in rows {
+        let found = for i in 0..net.len() {
+            if net[i].path == row.path {
+                net[i].expected = row.expected.clone()
+                break true
+            }
+        } else { false }
+        if !found { net.push(row.clone()) }
+    }
+    move net
+}
+
+priv fn show_changes(images: Vec<ledger.Image>, heading: str) -> bool needs { Console } {
+    let any = false
+    for img in images {
+        if img.existed && img.expected == img.original { continue }
+        if !any && !heading.is_empty() { Console.say(heading) }
+        let before = std.text.from_utf8_slice(img.original) ?? ""
+        let after = std.text.from_utf8_slice(img.expected) ?? ""
+        let name = if img.existed { img.path.clone() } else { "/dev/null" }
+        let delta = diff.format_unified(before, after, name, img.path, 3).to_str() ?? ""
+        Console.say(numbered(delta, before))
+        any = true
+    }
+    any
+}
+
+priv fn session_diff(run: Run) needs { sql.Db, Console } fails { sql.Error } {
+    let committed = show_changes(committed_changes(run.session)?, if run.dry { "Committed changes" } else { "" })
+    let staged: Vec<ledger.Image> = []
+    if run.dry {
+        // Keep the disk-to-overlay diff separate even for a previously committed
+        // path. Historical staged receipts do not belong to the live overlay.
+        for receipt in run.fs.changed { staged.push(ledger.staged(receipt)?) }
+    }
+    let pending = show_changes(staged, "Staged changes")
+    if !committed && !pending { Console.say("No changes") }
+}
+
+priv fn slash(mut run: Run, active_port: u16, input: str)
+    needs { Console, sql.Db, Changes, std.sys.Fs, gate.ApprovalGate, Verifier, std.sys.Env, std.sys.Process,
+        std.sys.Clock, std.sys.Random, std.os.Libc, LinuxFs, SandboxSys, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
+    fails { Problem, sql.Error, std.sys.IoError, std.Malformed, ConfigError } {
+    let n = input.find_from(" ", 0) ?? input.len()
+    let cmd = input[0..n]
+    let arg = input[n..input.len()].trim()
+    if cmd == "/clear" { Console.clear(); return }
+    if cmd == "/undo" {
+        if run.dry || run.tier == .Tier1_ReadOnly { fail .Denied }
+        let turn = if arg.is_empty() { run.turn } else { std.num.parse_i64(arg) ?? 0 }
+        if turn < 1 || turn > run.turn { fail .Invalid }
+        undo_turn(run.session, turn)?
+        Console.say("Restored turn $turn")
+        run.context.messages.push(message("user", "Turn $turn was rolled back. Read fresh stamps before editing."))
+    } else if cmd == "/discard" {
+        if !run.dry { fail .Denied }
+        for row in run.fs.changed { ledger.abandon(row)? }
+        run.fs = overlay()
+        Console.say("Discarded staged edits")
+        run.context.messages.push(message("user", "Staged changes discarded. Read the workspace again."))
+    } else if cmd == "/diff" {
+        session_diff(run)?
+        if run.dry && !run.fs.changed.is_empty() {
+            flush(mut run)?
+            Console.say("Staged edits committed")
+        }
+    } else if cmd == "/tier" {
+        if !run.fs.changed.is_empty() { Console.say("Pending edits · /diff to review"); return }
+        if arg == "read" { run.tier = .Tier1_ReadOnly }
+        else if arg == "host" { run.tier = .Tier3_HostPrivileged }
+        else if arg == "dry" || arg == "chat" { run.tier = .Tier2_WorkspaceWrite }
+        else { fail .Invalid }
+        run.dry = arg == "dry"
+        run.scopes.clear()
+        Console.say("Tier $arg")
+    } else if cmd == "/think" {
+        if arg.is_empty() { Console.say("Thinking ${run.context.thinking}"); return }
+        let .Some(norm) = normalize_thinking_mode(arg) else { fail .Invalid }
+        run.context.thinking = Console.policy(norm)
+        Console.say("Thinking $norm")
+    } else if cmd == "/skill" {
+        let body = load_skill(run.context, run.fs, arg)?
+        let entry = message("user", compact(scrub(body)))
+        if output_budget(run.context, estimate(run.context) + token_cost(entry)) == 0 {
+            Console.say("Skill exceeds context budget · /compact or /new")
+        } else {
+            run.context.messages.push(move entry)
+            Console.say("Loaded skill $arg")
+        }
+    } else if cmd == "/compact" || cmd == "/context" || cmd == "/stats" || cmd == "/budget" {
+        context_command(mut run, cmd, arg)?
+    } else if cmd == "/pending" {
+        Console.say(pending_command(mut run, arg)?)
+    } else if cmd == "/cache" {
+        if arg.is_empty() || arg == "status" { Console.say(cache_status_with(".", effective_sandbox_config(run.config))?) }
+        else if arg == "clean" {
+            if run.dry || run.tier == .Tier1_ReadOnly { fail .Denied }
+            Console.say(cache_clean_at(".")?)
+        }
+        else { fail .Invalid }
+    } else if cmd == "/doctor" {
+        if !arg.is_empty() { fail .Invalid }
+        let report = run_doctor(DoctorOptions { binary: "/proc/self/exe", base: ".", has_db: true, require_engine: false, port_override: active_port, config: .Some(run.config.clone()) })
+        Console.say(format_doctor(report).trim())
+    } else if cmd == "/trust" {
+        Console.say(handle_trust_subcommand(mut run, arg)?)
+    } else if cmd == "/prompts" {
+        if !arg.is_empty() { fail .Invalid }
+        Console.say(format_prompts_list(discover_prompts(".", run.config.repo_trusted)))
+    } else if cmd == "/verify" {
+        let task = if arg.is_empty() { "Verify the most recent task against the tool evidence." } else { arg.clone() }
+        match record_operator_verify(mut run, task)? {
+            .Pass => Console.say("Pass"),
+            .Hold(reason) => Console.say("Hold · $reason"),
+        }
+    } else {
+        Console.say("/sessions   /resume [id]   /new   /model [id|list]\n/rename [title]   /title <text>   /fork [title]   /rewind <turn> [--note \"...\"]\n/export [md|jsonl|json]   /delete   /pending [clear]   !<cmd>   !!<cmd>\n/undo [turn]   /diff   /discard   /tier read|dry|chat|host   /think [on|off|auto|default|verifier]\n/skill name   /prompts   /prompt <name> [args]   /trust [status|inspect|approve|revoke]\n/verify [task]   /cache [status|clean]   /doctor   /clear   /quit\n/context [history]   /compact [preview]   /budget   /stats")
+    }
+}
+
+priv fn redirect_turn(mut run: Run) needs { Console, std.sys.Fs }
+    fails { Problem, std.sys.IoError, std.Malformed } {
+    let update = Console.redirect()
+    let cancel = control_file(".pdxh/cancel")
+    if cancel { std.sys.Fs.remove(".pdxh/cancel")? }
+    if Console.interrupted() || cancel {
+        // Explicit keyboard intent wins. Do not carry a stale redirect into the next turn.
+        if control_file(".pdxh/steer") { std.sys.Fs.remove(".pdxh/steer")? }
+    } else if update.is_empty() && control_file(".pdxh/steer") {
+        update = consume_steer()?
+    }
+    if update.is_empty() { Console.say("Cancelled"); return }
+    Console.say("↳ $update")
+    run.context.messages.push(message("user", update))
+}
+
+priv fn conversation(mut run: Run, target: Model, input: str)
+    needs { Console, Changes, engine.Transport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db, std.sys.Clock,
+        http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }
+    fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, std.Malformed, sql.Error } {
+    probe_budget(mut run, target)
+    let prior_interrupted = run.interrupted
+    let prior_cuts = run.context.reductions.len()
+    let prior_msgs = run.context.messages.len()
+    run.turn += 1
+    run.interrupted = true
+    if !run.escapes.is_empty() {
+        run.context.messages.push(message("user", format_staged_escapes(run.escapes)))
+    }
+    run.prompts.push(run.context.messages.len())
+    run.context.messages.push(message("user", input))
+    sync_token_cache(mut run.context)
+    for round in 0..12 {
+        let changed = auto_compact(mut run)?
+        let used = estimate(run.context)
+        if output_budget(run.context, used) == 0 && round == 0 {
+            run.context.messages.truncate(prior_msgs)
+            run.context.msg_tokens.truncate(prior_msgs)
+            let _ = run.prompts.try_pop()
+            run.turn -= 1
+            run.interrupted = prior_interrupted
+            run.context.reductions.truncate(prior_cuts)
+            Console.say("Prompt exceeds context budget · shorten it, /compact or /new")
+            return
+        }
+        if round == 0 { run.escapes.clear() }
+        if changed {
+            Console.say("Compacted · ${reduction_text(run.context.reductions[run.context.reductions.len()-1])}")
+        }
+        if round == 0 && run.turn == 1 && run.title.is_empty() { run.title = derive_session_title(input) }
+        if round == 0 {
+            if run.turn == 1 || prior_interrupted {
+                ledger.checkpoint(run, target, true)?
+            } else {
+                ledger.begin_turn_light(run.session, run.turn)?
+            }
+        }
+        update_bar(run)?
+        if output_budget(run.context, used) == 0 {
+            Console.say("Context exhausted · completed tools saved · /compact or /new")
+            return
+        }
+        if pressure(run.context, used) >= run.context.budget.warn {
+            Console.say("Context pressure ${pressure(run.context, used)}% · /context")
+        }
+        let prior = run.context.messages.len()
+        let reply = try { exchange(mut run, target.id)? } catch {
+            engine.Error.Cancelled => {
+                redirect_turn(mut run)?
+                if run.context.messages.len() == prior { return }
+                Console.busy(true)
+                continue
+            },
+            _ => ?
+        }
+        if reply is .Some(text) { run.interrupted = false; Console.say(text); return }
+        for i in prior+1..run.context.messages.len() {
+            let m = std.json.Cursor.new(run.context.messages[i])
+            let id = m.str_or("tool_call_id", "")?
+            let output = m.str_or("content", "")?
+            Console.say("• $id\n$output")
+        }
+        if !Console.interrupted() { Console.busy(true) }
+    }
+    fail engine.Error.Limit
+}

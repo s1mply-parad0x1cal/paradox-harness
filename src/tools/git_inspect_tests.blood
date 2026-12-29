@@ -1,0 +1,87 @@
+namespace pdxh
+
+priv fn run_git_cmd(dir: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"])
+    cmd.args = args.clone()
+    cmd.timeout_ns = 15000000000
+    let out = std.sys.run_bytes(cmd, 65536)?
+    if out.status != .Code(0) { fail std.sys.io(.Invalid, "git fixture") }
+}
+
+test "git_inspect supports status diff log show blame blocks flag injection and never spills in read mode" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        run_git_cmd(root, ["init", "-q"])?
+        run_git_cmd(root, ["config", "user.name", "Tester"])?
+        run_git_cmd(root, ["config", "user.email", "tester@example.invalid"])?
+        run_git_cmd(root, ["config", "pdxh.internal", "GIT_CONFIG_SECRET_MARKER"])?
+        run_git_cmd(root, ["config", "credential.token", "ghp_secretvalue123456"])?
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/src/app.blood", "line1\nline2\nline3\nline4\n")?
+        run_git_cmd(root, ["add", "src/app.blood"])?
+        run_git_cmd(root, ["commit", "-q", "-m", "initial commit"])?
+
+        let big = ""
+        for i in 0..900 { big.push("entry line number $i for large diff truncation check\n") }
+        std.sys.write_text("$root/src/large.txt", big)?
+        std.sys.write_text("$root/src/app.blood", "line1\nline2_committed\nline3\nline4\n")?
+        run_git_cmd(root, ["add", "src/app.blood", "src/large.txt"])?
+        run_git_cmd(root, ["commit", "-q", "-m", "second commit"])?
+
+        std.sys.write_text("$root/src/app.blood", "line1_staged\nline2_committed\nline3\nline4\n")?
+        run_git_cmd(root, ["add", "src/app.blood"])?
+        std.sys.write_text("$root/src/app.blood", "line1_staged\nline2_committed\nline3_unstaged\nline4\n")?
+        std.sys.write_text("$root/.env", "API_KEY=hidden_env_value\n")?
+
+        provide { WorkspaceFs(root), WorkspaceChanges(root), sql.sqlite.Memory,
+            ReadOnlyGitShell(bin, root), DisabledVerifier, gate.HeadlessFailClosedGate } {
+            ledger.init()?
+            ledger.begin("g", 1)?
+            let run = Run { session: "g", turn: 1, tier: .Tier1_ReadOnly, fs: overlay(), context: freeze() }
+            assert run.context.tools.contains("\"git_inspect\"")
+
+            let st = execute(mut run, Call { id: "s1", tool: "git_inspect", op: "status" })?
+            assert st.status == 0 && st.output.contains("## ") && st.output.contains("src/app.blood")
+            assert !st.output.contains("GIT_CONFIG_SECRET_MARKER") && !st.output.contains("ghp_secretvalue")
+
+            let unstaged = execute(mut run, Call { id: "d1", tool: "git_inspect", op: "diff", path: "src/app.blood" })?
+            assert unstaged.status == 0 && unstaged.output.contains("+line3_unstaged") && !unstaged.output.contains("+line1_staged")
+
+            let staged = execute(mut run, Call { id: "d2", tool: "git_inspect", op: "diff", staged: true, path: "src/app.blood" })?
+            assert staged.status == 0 && staged.output.contains("+line1_staged")
+
+            let ranged = execute(mut run, Call { id: "d3", tool: "git_inspect", op: "diff", rev: "HEAD~1..HEAD", path: "src/app.blood" })?
+            assert ranged.status == 0 && ranged.output.contains("+line2_committed")
+
+            let log = execute(mut run, Call { id: "l1", tool: "git_inspect", op: "log", limit: 500 })?
+            assert log.status == 0 && log.output.contains("second commit") && log.output.contains("initial commit")
+
+            let show = execute(mut run, Call { id: "sh1", tool: "git_inspect", op: "show", rev: "HEAD" })?
+            assert show.status == 0 && show.output.contains("second commit") && show.output.contains("[middle omitted]")
+            assert !show.output.contains("[log: .pdxh/scratch/")
+
+            let blame = execute(mut run, Call { id: "b1", tool: "git_inspect", op: "blame", path: "src/app.blood", first: 1, last: 2 })?
+            assert blame.status == 0 && blame.output.contains("Tester")
+
+            let bad_revs: Vec<str> = ["--upload-pack=/bin/false", "--output=/tmp/x", "-n1", "HEAD:.env"]
+            for idx in 0..bad_revs.len() {
+                let inj = execute(mut run, Call { id: "bad_$idx", tool: "git_inspect", op: "diff", rev: bad_revs[idx].clone() })?
+                assert inj.status == 1 && inj.output.contains("error: invalid request")
+            }
+            assert execute(mut run, Call { id: "rng", tool: "git_inspect", op: "show", rev: "HEAD~1..HEAD" })?.status == 1
+            assert execute(mut run, Call { id: "blm_big", tool: "git_inspect", op: "blame", path: "src/app.blood", first: 1, last: 251 })?.status == 1
+            assert execute(mut run, Call { id: "cfg_path", tool: "git_inspect", op: "diff", path: ".git/config" })?.status == 1
+            assert execute(mut run, Call { id: "env_path", tool: "git_inspect", op: "diff", path: ".env" })?.status == 1
+
+            run.tier = .Tier0_PureSim
+            let sim = execute(mut run, Call { id: "sim1", tool: "git_inspect", op: "status" })?
+            assert sim.status == 1 && sim.output.contains("error: rejected")
+        }
+        assert !std.sys.Fs.exists("$root/.pdxh")?
+    }
+}

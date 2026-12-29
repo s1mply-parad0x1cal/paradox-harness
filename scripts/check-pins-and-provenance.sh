@@ -121,6 +121,19 @@ check_pins() {
     grep -Fq "placeholder: \"pdxh ${ver} (Blood ${tc})\"" "${root}/.github/ISSUE_TEMPLATE/bug_report.yml" || \
         fail_pin ".github/ISSUE_TEMPLATE/bug_report.yml placeholder does not match 'pdxh ${ver} (Blood ${tc})'"
 
+    local bf ns_count
+    local search_dirs=()
+    [[ -d "${root}/src" ]] && search_dirs+=("${root}/src")
+    [[ -d "${root}/tests" ]] && search_dirs+=("${root}/tests")
+    if [[ "${#search_dirs[@]}" -gt 0 ]]; then
+        while IFS= read -r -d '' bf; do
+            ns_count="$(grep -Ec '^[[:space:]]*namespace[[:space:]]+[A-Za-z0-9_.]+([[:space:]]|$)' "$bf" || true)"
+            if [[ "$ns_count" -ne 1 ]]; then
+                fail_pin "${bf#"${root}/"} declares ${ns_count} namespace block(s) (expected exactly 1)"
+            fi
+        done < <(find "${search_dirs[@]}" -type f -name '*.blood' -print0 | sort -z)
+    fi
+
     if [[ "$errs" -gt 0 ]]; then
         return 1
     fi
@@ -256,10 +269,12 @@ Package {
 }
 EOF
     cat > "${p}/src/main.blood" <<'EOF'
+namespace pdxh
 pub const VERSION: str = "1.0.0"
 fn v() -> str { "pdxh $VERSION (Blood 0.0.26)\n" }
 EOF
     cat > "${p}/src/main_tests.blood" <<'EOF'
+namespace pdxh
 fn t() -> str { "pdxh $VERSION (Blood 0.0.26)\n" }
 EOF
     cat > "${p}/scripts/bootstrap-toolchain.sh" <<'EOF'
@@ -272,6 +287,12 @@ EOF
     printf '      placeholder: "pdxh 1.0.0 (Blood 0.0.26)"\n' > "${p}/.github/ISSUE_TEMPLATE/bug_report.yml"
 
     check_pins "$p" >/dev/null
+    printf 'namespace pdxh\nnamespace pdxh.extra\n' > "${p}/src/multi.blood"
+    if check_pins "$p" >/dev/null 2>&1; then
+        echo "self-test failure: expected multi-namespace .blood file to fail --pins" >&2
+        return 1
+    fi
+    rm -f "${p}/src/multi.blood"
     printf 'pkgver=0.9.3\n' > "${p}/packaging/arch/PKGBUILD"
     if check_pins "$p" >/dev/null 2>&1; then
         echo "self-test failure: expected drifted PKGBUILD pkgver to fail --pins" >&2

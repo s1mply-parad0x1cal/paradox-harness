@@ -1,0 +1,124 @@
+namespace pdxh
+
+test "/rewind reverses post-turn WAL mutations refuses drifted files and exports 0600 md and jsonl" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.create_dir_mode("$root/.pdxh", 448)?
+        std.sys.Fs.create_dir_mode("$root/.pdxh/stage", 448)?
+        std.sys.write_text("$root/keep.txt", "t0\n")?
+        std.sys.write_text("$root/a.txt", "orig_a\n")?
+
+        let child_session = ""
+        provide { WorkspaceFs(root), WorkspaceChanges(root), sql.sqlite.Open(".pdxh/ledger.db", .{}),
+            NoShell, DisabledVerifier, Accept } {
+            open_ledger()?
+            let target = Model { id: "qwen-coder", port: 8123 }
+            let run = Run { session: "s_main", turn: 1, title: "debug tangent", fs: overlay(), context: freeze() }
+            let z0_prefix = run.context.prefix.clone()
+            let z0_tools = run.context.tools.clone()
+
+            // Turn 1: edit keep.txt (must survive rewind to T1).
+            run.prompts.push(run.context.messages.len())
+            run.context.messages.push(message("user", "turn one keep"))
+            ledger.checkpoint(run, target, true)?
+            let r_keep = execute(mut run, Call { id: "k0", tool: "fs_read", path: "keep.txt" })?
+            assert r_keep.status == 0
+            let e_keep = execute(mut run, Call { id: "k1", tool: "fs_edit", path: "keep.txt", tag: stamp("t0\n"), old: "t0", content: "t1_kept" })?
+            assert e_keep.status == 0
+            run.context.messages.push(message("assistant", "turn one done"))
+            ledger.checkpoint(run, target, false)?
+
+            // Turn 2: edit a.txt + record a failed check.
+            run.turn = 2
+            run.prompts.push(run.context.messages.len())
+            run.context.messages.push(message("user", "turn two dead end"))
+            ledger.checkpoint(run, target, true)?
+            let _ = execute(mut run, Call { id: "a0", tool: "fs_read", path: "a.txt" })?
+            let e_a1 = execute(mut run, Call { id: "a1", tool: "fs_edit", path: "a.txt", tag: stamp("orig_a\n"), old: "orig_a", content: "bad_a_t2" })?
+            assert e_a1.status == 0
+            let bad_sh = execute(mut run, Call { id: "sh_fail", tool: "shell_exec", command: "cargo test", timeout_ms: 1000 })?
+            assert bad_sh.status == 1
+            run.context.messages.push(message("assistant", "turn two failed"))
+            ledger.checkpoint(run, target, false)?
+
+            // Turn 3: edit a.txt again and create b.txt.
+            run.turn = 3
+            run.prompts.push(run.context.messages.len())
+            run.context.messages.push(message("user", "turn three deeper dead end"))
+            ledger.checkpoint(run, target, true)?
+            let e_a2 = execute(mut run, Call { id: "a2", tool: "fs_edit", path: "a.txt", tag: stamp("bad_a_t2\n"), old: "bad_a_t2", content: "bad_a_t3" })?
+            assert e_a2.status == 0
+            let w_b = execute(mut run, Call { id: "b1", tool: "fs_write", path: "b.txt", content: "temp_b\n" })?
+            assert w_b.status == 0
+            run.context.messages.push(message("assistant", "turn three still broken"))
+            run.context.metrics = engine.Metrics {
+                messages: run.context.messages.len(), reductions: 0, policy: "default",
+                usage: .Some(engine.Usage { prompt: 512, generated: 24, cached: .Some(300), reasoning: .None }),
+                first_ns: 12000000, elapsed_ns: 48000000,
+            }
+            ledger.checkpoint(run, target, false)?
+
+            // Drift refusal: external edit to b.txt MUST abort /rewind before mutating a.txt or forking!
+            std.sys.write_text("b.txt", "EXTERNAL_DRIFT\n")?
+            let (_, parsed_note) = parse_rewind_args("1 --note \"abandoned tangent; token=secret123\"")?
+            assert parsed_note.contains("[redacted]") && !parsed_note.contains("secret123")
+            let drifted: Option<str> = try rewind_session(mut run, target, 1, parsed_note)
+            assert drifted.is_none()
+            assert std.sys.Fs.read_text("a.txt")? == "bad_a_t3\n"
+            assert ledger.history()?.len() == 1
+
+            // Restore b.txt to committed T3 bytes and execute /rewind 1 --note "...".
+            std.sys.write_text("b.txt", "temp_b\n")?
+            let (rt, clean_note) = parse_rewind_args("1 --note \"wrong parser assumption\"")?
+            assert rt == 1
+            child_session = rewind_session(mut run, target, rt, clean_note)?
+
+            // Verify disk synchronized: T1 keep.txt preserved, T2..T3 a.txt restored & b.txt removed!
+            assert std.sys.Fs.read_text("keep.txt")? == "t1_kept\n"
+            assert std.sys.Fs.read_text("a.txt")? == "orig_a\n"
+            assert !std.sys.Fs.exists("b.txt")?
+
+            // Verify forked session anchored at T1 with intact Zone 0 and Zone 1 rewind summary!
+            let rewound = ledger.restore(child_session)?
+            assert rewound.turn == 1 && rewound.parent_session == "s_main" && rewound.fork_turn == 1
+            assert rewound.context.prefix == z0_prefix && rewound.context.tools == z0_tools
+            assert rewound.context.metrics.usage.is_none()
+            let last_msg = rewound.context.messages[rewound.context.messages.len() - 1]
+            assert last_msg.contains("[rewind summary from turns 2..3]")
+            assert last_msg.contains("a.txt") && last_msg.contains("b.txt")
+            assert last_msg.contains("sh_fail") && last_msg.contains("wrong parser assumption")
+
+            // Verify export_session writes 0600 md and jsonl with diffs, stamps, rewind markers, and zero leaks.
+            let md_path = export_session(rewound, "md", "")?
+            assert md_path == ".pdxh/exports/$child_session.md"
+            assert (std.sys.Fs.lstat(md_path)?.mode & 63) == 0
+            let md_body = std.sys.Fs.read_text(md_path)?
+            assert md_body.contains("fork: s_main @ T1") && md_body.contains("[rewind summary from turns 2..3]")
+            assert !md_body.contains(z0_prefix) && !md_body.contains("\x1b")
+
+            let parent_snap = ledger.verified("s_main")?
+            let parent_md = export_session(parent_snap, "md", "")?
+            let parent_md_body = std.sys.Fs.read_text(parent_md)?
+            assert parent_md_body.contains("## receipts") && parent_md_body.contains("+t1_kept") && parent_md_body.contains("## telemetry")
+        }
+
+        // Verify CLI `pdxh export <session> --format jsonl` produces valid 0600 NDJSON lines.
+        let exp_cmd = std.sys.command(bin)
+        exp_cmd.cwd = root.clone()
+        exp_cmd.args = ["export", "s_main", "--format", "jsonl"]
+        let exp_out = std.sys.run_bytes(exp_cmd, 8192)?
+        assert exp_out.status == .Code(0)
+        let jsonl_rel = std.text.from_utf8_slice(exp_out.stdout)?.trim()
+        assert jsonl_rel == ".pdxh/exports/s_main.jsonl"
+        let jsonl_full = "$root/$jsonl_rel"
+        assert (std.sys.Fs.lstat(jsonl_full)?.mode & 63) == 0
+        let jsonl_text = std.sys.Fs.read_text(jsonl_full)?
+        assert jsonl_text.contains("\"type\":\"session\"") && jsonl_text.contains("\"type\":\"receipt\"") && jsonl_text.contains("\"type\":\"metrics\"")
+        for line in jsonl_text.lines() {
+            if !line.trim().is_empty() { assert (try std.json.Cursor.new(line).raw()).is_ok() }
+        }
+    }
+}

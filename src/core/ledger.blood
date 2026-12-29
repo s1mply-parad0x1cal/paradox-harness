@@ -129,3 +129,12 @@ pub fn staged(r: pdxh.gate.ToolReceipt) -> Image needs { sql.Db } fails { sql.Er
     sql.query_one<Image>("SELECT call_id,path,existed,original,expected FROM undo_blobs WHERE session=? AND turn=? AND call_id=? AND path=?",
         [sql.text(r.session), sql.int(r.turn), sql.text(r.call_id), sql.text(r.target)])?
 }
+
+pub fn default_model() -> Option<pdxh.Model> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<pdxh.Model>("SELECT port,id FROM model_default WHERE slot=1", [])?
+}
+
+pub fn remember_model(model: pdxh.Model) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT OR REPLACE INTO model_default(slot,port,id) VALUES(1,?,?)",
+        [sql.int(model.port.to_i64()), sql.text(model.id)])?
+}

@@ -38,7 +38,7 @@ operator approval gates.
      loopback, terminate TLS or authenticate transport outside `pdxh` using audited tools (`ssh -L`,
      WireGuard, Caddy, nginx, or HAProxy).
 
-2. **Pinned VFS & Transactional File Publication (`src/ffi/posix.blood`)**
+2. **Pinned VFS & Transactional File Publication (`src/ffi/pinned_vfs.blood`, `src/ffi/staged_publish.blood`)**
    - Every workspace file access resolves beneath a pinned root `DirFd` via
      `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`. Symlinks, mount-point crossings (`st_dev`
      mismatch), special files, and multiply linked regular files (`st_nlink != 1`) are rejected.
@@ -77,7 +77,8 @@ operator approval gates.
 
 5. **Secret Scrubbing & Terminal Injection Hygiene**
    - Tool outputs, startup files, titles, compaction markers, verifier evidence, and exports pass
-     through heuristic credential and multiline PEM private-key redaction (`src/tools/output.blood`)
+     through heuristic credential and multiline PEM private-key redaction (`src/tools/scrub.blood`,
+     `src/tools/output.blood`)
      before entering context or `.pdxh/scratch/` / `.pdxh/exports/` (`0600` create-only).
    - All terminal rendering and plain-text outputs strip ANSI/OSC/DCS/control sequences derived
      from model text, tool outputs, or workspace filenames.

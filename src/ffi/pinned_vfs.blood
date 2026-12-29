@@ -1,0 +1,293 @@
+namespace pdxh
+
+// Linux openat2(2). The kernel enforces the complete lookup, including
+// same-device bind mounts which cannot be distinguished by st_dev.
+pub shareable extern service LinuxFs {
+    fn lease(fd: i32, ...op: i32, arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn statx(dir: i32, path: std.ffi.CStr, flags: i32, mask: u32, @ptr mut result: [u64]) -> i32 fails { std.os.Errno } = "statx"
+    fn link(fd: i32, src: std.ffi.CStr, dest: i32, name: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "linkat"
+    fn openat2(nr: i64, ...dir: i64, path: std.ffi.CStr, @ptr how: [u64], size: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn rename(dir: i32, src: std.ffi.CStr, dest_dir: i32, dest: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameat2"
+}
+
+priv fn beneath(dir: std.os.DirFd, name: str, flags: i32, mode: u32) -> i32 needs { LinuxFs } fails { std.os.Errno } {
+    // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV
+    let how: Vec<u64> = [(flags | std.os.O_CLOEXEC).to_u64(),
+        if (flags & (std.os.O_CREAT | 0x400000)) == 0 { 0 } else { mode.to_u64() }, 13]
+    provide { std.mem.Arena } {
+        let .Ok(path) = try std.ffi.CStr.from_str(name) else { fail std.os.Errno { code: std.os.EINVAL } }
+        LinuxFs.openat2(437, dir.raw_fd().to_i64(), path, how, 24)?.to_i32()
+    }
+}
+
+priv fn beneath_dir(dir: std.os.DirFd, name: str) -> std.os.DirFd needs { std.os.Libc, LinuxFs } fails { std.os.Errno } {
+    std.os.DirFd.from_raw(beneath(dir, name, std.os.o_directory(), 0)?)
+}
+
+// Only pass single components to *at. Keep the directory alive until the
+// operation finishes, even if another process renames an ancestor.
+priv fn components(path: str) -> Vec<str> fails { std.sys.IoError } {
+    if path.len() > 4096 || path.contains("\0") || path.is_empty() { fail std.sys.io(.Invalid, path) }
+    let parts = path.split("/")
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." { fail std.sys.io(.Denied, path) }
+    }
+    move parts
+}
+
+priv fn root_dir(base: str) -> std.os.DirFd needs { std.os.Libc } fails { std.sys.IoError } {
+    try { std.os.DirFd.open_dir_nofollow(base)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, base),
+    }
+}
+
+priv fn descend(root: std.os.DirFd, parts: Vec<str>, count: u64) -> std.os.DirFd
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let device = leaf_stat(root, ".")?.dev
+    let dir = try { root.open_dir_at_nofollow(".")? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "."),
+    }
+    for i in 0..count {
+        let next = try { beneath_dir(dir, parts[i])? } catch {
+            std.os.Errno { code } => {
+                std.os.DirFd.close_quiet(move dir)
+                fail std.sys.io_of(code, parts[i])
+            },
+        }
+        std.os.DirFd.close_quiet(move dir)
+        dir = move next
+        let st = try { dir.borrow().fstat()? } catch {
+            std.os.Errno { code } => {
+                std.os.DirFd.close_quiet(move dir)
+                fail std.sys.io_of(code, parts[i])
+            },
+        }
+        let private_dir = parts[0] == ".pdxh"
+        if std.sys.stat_dev(st) != device || (private_dir &&
+            ((std.sys.stat_mode(st) & 63) != 0 || std.os.current_euid() != .Some(std.sys.stat_uid(st)))) {
+            std.os.DirFd.close_quiet(move dir)
+            fail std.sys.io(.Denied, parts[i])
+        }
+    }
+    move dir
+}
+
+priv fn directory(root: std.os.DirFd, path: str) -> std.os.DirFd
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let parts: Vec<str> = if path == "." { [] } else { components(path)? }
+    descend(root, parts, parts.len())?
+}
+
+priv fn leaf_stat(dir: std.os.DirFd, name: str) -> std.sys.Stat
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let st = try { dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, name),
+    }
+    let meta = std.sys.stat_meta(st)
+    if meta.kind == .File && std.sys.stat_nlink(st) != 1 { fail std.sys.io(.Denied, name) }
+    meta
+}
+
+priv fn pinned_stat(root: std.os.DirFd, path: str) -> std.sys.Stat
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    if path == "." { return leaf_stat(root, ".")? }
+    let parts = components(path)?
+    let dir = descend(root, parts, parts.len() - 1)?
+    defer std.os.DirFd.close_quiet(move dir)
+    leaf_stat(dir, parts[parts.len() - 1])?
+}
+
+priv fn open_regular(dir: std.os.DirFd, leaf: str, how: std.sys.OpenHow, mode: u32) -> std.os.Fd
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let flags = std.sys.open_flags(how) | std.os.o_nofollow() | std.os.O_NONBLOCK
+    // Never truncate a file before validating the opened inode.
+    if (flags & std.os.O_TRUNC) != 0 { fail std.sys.io(.Denied, leaf) }
+    let fd = try { std.os.from_raw(beneath(dir, leaf, flags, mode)?) } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, leaf),
+    }
+    errdefer std.os.close_quiet(move fd)
+    let st = try { fd.fstat()? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, leaf),
+    }
+    if std.sys.stat_meta(st).kind != .File || std.sys.stat_nlink(st) != 1 {
+        fail std.sys.io(.Denied, leaf)
+    }
+    move fd
+}
+
+priv fn pinned_open(root: std.os.DirFd, path: str, how: std.sys.OpenHow, mode: u32) -> std.os.Fd
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let parts = components(path)?
+    let dir = descend(root, parts, parts.len() - 1)?
+    defer std.os.DirFd.close_quiet(move dir)
+    confirm_parent(root, dir, parts)?
+    let fd = open_regular(dir, parts[parts.len()-1], how, mode)?
+    errdefer std.os.close_quiet(move fd)
+    confirm_parent(root, dir, parts)?
+    let st = try { fd.fstat()? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    if parts[0] == ".pdxh" && ((std.sys.stat_mode(st) & 63) != 0 ||
+        std.os.current_euid() != .Some(std.sys.stat_uid(st))) { fail std.sys.io(.Denied, path) }
+    let actual = std.sys.stat_meta(st)
+    if actual.file_id().is_none() || actual.file_id() != leaf_stat(dir, parts[parts.len()-1])?.file_id() {
+        fail std.sys.io(.Denied, path)
+    }
+    move fd
+}
+
+priv fn read_fd(fd: std.os.Fd, path: str, max: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.stat_fd(fd)?.len > max { fail std.sys.io_of(std.os.EFBIG, path) }
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some_max(fd, mut buf, max + 1 - buf.len())? > 0 {
+        if buf.len() > max { fail std.sys.io_of(std.os.EFBIG, path) }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn pinned_read(root: std.os.DirFd, path: str) -> Vec<u8>
+    needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { std.sys.IoError } {
+    let fd = pinned_open(root, path, .Read, 0)?
+    defer std.os.close_quiet(move fd)
+    read_fd(fd, path, if path == ".pdxh/steer" { 8192 } else if path.starts_with(".pdxh/scratch/") { 16777216 } else { 1048576 })?
+}
+
+priv fn pinned_list(root: std.os.DirFd, path: str) -> Vec<std.sys.DirEntry>
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let dir = directory(root, path)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let entries = try { dir.list_dir()? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    if path != "." {
+        let parts = components(path)?
+        parts.push(".")
+        confirm_parent(root, dir, parts)?
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    move entries
+}
+
+priv fn pinned_mkdir(root: std.os.DirFd, path: str, mode: u32)
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let parts = components(path)?
+    let dir = descend(root, parts, parts.len() - 1)?
+    defer std.os.DirFd.close_quiet(move dir)
+    try { dir.mkdir_at_bytes(parts[parts.len() - 1], mode)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+}
+
+priv fn rename_checked(src: std.os.DirFd, from_name: str, dest: std.os.DirFd, to_name: str, replace: bool)
+    needs { LinuxFs } fails { std.sys.IoError } {
+    provide { std.mem.Arena } {
+        try {
+            let a = std.ffi.CStr.from_str(from_name)?
+            let b = std.ffi.CStr.from_str(to_name)?
+            // Only verified replacements may clobber a destination.
+            let _ = LinuxFs.rename(src.raw_fd(), a, dest.raw_fd(), b, if replace { 0 } else { 1 })?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, to_name),
+            std.Malformed { .. } => fail std.sys.io(.Invalid, to_name),
+        }
+    }
+}
+
+// Rename changes ctime. Require all other metadata, including identity, to
+// match. leaf_stat also rejects newly introduced hard links.
+priv fn matches_entry(dir: std.os.DirFd, name: str, old: std.sys.Stat) -> bool needs { std.os.Libc, LinuxFs } {
+    let .Ok(now) = try leaf_stat(dir, name) else { return false }
+    old.file_id().is_some() && now.file_id() == old.file_id() && now.kind == .File &&
+        now.mode == old.mode && now.modified == old.modified && now.len == old.len
+}
+
+priv fn unlink_known(root: std.os.DirFd, name: str, old: std.sys.Stat)
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    if !matches_entry(root, name, old) { fail std.sys.io(.Denied, name) }
+    try { root.unlink_at(name, 0)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, name),
+    }
+}
+
+// Resolve the parent in one kernel lookup, rooted at the original workspace.
+priv fn confirm_parent(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>)
+    needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let parents = parts.clone()
+    let _ = parents.pop() ?? ""
+    let path = if parents.is_empty() { "." } else { std.text.join(parents, "/") }
+    let fresh = try { beneath_dir(root, path)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    defer std.os.DirFd.close_quiet(move fresh)
+    let id = leaf_stat(dir, ".")?.file_id()
+    if id.is_none() || id != leaf_stat(fresh, ".")?.file_id() { fail std.sys.io(.Denied, "parent changed") }
+}
+
+priv fn os_text(path: std.path.OsPath) -> str fails { std.sys.IoError } {
+    try { path.to_str()? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "path") }
+}
+
+/// Confines `std.sys.Fs` calls to single-link regular files and directories beneath `base` via `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV)`, denying unpinned path operations.
+pub layer WorkspaceFs(base: str): std.sys.Fs needs { std.sys.Fs, std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let root: std.os.DirFd = root_dir(base)?
+    defer std.os.DirFd.close_quiet(move root)
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { pinned_read(root, path)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        std.text.from_utf8(pinned_read(root, path)?)?
+    }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        into.push_bytes(pinned_read(root, path)?)
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { pinned_write(root, path, bytes)? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { pinned_list(root, dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { pinned_stat(root, path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        try { let _ = pinned_stat(root, path)?; true } catch {
+            std.sys.IoError { kind: .NotFound, .. } => false,
+            _ => ?
+        }
+    }
+    fn remove(path: str) fails { std.sys.IoError } { pinned_remove(root, path)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { pinned_mkdir(root, path, mode)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        pinned_open(root, path, how, 384)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        pinned_open(root, os_text(path)?, how, mode & 384)?
+    }
+    fn sync_dir_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        let dir = directory(root, os_text(path)?)?
+        defer std.os.DirFd.close_quiet(move dir)
+        try { dir.sync()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "sync") }
+    }
+
+    // Forward descriptor operations only. An unimplemented path operation must
+    // never fall through to the ambient SystemFs.
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, to) }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { fail std.sys.io(.Denied, path) }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { fail std.sys.io(.Denied, path) }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, path) }
+    fn remove_tree(path: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, path) }
+    fn copy_file_with(r#from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, to)
+    }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "read_into_os")
+    }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } { fail std.sys.io(.Denied, "write_os") }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { pinned_stat(root, os_text(path)?)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { fail std.sys.io(.Denied, "stat_follow_os") }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { fail std.sys.io(.Denied, "exists_os") }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Denied, "remove_os") }
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Denied, "rename_os") }
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Denied, "link_os") }
+    fn symlink(target: str, link: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, link) }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { fail std.sys.io(.Denied, "create_dir_mode_os") }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { fail std.sys.io(.Denied, "mmap_ro_os") }
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } { fail std.sys.io(.Denied, dir) }
+    fn exchange(r#from: str, to: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, to) }
+    fn set_times(path: str, a: std.sys.FileTime, m: std.sys.FileTime) fails { std.sys.IoError } { fail std.sys.io(.Denied, path) }
+    fn set_times_nofollow(path: str, a: std.sys.FileTime, m: std.sys.FileTime) fails { std.sys.IoError } { fail std.sys.io(.Denied, path) }
+    ..
+}

@@ -1,0 +1,91 @@
+namespace pdxh
+
+test "split verifier routes /verify to PDXH_VERIFIER_PORT preserves primary u.prompt anchor and /model switches live with identical Zone 0" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, LinuxFs } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let bin = std.sys.Fs.resolve("pdxh")?
+        std.sys.write_text("${tmp.path()}/a.txt", "verified-payload\n")?
+
+        let primary = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move primary)
+        let verifier = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move verifier)
+        let p_port = std.sys.Net.local_port(primary)?
+        let v_port = std.sys.Net.local_port(verifier)?
+
+        // Verify doctor probes split verifier port and fails closed on invalid PDXH_VERIFIER_PORT.
+        let bad_doc = std.sys.command(bin)
+        bad_doc.cwd = tmp.path()
+        bad_doc.env = .Some(["PATH=/usr/bin:/bin", "PDXH_ENGINE_PORT=$p_port", "PDXH_VERIFIER_PORT=99999"])
+        bad_doc.args = ["doctor", "--json"]
+        let bad_out = std.sys.run_bytes(bad_doc, 32768)?
+        assert bad_out.status == .Code(1)
+        assert std.text.from_utf8_slice(bad_out.stdout)?.contains("verifier.endpoint")
+
+        let opts = pty.SpawnOptions {
+            cwd: tmp.path(),
+            env: .Clear([
+                ("PDXH_ENGINE_PORT", "$p_port"),
+                ("PDXH_VERIFIER_PORT", "$v_port"),
+                ("PDXH_VERIFIER_MODEL", "qwen-verifier-2b"),
+            ]),
+        }
+        let p = pty.Pty.spawn(bin, ["chat", "primary-a", "read a.txt"], opts)?
+        defer dispose_pty(move p)
+
+        let cat_json = "{\"data\":[{\"id\":\"primary-a\",\"context_length\":32768},{\"id\":\"primary-b\",\"context_length\":131072}]}"
+        serve_catalog(primary, cat_json)?
+
+        let req1 = ""
+        let read_args = std.json.encode("{\"path\":\"a.txt\"}")
+        let call_ev = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"r1\",\"function\":{\"name\":\"fs_read\",\"arguments\":$read_args}}]}}]}\n\ndata: [DONE]\n\n"
+        let fd1 = fixture_request(primary, mut req1, call_ev)?
+        defer std.sys.Net.close_quiet(move fd1)
+
+        let req2 = ""
+        let ans_ev = "data: {\"choices\":[{\"delta\":{\"content\":\"read complete\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":940,\"completion_tokens\":6,\"prompt_tokens_details\":{\"cached_tokens\":800}}}\n\ndata: [DONE]\n\n"
+        let fd2 = fixture_request(primary, mut req2, ans_ev)?
+        defer std.sys.Net.close_quiet(move fd2)
+        let _ = until(mut p, "read complete")?
+
+        let z0_sys = std.json.Cursor.new(req2).field("messages")?.index(0)?.raw()?
+        let z0_tools = std.json.Cursor.new(req2).field("tools")?.raw()?
+
+        // /verify hits ONLY the verifier listener with qwen-verifier-2b, leaving primary u.prompt=940 intact!
+        p.write_all("/verify confirm a.txt was read\r")?
+        let v_req = ""
+        let v_ev = "data: {\"choices\":[{\"delta\":{\"content\":\"Pass\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":32}}}\n\ndata: [DONE]\n\n"
+        let vfd = fixture_request(verifier, mut v_req, v_ev)?
+        defer std.sys.Net.close_quiet(move vfd)
+        assert v_req.contains("\"model\":\"qwen-verifier-2b\"")
+        let _ = until(mut p, "Pass")?
+
+        p.write_all("/stats\r")?
+        let stats_view = until(mut p, "Last verifier")?
+        assert stats_view.contains("prompt 940") && stats_view.contains("cached 800")
+        assert stats_view.contains("qwen-verifier-2b:$v_port") && stats_view.contains("prompt 64")
+
+        // Live mid-session /model <id> switch updates model + context window without mutating Zone 0!
+        p.write_all("/model primary-b\r")?
+        serve_catalog(primary, cat_json)?
+        let switched_view = until(mut p, "Switched model to primary-b")?
+        assert switched_view.contains("131072")
+
+        p.write_all("second turn after switch\r")?
+        let req3 = ""
+        let fd3 = fixture_request(primary, mut req3, fixture_answer())?
+        defer std.sys.Net.close_quiet(move fd3)
+        assert req3.contains("\"model\":\"primary-b\"")
+        assert std.json.Cursor.new(req3).field("messages")?.index(0)?.raw()? == z0_sys
+        assert std.json.Cursor.new(req3).field("tools")?.raw()? == z0_tools
+        let _ = until(mut p, "finished")?
+        leave_session(mut p)?
+
+        provide { sql.sqlite.Open("${tmp.path()}/.pdxh/ledger.db", .{}) } {
+            let rows = ledger.history()?
+            assert rows.len() == 1 && rows[0].model == "primary-b"
+            assert sql.scalar<i64>("SELECT count(*) FROM tool_receipts WHERE tool='verifier' AND status=0", [])? == 1
+        }
+    }
+}

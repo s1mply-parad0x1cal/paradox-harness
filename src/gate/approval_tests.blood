@@ -1,7 +1,16 @@
 namespace pdxh.gate
 
-// PeerOnly advances the simulated clock once per poll. Leave the real peer
-// queued through two failed accepts, then let the live Unix provider handle it.
+// SimApprovalPoll advances the virtual clock once per poll without real wall-clock sleeps.
+// Leave the real peer queued through two failed accepts, then let the live Unix provider handle it.
+priv layer SimApprovalPoll: ApprovalInput needs { std.sim.ClockCtrl } {
+    fn poll(fd: i32, writing: bool) -> (bool, Option<Reply>) {
+        let _ = fd
+        let _ = writing
+        std.sim.ClockCtrl.sleep(10000000)
+        (true, .None)
+    }
+}
+
 priv layer AcceptFault(code: i32): std.sys.Unix needs { std.sys.Unix, std.sim.ClockCtrl } {
     fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         if std.sim.ClockCtrl.sleeps() <= 2 { fail std.sys.io_of(code, "accept") }
@@ -27,7 +36,7 @@ test "Unix approval retries transient accepts and serves the same nonce" {
             defer std.sys.Net.close_quiet(move client)
             let request = Request { session: "s", turn: 1, call_id: "a", scope: "test", nonce: "nonce-$code" }
             std.sys.Net.send(client, "{\"decision\":\"allow_once\",\"nonce\":\"nonce-$code\"}\n")?
-            provide { std.sim.SimClockStore(), std.sim.SimClock, PeerOnly, AcceptFault(code) } {
+            provide { std.sim.SimClockStore(), std.sim.SimClock, SimApprovalPoll, AcceptFault(code) } {
                 assert await_approval(listener, uid, request, std.sys.Clock.now())? == .AllowOnce
                 assert std.sim.ClockCtrl.sleeps() >= 5
             }
@@ -38,10 +47,10 @@ test "Unix approval retries transient accepts and serves the same nonce" {
     }
 }
 
-priv layer KeyAfterRetry: ApprovalInput needs { std.sys.Clock, std.sim.ClockCtrl } {
+priv layer KeyAfterRetry: ApprovalInput needs { std.sim.ClockCtrl } {
     fn poll(fd: i32, writing: bool) -> (bool, Option<Reply>) {
         assert fd >= 0 && !writing
-        std.sys.Clock.sleep(std.time.millis(10))
+        std.sim.ClockCtrl.sleep(10000000)
         if std.sim.ClockCtrl.sleeps() == 2 { return (true, .Some(.AllowOnce)) }
         (true, .None)
     }
@@ -66,13 +75,13 @@ test "Unix approval retains the deadline on transient errors and stops on fatal 
         defer std.sys.Net.close_quiet(move listener)
         defer std.sys.Net.close_quiet(move peer)
         let request = Request { session: "s", turn: 1, call_id: "a", scope: "test", nonce: "n" }
-        provide { std.sim.SimClockStore(), std.sim.SimClock, PeerOnly, AcceptFault(std.os.ECONNABORTED) } {
+        provide { std.sim.SimClockStore(), std.sim.SimClock, SimApprovalPoll, AcceptFault(std.os.ECONNABORTED) } {
             let start = std.sys.Clock.now()
             std.sim.ClockCtrl.advance(29980000000)
             assert await_approval(listener, 0, request, start)? == .Reject
             assert std.sim.ClockCtrl.sleeps() == 2
         }
-        provide { std.sim.SimClockStore(), std.sim.SimClock, PeerOnly, AcceptFault(std.os.EBADF) } {
+        provide { std.sim.SimClockStore(), std.sim.SimClock, SimApprovalPoll, AcceptFault(std.os.EBADF) } {
             let result = try await_approval(listener, 0, request, std.sys.Clock.now())
             assert result.is_err() && std.sim.ClockCtrl.sleeps() == 1
         }

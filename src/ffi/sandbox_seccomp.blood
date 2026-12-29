@@ -1,0 +1,130 @@
+namespace pdxh
+
+pub extern service SandboxSys {
+    fn memory(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
+    fn seal(fd: i32, ...op: i32, bits: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn unshare(flags: i32) -> i32 fails { std.os.Errno } = "unshare"
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    fn quit(code: i32) = "_exit"
+    fn wait(pid: i32, @ptr mut status: [i32], flags: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn pidfd(pid: i32, flags: u32) -> i32 fails { std.os.Errno } = "pidfd_open"
+    fn send(fd: i32, sig: i32, info: u64, flags: u32) -> i32 fails { std.os.Errno } = "pidfd_send_signal"
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn poll(@ptr mut events: [i32], n: u64, ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn limit(resource: i32, @ptr limits: [u64]) -> i32 fails { std.os.Errno } = "setrlimit"
+    fn control(op: i32, ...a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
+    fn mount(src: std.ffi.CStr, dest: std.ffi.CStr, kind: std.ffi.CStr, flags: u64, options: std.ffi.CStr) -> i32 fails { std.os.Errno } = "mount"
+    fn mount_setattr(nr: i64, ...dir: i64, path: std.ffi.CStr, flags: u64, @ptr attr: [u64], size: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn detach(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "umount2"
+    fn pivot(n: i64, ...new_root: std.ffi.CStr, old: std.ffi.CStr) -> i64 fails { std.os.Errno } = "syscall"
+    fn cd(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir"
+    fn mode(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn close_range(first: u32, last: u32, flags: i32) -> i32 fails { std.os.Errno } = "close_range"
+    fn exec(path: std.ffi.CStr, @ptr args: [u64], @ptr env: [u64]) -> i32 fails { std.os.Errno } = "execve"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn write_program(fd: i32, @ptr data: [u64], length: u64) -> i64 fails { std.os.Errno } = "write"
+    fn map(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn unmap(addr: u64, len: u64) -> i32 = "munmap"
+    fn seccomp(op: i32, ...mode: u64, @ptr prog: [u64], c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
+}
+
+// Classic BPF sock_filter is { u16 code, u8 jt, u8 jf, u32 k } on Linux x86-64.
+// Validate AUDIT_ARCH first. Reject every syscall outside the native list,
+// including the x32 ABI, sockets, mount, ptrace, unshare and io_uring.
+priv fn filter() needs { SandboxSys, std.os.Libc } fails { std.os.Errno } {
+    let program: Vec<u64> = [
+        0x0000000400000020, 0xc000003e00010015, 0x8000000000000006,
+        0x0000000000000020,
+        // prctl: do not allow PID 1 to change PR_SET_PDEATHSIG.
+        0x0000009d04000015, 0x0000001000000020, 0x0000000101000015,
+        0x0005000100000006, 0x7fff000000000006,
+        // clone3 -> ENOSYS for libc fallback. Restrict clone namespace flags.
+        0x000001b301000015, 0x0005002600000006,
+        0x0000003804000015, 0x0000001000000020, 0x7e02000001000045,
+        0x0005000100000006, 0x7fff000000000006,
+    ]
+    let allowed: Vec<u64> = [
+        0, 1, 19, 20, 17, 18, 295, 296, 8, 3, 436, // read write readv writev pread64 pwrite64 preadv pwritev lseek close close_range
+        2, 257, 437, 85, 21, 269, 439, 4, 6, 5, 262, 332, // open openat openat2 creat access faccessat faccessat2 stat lstat fstat newfstatat statx
+        137, 138, 78, 217, 89, 267, 79, 80, 81, // statfs fstatfs getdents getdents64 readlink readlinkat getcwd chdir fchdir
+        32, 33, 292, 72, 73, 22, 293, 7, 271, 23, 270, 213, // dup dup2 dup3 fcntl flock pipe pipe2 poll ppoll select pselect6 epoll_create
+        291, 233, 232, 281, 290, 40, 275, 326, // epoll_create1 epoll_ctl epoll_wait epoll_pwait eventfd2 sendfile splice copy_file_range
+        9, 11, 10, 28, 12, 25, 26, 27, 158, // mmap munmap mprotect madvise brk mremap msync mincore arch_prctl
+        59, 60, 231, 57, 58, 61, 247, 218, 273, // execve exit exit_group fork vfork wait4 waitid set_tid_address set_robust_list
+        274, 334, 202, 449, 24, 204, 309, // get_robust_list rseq futex futex_waitv sched_yield sched_getaffinity getcpu
+        13, 14, 15, 130, 128, 127, // rt_sigaction rt_sigprocmask rt_sigreturn rt_sigsuspend rt_sigtimedwait rt_sigpending
+        131, 62, 200, 234, 39, 186, 110, 121, 111, 124, 109, 112, // sigaltstack kill tkill tgkill getpid gettid getppid getpgid getpgrp getsid setpgid setsid
+        102, 104, 107, 108, 118, 120, 115, 97, 160, 302, // getuid getgid geteuid getegid getresuid getresgid getgroups getrlimit setrlimit prlimit64
+        98, 95, 63, 99, 318, 125, // getrusage umask uname sysinfo getrandom capget
+        201, 100, 96, 228, 229, 230, 35, 37, // time times gettimeofday clock_gettime clock_getres clock_nanosleep nanosleep alarm
+        36, 38, 222, 226, 223, 224, // getitimer setitimer timer_create timer_delete timer_settime timer_gettime
+        83, 258, 84, 87, 263, 82, 264, 316, 86, 265, 88, 266, // mkdir mkdirat rmdir unlink unlinkat rename renameat renameat2 link linkat symlink symlinkat
+        90, 91, 268, 132, 235, 280, 76, 77, 74, 75, 285, // chmod fchmod fchmodat utime utimes utimensat truncate ftruncate fsync fdatasync fallocate
+        191, 192, 193, 194, 195, 196, // getxattr lgetxattr fgetxattr listxattr llistxattr flistxattr
+    ]
+    for nr in allowed {
+        program.push((nr << 32) | 0x01000015)
+        program.push(0x7fff000000000006)
+    }
+    program.push(0x0005000100000006)
+    let len = program.len() * 8
+    let raw = SandboxSys.memory(c"pdxh-filter", 3)?
+    let fd = std.os.from_raw(raw)
+    defer std.os.close_quiet(move fd)
+    if SandboxSys.write_program(raw, program, len)? != len.to_i64() { fail std.os.Errno { code: 5 } }
+    let _ = SandboxSys.seal(raw, 1033, 15)?
+    let ptr = SandboxSys.map(0, len, 1, 2, raw, 0)
+    if ptr == std.u64.MAX { fail std.os.Errno { code: 12 } }
+    defer { let _ = SandboxSys.unmap(ptr, len) }
+    let _ = SandboxSys.seccomp(22, 2, [program.len(), ptr], 0, 0)?
+}
+
+priv fn set_limit(resource: i32, value: u64) needs { SandboxSys } fails { std.os.Errno } {
+    let _ = SandboxSys.limit(resource, [value, value])?
+}
+
+priv fn reap(pid: i32) -> i32 needs { SandboxSys } fails { std.os.Errno } {
+    let status: Vec<i32> = [0]
+    loop {
+        let rc = try SandboxSys.wait(pid, mut status, 0)
+        if rc is .Ok(_) { break }
+        if rc is .Err(err) { if err.code != 4 { fail err } }
+    }
+    let signal = status[0] & 127
+    if signal == 0 { (status[0] >> 8) & 255 } else { 128 + signal }
+}
+
+priv fn watch(pid: i32, deadline: u64) -> i32 needs { std.sys.Clock, SandboxSys, std.os.Libc }
+    fails { std.os.Errno } {
+    errdefer {
+        let _ = (try SandboxSys.kill(pid, 9)).is_ok()
+        let _ = (try reap(pid)).is_ok()
+    }
+    let raw = SandboxSys.pidfd(pid, 0)?
+    let handle = std.os.from_raw(raw)
+    defer std.os.close_quiet(move handle)
+    let events: Vec<i32> = [raw, 1]
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            let _ = SandboxSys.send(raw, 9, 0, 0)?
+            let _ = reap(pid)?
+            return 124
+        }
+        let delay = ((deadline - now + 999999) / 1000000).to_i32()
+        let result = try SandboxSys.poll(mut events, 1, delay)
+        if result is .Ok(n) { if n > 0 { return reap(pid)? } }
+        else if result is .Err(err) { if err.code != 4 { fail err } }
+    }
+}
+
+// Linux little-endian pollfd pairs. The secondary descriptor belongs to
+// the current HTTP request, approval listener, connected peer or child.
+pub fn poll_console(fd: i32, writing: bool, delay: i32) -> i32 needs { SandboxSys } {
+    let pair: Vec<i32> = [0, 1, fd, if writing { 4 } else { 1 }]
+    let result = try SandboxSys.poll(mut pair, 2, delay)
+    if result is .Err(e) { return if e.code == 4 { 0 } else { -1 } }
+    let tty = pair[1] >> 16
+    if (tty & 56) != 0 { return -1 }
+    (tty & 1) | (if (pair[3] >> 16) != 0 { 2 } else { 0 })
+}

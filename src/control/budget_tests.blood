@@ -134,31 +134,3 @@ test "incremental token cache matches uncached estimate across reductions" {
     c.cached_tools_tokens = 0
     assert estimate(c) == anchored_cached
 }
-
-namespace pdxh.engine
-
-test "SSE usage frame preserves cached and reasoning counts without trace text" {
-    let r = Response {}
-    let _ = event(mut r, "{\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}")?
-    mark_time(mut r, 10, 10000010, "")
-    let _ = event(mut r, "{\"choices\":[],\"usage\":{\"prompt_tokens\":400,\"completion_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":321},\"completion_tokens_details\":{\"reasoning_tokens\":5}}}")?
-    let _ = event(mut r, "[DONE]")?
-    mark_time(mut r, 10, 510000010, "")
-    let .Some(u) = r.metrics.usage else { fail Error.Invalid }
-    assert u.prompt == 400 && u.generated == 10 && u.cached == .Some(321) && u.reasoning == .Some(5)
-    assert r.answer == "answer" && stats(r.metrics).contains("18 tok/s")
-}
-
-test "invalid or absent worker metrics stay unknown" {
-    let r = Response {}
-    let _ = event(mut r, "{\"choices\":[],\"usage\":{\"prompt_tokens\":-1,\"completion_tokens\":2}}")?
-    assert r.metrics.usage.is_none() && stats(r.metrics).contains("unknown")
-    let _ = event(mut r, "{\"choices\":[],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":31}}}")?
-    assert stats(r.metrics).contains("cached unknown") && stats(r.metrics).contains("reasoning unknown")
-    let tail = Response {}
-    let _ = event(mut tail, "{\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":60}}}")?
-    let .Some(u) = tail.metrics.usage else { fail Error.Invalid }
-    assert u.prompt == 120 && u.generated == 4 && u.cached == .Some(60) && u.reasoning.is_none()
-    let bad: Option<str> = try event(mut tail, "{\"unexpected\":1}")
-    assert bad.is_none()
-}

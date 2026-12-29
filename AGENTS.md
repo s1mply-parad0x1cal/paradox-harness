@@ -54,6 +54,7 @@ refused=0`) and `0` lint findings before advancing or handing off.
 
 ## Module Map
 
+- `src/cli/` — CLI flag parsing, subcommand dispatch (`trust`, `replay`, `doctor`, `cache`, `export`, `--worktree`), and non-TUI live runner.
 - `src/core/` — Session loop, SQLite WAL ledger, transcript persistence, `/undo`, and `/rewind`.
 - `src/control/` — 3-Zone context assembly, token budgeting, compaction/projections, `/prompts`.
 - `src/engine/` — Loopback `127.0.0.1` HTTP/SSE client, streaming splitter, telemetry, verifier, NDJSON events.

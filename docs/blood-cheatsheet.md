@@ -37,7 +37,7 @@ High-density delta guide for agents editing `.blood` sources in `paradox-harness
 - **Native binary rebuild rule:** Subprocess tests (`__sandbox_init`, `__git_sandbox`, `doctor`,
   `cache`, PTY) exec `./pdxh` from disk. Rebuild `BLOOD_CPU=generic blood build -o ./pdxh` before
   `blood test --engine native` whenever `src/ffi/`, CLI flags, or sandbox entrypoints change.
-- **FFI & WAL status codes:** Confine all `extern service` / POSIX syscalls to `src/ffi/posix.blood`.
+- **FFI & WAL status codes:** Confine all `extern service` / POSIX syscalls to `src/ffi/*.blood`.
   Tool receipts use explicit SQLite status codes: `0` committed, `1` error/denied, `100` dry-run
   staged, `101` undone, and `102` abandoned (only when no `PENDING` WAL `mutation_intent` owns it).
 
@@ -49,7 +49,7 @@ reading entire implementation files:
 
 ```sh
 blood show --sig --docs pdxh.execute_ev pdxh.gate.pre_execute pdxh.ledger.abandon
-blood map --sig --docs src/core/ledger.blood src/ffi/posix.blood
+blood map --sig --docs src/core/ledger.blood src/ffi/pinned_vfs.blood
 blood show --callers pdxh.commit_image
 blood lint src tests   # Enforces root blood-lint.json ({"lexicon": true}) with 0 findings
 ```

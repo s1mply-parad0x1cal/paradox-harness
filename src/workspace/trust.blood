@@ -1,0 +1,249 @@
+namespace pdxh
+
+pub struct TrustFile {
+    pub rel_path: str,
+    pub bytes_len: u64,
+    pub blake3: str,
+    pub preview: str,
+}
+
+pub struct TrustInspection {
+    pub workspace: str,
+    pub status: str,
+    pub digest: str,
+    pub stored_digest: str,
+    pub files: Vec<TrustFile>,
+    pub config_errors: Vec<str>,
+}
+
+priv fn load_trust_map() -> std.SecureMap<str, str>
+    needs { std.sys.Env, std.os.Libc, std.sys.Random } fails { ConfigError, std.sys.IoError, std.Malformed } {
+    let map: std.SecureMap<str, str> = std.SecureMap.new()?
+    let .Some(path) = trust_ledger_path() else { return move map }
+    let .Some(bytes) = host_read_regular(path, 262144)? else { return move map }
+    let text = std.text.from_utf8(bytes)?
+    let doc = try { toml.parse(text)? } catch {
+        toml.Error { line, col, msg, .. } => fail cfg_err("$path:$line:$col: invalid trust ledger TOML: $msg"),
+    }
+    let toml.Value.Table { entries } = doc else { fail cfg_err("$path: invalid trust ledger root") }
+    for entry in entries {
+        if entry.key != "workspaces" { fail cfg_err("$path: unexpected table '${entry.key}' in trust ledger") }
+        let toml.Value.Table { entries: ws_entries } = entry.value else {
+            fail cfg_err("$path: [workspaces] must be a table")
+        }
+        for item in ws_entries {
+            let toml.Value.Str { v } = item.value else {
+                fail cfg_err("$path: trust digest for '${item.key}' must be a string")
+            }
+            if !v.starts_with("b3-") || v.len() != 67 {
+                fail cfg_err("$path: malformed trust digest for '${item.key}'")
+            }
+            map.insert(item.key.clone(), v.clone())
+        }
+    }
+    move map
+}
+
+priv fn serialize_trust_map(map: std.SecureMap<str, str>) -> str fails { ConfigError } {
+    let keys = map.keys()
+    keys.sort()
+    let out = "[workspaces]\n"
+    for k in keys {
+        if map.get_cloned_str(k) is .Some(v) {
+            out.push("${std.json.encode(k)} = ${std.json.encode(v)}\n")
+        }
+    }
+    let _ = try { toml.parse(out)? } catch {
+        toml.Error { msg, .. } => fail cfg_err("internal trust.toml format error: $msg"),
+    }
+    move out
+}
+
+priv fn file_preview(bytes: Vec<u8>) -> str {
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else { return "[non-UTF-8]" }
+    let clean = scrub(text)
+    let lines_out: Vec<str> = []
+    for line in clean.lines() {
+        let s = terminal.sanitize_visible(line.trim())
+        if s.is_empty() { continue }
+        lines_out.push(if s.len() > 96 { s[0..s.floor_char_boundary(96)].clone() } else { move s })
+        if lines_out.len() >= 3 { break }
+    }
+    std.text.join(lines_out, " | ")
+}
+
+priv fn collect_repo_trust_files(root: str) -> (Vec<TrustFile>, Vec<str>)
+    needs { std.os.Libc } {
+    let files: Vec<TrustFile> = []
+    let errors: Vec<str> = []
+    for rel in ["pdxh.toml", ".pdxh/config.toml"] {
+        if rel.starts_with(".pdxh/") {
+            if (try host_lstat("$root/.pdxh")) is .Ok(dinfo) {
+                if dinfo.kind != .Dir {
+                    errors.push("$root/.pdxh: must be a real directory")
+                    continue
+                }
+            } else { continue }
+        }
+        let full = "$root/$rel"
+        let bytes_opt: Option<Vec<u8>> = try { host_read_regular(full, 65536)? } catch {
+            ConfigError { detail } => { errors.push(detail); .None },
+            std.sys.IoError { path, .. } => { errors.push("$path: unreadable repo config"); .None },
+        }
+        if bytes_opt is .Some(bytes) {
+            let text_opt: Option<str> = try { .Some(std.text.from_utf8_slice(bytes)?) } catch {
+                std.Malformed { .. } => { errors.push("$rel: invalid UTF-8"); .None },
+            }
+            if text_opt is .Some(text) {
+                if (try parse_config_toml(rel, text)) is .Err(ce) {
+                    errors.push(ce.detail.clone())
+                }
+            }
+            let digest_hex = ledger.digest(bytes)
+            files.push(TrustFile {
+                rel_path: rel.clone(),
+                bytes_len: bytes.len(),
+                blake3: "b3-$digest_hex",
+                preview: file_preview(bytes),
+            })
+        }
+    }
+    let pdxh_meta = try host_lstat("$root/.pdxh")
+    if pdxh_meta is .Ok(dm) {
+        if dm.kind == .Dir {
+            let pdir = "$root/.pdxh/prompts"
+            if (try host_lstat(pdir)) is .Ok(pm) {
+                if pm.kind != .Dir {
+                    errors.push("$pdir: must be a real directory")
+                } else {
+                    let entries: Vec<std.sys.DirEntry> = try { host_list_dir(pdir)? } catch {
+                        std.sys.IoError { path, .. } => { errors.push("$path: unreadable prompts directory"); [] },
+                    }
+                    let names: Vec<str> = []
+                    for entry in entries {
+                        if !entry.name.ends_with(".md") { continue }
+                        names.push(entry.name.clone())
+                    }
+                    names.sort()
+                    for name in names {
+                        let rel = ".pdxh/prompts/$name"
+                        let full = "$pdir/$name"
+                        let bytes_opt: Option<Vec<u8>> = try { host_read_regular(full, 65536)? } catch {
+                            ConfigError { detail } => { errors.push(detail); .None },
+                            std.sys.IoError { path, .. } => { errors.push("$path: unreadable repo prompt"); .None },
+                        }
+                        if bytes_opt is .Some(bytes) {
+                            let digest_hex = ledger.digest(bytes)
+                            files.push(TrustFile {
+                                rel_path: move rel,
+                                bytes_len: bytes.len(),
+                                blake3: "b3-$digest_hex",
+                                preview: file_preview(bytes),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (move files, move errors)
+}
+
+pub fn combined_trust_digest(files: Vec<TrustFile>) -> str {
+    if files.is_empty() { return "" }
+    let manifest = ""
+    for f in files {
+        manifest.push("${f.rel_path}\t${f.bytes_len}\t${f.blake3}\n")
+    }
+    "b3-${ledger.digest(std.bytes.of_str(manifest))}"
+}
+
+pub fn canonical_workspace(base: str) -> str needs { std.os.Libc } fails { std.sys.IoError } {
+    host_resolve(base)?
+}
+
+/// Computes the canonical workspace `realpath` and combined BLAKE3 manifest digest across repo config and `.pdxh/prompts/*.md` against `trust.toml`.
+pub fn inspect_workspace_trust(base: str) -> TrustInspection
+    needs { std.sys.Env, std.os.Libc, std.sys.Random } fails { ConfigError, std.sys.IoError, std.Malformed } {
+    let workspace = canonical_workspace(base)?
+    let (files, config_errors) = collect_repo_trust_files(workspace)
+    let digest = combined_trust_digest(files)
+    let map = load_trust_map()?
+    let stored = map.get_cloned_str(workspace) ?? ""
+    let status = if files.is_empty() && config_errors.is_empty() { "none" }
+        else if !config_errors.is_empty() { if !stored.is_empty() { "changed" } else { "untrusted" } }
+        else if !stored.is_empty() && stored == digest { "trusted" }
+        else if !stored.is_empty() { "changed" }
+        else { "untrusted" }
+    TrustInspection {
+        workspace: move workspace,
+        status: move status,
+        digest: move digest,
+        stored_digest: move stored,
+        files: move files,
+        config_errors: move config_errors,
+    }
+}
+
+/// Validates repo config/prompts without following symlinks and atomically records the workspace BLAKE3 digest in `0600` `trust.toml`.
+pub fn approve_workspace_trust(base: str) -> TrustInspection
+    needs { std.sys.Env, std.sys.Random, std.os.Libc, SandboxSys }
+    fails { ConfigError, std.sys.IoError, std.Malformed } {
+    let info = inspect_workspace_trust(base)?
+    if !info.config_errors.is_empty() {
+        fail cfg_err("cannot approve workspace with invalid config: ${std.text.join(info.config_errors, "; ")}")
+    }
+    if info.files.is_empty() {
+        fail cfg_err("no repo-local config (.pdxh/config.toml, pdxh.toml) or .pdxh/prompts/*.md files to approve")
+    }
+    let .Some(data_dir) = xdg_data_dir() else {
+        fail cfg_err("unable to resolve XDG_DATA_HOME or HOME for trust.toml")
+    }
+    let map = load_trust_map()?
+    map.insert(info.workspace.clone(), info.digest.clone())
+    let body = serialize_trust_map(map)?
+    host_write_private(data_dir, "trust.toml", body)?
+    inspect_workspace_trust(base)?
+}
+
+pub fn revoke_workspace_trust(base: str) -> bool
+    needs { std.sys.Env, std.sys.Random, std.os.Libc, SandboxSys }
+    fails { ConfigError, std.sys.IoError, std.Malformed } {
+    let workspace = canonical_workspace(base)?
+    let map = load_trust_map()?
+    let removed = map.remove(workspace).is_some()
+    if removed {
+        let .Some(data_dir) = xdg_data_dir() else {
+            fail cfg_err("unable to resolve XDG_DATA_HOME or HOME for trust.toml")
+        }
+        let body = serialize_trust_map(map)?
+        host_write_private(data_dir, "trust.toml", body)?
+    }
+    removed
+}
+
+pub fn format_trust_status(info: TrustInspection) -> str {
+    let out = "Workspace: ${terminal.sanitize_visible(info.workspace)}\n"
+    out.push("Trust: ${info.status} · ${info.files.len()} repo file(s)")
+    if !info.digest.is_empty() { out.push("\nLive digest: ${info.digest}") }
+    if !info.stored_digest.is_empty() { out.push("\nApproved digest: ${info.stored_digest}") }
+    if !info.config_errors.is_empty() {
+        out.push("\nConfig errors:")
+        for e in info.config_errors { out.push("\n  - ${terminal.sanitize_visible(e)}") }
+    }
+    move out
+}
+
+pub fn format_trust_inspect(info: TrustInspection) -> str {
+    let out = format_trust_status(info)
+    if info.files.is_empty() {
+        out.push("\nNo repo-local config (.pdxh/config.toml, pdxh.toml) or .pdxh/prompts/*.md files found.")
+        return move out
+    }
+    out.push("\nFiles covered by trust digest:")
+    for f in info.files {
+        out.push("\n  ${f.rel_path} (${f.bytes_len} B · ${f.blake3[0..19]})")
+        if !f.preview.is_empty() { out.push("\n    ${f.preview}") }
+    }
+    move out
+}

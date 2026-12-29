@@ -1,0 +1,155 @@
+namespace pdxh
+
+priv fn host_exec_ok(path: str) -> bool needs { std.os.Libc } {
+    let .Ok(fd) = try std.os.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0) else { return false }
+    defer std.os.close_quiet(move fd)
+    if (try fd.fstat()) is .Ok(st) {
+        return std.sys.stat_meta(st).kind == .File && (std.sys.stat_mode(st) & 73) != 0
+    }
+    false
+}
+
+pub fn doctor_host_checks(base: str, config: SandboxConfig, mut checks: Vec<DoctorCheck>)
+    needs { std.os.Libc, LinuxFs, SandboxSys, std.sys.Fs } {
+    let opened = try root_dir(base)
+    let .Ok(root) = move opened else {
+        checks.push(DoctorCheck { id: "vfs.root", status: "FAIL", detail: "workspace directory unreadable", hint: "run pdxh from a readable local directory" })
+        return
+    }
+    defer std.os.DirFd.close_quiet(move root)
+    let dev = if (try leaf_stat(root, ".")) is .Ok(st) { st.dev } else { 0u64 }
+
+    let open2 = try beneath(root, ".", std.os.o_directory(), 0)
+    match open2 {
+        .Ok(raw) => {
+            std.os.close_quiet(std.os.from_raw(raw))
+            checks.push(DoctorCheck { id: "vfs.openat2", status: "PASS", detail: "openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS) active" })
+        },
+        .Err(e) => checks.push(DoctorCheck { id: "vfs.openat2", status: "FAIL", detail: "openat2 failed (errno ${e.code})", hint: "require Linux >= 5.6 with openat2 enabled" }),
+    }
+
+    let ren = try LinuxFs.rename(root.raw_fd(), c".", root.raw_fd(), c".", 1)
+    let ren_ok = match ren {
+        .Ok(_) => true,
+        .Err(e) => e.code == 16 || e.code == 17 || e.code == 21,
+    }
+    if ren_ok {
+        checks.push(DoctorCheck { id: "vfs.renameat2", status: "PASS", detail: "renameat2(RENAME_NOREPLACE) supported" })
+    } else {
+        checks.push(DoctorCheck { id: "vfs.renameat2", status: "FAIL", detail: "renameat2(RENAME_NOREPLACE) unsupported", hint: "use a local Linux filesystem supporting RENAME_NOREPLACE" })
+    }
+
+    let uid = std.os.current_euid() ?? 0
+    let lease_checked = false
+    if (try pinned_list(root, ".")) is .Ok(entries) {
+        for e in entries {
+            if e.kind != .File { continue }
+            if (try root.fstatat(e.name, std.os.AT_SYMLINK_NOFOLLOW)) is .Ok(st) {
+                if std.sys.stat_uid(st) != uid || std.sys.stat_nlink(st) != 1 { continue }
+                if (try pinned_open(root, e.name, .Read, 0)) is .Ok(fd) {
+                    defer std.os.close_quiet(move fd)
+                    let raw = fd.borrow().raw_fd()
+                    lease_checked = true
+                    if (acquire_lease(raw) ?? false) {
+                        let _ = (try LinuxFs.lease(raw, 1024, 2)).is_ok()
+                        checks.push(DoctorCheck { id: "vfs.lease", status: "PASS", detail: "F_SETLEASE read leases active on workspace" })
+                    } else {
+                        checks.push(DoctorCheck { id: "vfs.lease", status: "WARN", detail: "F_SETLEASE unavailable; using statx + digest fallback", hint: "use local ext4/xfs/btrfs/tmpfs for kernel lease protection" })
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if !lease_checked {
+        checks.push(DoctorCheck { id: "vfs.lease", status: "WARN", detail: "no owned regular file in workspace to probe F_SETLEASE; statx fallback ready" })
+    }
+
+    let lock_probe: u8 = if (try pinned_open(root, ".pdxh/workspace.lock", .Read, 0)) is .Ok(lfd) {
+        defer std.os.close_quiet(move lfd)
+        let lres = try std.sys.Fs.lock(lfd, .SharedNonBlocking)
+        match lres {
+            .Ok(_) => 1,
+            .Err(e) => if e.kind == .WouldBlock { 2 } else { 0 },
+        }
+    } else if (try std.os.open(base, std.os.o_directory() | std.os.O_CLOEXEC, 0)) is .Ok(dfd) {
+        defer std.os.close_quiet(move dfd)
+        if (try std.sys.Fs.lock(dfd, .SharedNonBlocking)).is_ok() { 1 } else { 0 }
+    } else { 0 }
+    if lock_probe == 1 {
+        checks.push(DoctorCheck { id: "vfs.flock", status: "PASS", detail: "flock advisory locks operational" })
+    } else if lock_probe == 2 {
+        checks.push(DoctorCheck { id: "vfs.flock", status: "PASS", detail: "flock advisory locks operational (workspace.lock held)" })
+    } else {
+        checks.push(DoctorCheck { id: "vfs.flock", status: "FAIL", detail: "flock failed on workspace", hint: "move workspace to a local filesystem with flock support" })
+    }
+
+    if (try SandboxSys.close_range(4096, 4096, 0)).is_ok() {
+        checks.push(DoctorCheck { id: "vfs.close_range", status: "PASS", detail: "close_range syscall available" })
+    } else {
+        checks.push(DoctorCheck { id: "vfs.close_range", status: "FAIL", detail: "close_range unavailable", hint: "require Linux >= 5.9" })
+    }
+
+    let pfd_res = try SandboxSys.pidfd(std.os.current_pid().to_i32(), 0)
+    match pfd_res {
+        .Ok(raw) => {
+            std.os.close_quiet(std.os.from_raw(raw))
+            checks.push(DoctorCheck { id: "vfs.pidfd", status: "PASS", detail: "pidfd_open supervisor available" })
+        },
+        .Err(_) => checks.push(DoctorCheck { id: "vfs.pidfd", status: "FAIL", detail: "pidfd_open unavailable", hint: "require Linux >= 5.3" }),
+    }
+
+    let pdxh_st = try root.fstatat(".pdxh", std.os.AT_SYMLINK_NOFOLLOW)
+    match pdxh_st {
+        .Ok(st) => {
+            let meta = std.sys.stat_meta(st)
+            if meta.kind != .Dir || std.sys.stat_uid(st) != uid || (std.sys.stat_mode(st) & 63) != 0 {
+                checks.push(DoctorCheck { id: "ledger.pdxh_dir", status: "FAIL", detail: ".pdxh mode or ownership unsafe", hint: "run chmod 0700 .pdxh and ensure it is a same-owner directory" })
+            } else if (try pinned_list(root, ".pdxh")) is .Ok(items) {
+                let bad = for item in items { if item.kind == .Symlink { break true } } else { false }
+                if bad {
+                    checks.push(DoctorCheck { id: "ledger.pdxh_dir", status: "FAIL", detail: "symlink detected inside .pdxh/", hint: "remove symlinks from .pdxh/" })
+                } else {
+                    checks.push(DoctorCheck { id: "ledger.pdxh_dir", status: "PASS", detail: ".pdxh verified mode 0700" })
+                }
+            } else {
+                checks.push(DoctorCheck { id: "ledger.pdxh_dir", status: "FAIL", detail: "unable to inspect .pdxh/", hint: "verify .pdxh permissions" })
+            }
+        },
+        .Err(e) => {
+            if e.code == std.os.ENOENT {
+                checks.push(DoctorCheck { id: "ledger.pdxh_dir", status: "PASS", detail: ".pdxh not yet initialized (created 0700 on demand)" })
+            } else {
+                checks.push(DoctorCheck { id: "ledger.pdxh_dir", status: "FAIL", detail: ".pdxh stat failed (errno ${e.code})", hint: "inspect workspace permissions" })
+            }
+        },
+    }
+
+    if host_exec_ok("/bin/sh") {
+        checks.push(DoctorCheck { id: "tools.sh", status: "PASS", detail: "/bin/sh available" })
+    } else {
+        checks.push(DoctorCheck { id: "tools.sh", status: "FAIL", detail: "/bin/sh missing", hint: "install POSIX /bin/sh for shell_exec" })
+    }
+    if host_exec_ok("/usr/bin/git") {
+        checks.push(DoctorCheck { id: "tools.git", status: "PASS", detail: "/usr/bin/git available" })
+    } else {
+        checks.push(DoctorCheck { id: "tools.git", status: "WARN", detail: "/usr/bin/git missing", hint: "install git at /usr/bin/git for git_inspect and --worktree" })
+    }
+    if host_exec_ok("/usr/bin/clang") {
+        checks.push(DoctorCheck { id: "tools.clang", status: "PASS", detail: "/usr/bin/clang available" })
+    } else {
+        checks.push(DoctorCheck { id: "tools.clang", status: "WARN", detail: "/usr/bin/clang missing", hint: "install clang at /usr/bin/clang for native C/Blood builds" })
+    }
+    if (try root.fstatat(".toolchain", std.os.AT_SYMLINK_NOFOLLOW)) is .Ok(tc_st) {
+        if std.sys.stat_meta(tc_st).kind == .Symlink {
+            checks.push(DoctorCheck { id: "tools.blood", status: "WARN", detail: ".toolchain is a symlink (skipped by sandbox)", hint: "unpack Blood release into a real .toolchain/ directory" })
+        } else if has_real_subdir(root, ".toolchain", dev) && host_exec_ok("$base/.toolchain/blood") {
+            let state = if config.mask_toolchain { "masked by PDXH_MASK_TOOLCHAIN=1" } else { "read-only passthrough active" }
+            checks.push(DoctorCheck { id: "tools.blood", status: "PASS", detail: ".toolchain/blood detected ($state)" })
+        } else {
+            checks.push(DoctorCheck { id: "tools.blood", status: "PASS", detail: ".toolchain/blood not bundled (optional)" })
+        }
+    } else {
+        checks.push(DoctorCheck { id: "tools.blood", status: "PASS", detail: ".toolchain/blood not present (optional)" })
+    }
+}

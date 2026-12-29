@@ -1,0 +1,113 @@
+namespace pdxh
+
+priv fn validate_resume_port(port: u16, eff: EffectiveConfig) needs { std.sys.Env } fails { Problem } {
+    let pin = std.sys.Env.var("PDXH_ENGINE_PORT")
+    let ports = std.sys.Env.var("PDXH_ENGINE_PORTS")
+    if (pin.is_some() || ports.is_some()) && !discovery_ports(pin, ports)?.contains(port) {
+        fail .Denied
+    }
+    if pin.is_none() && ports.is_none() && eff.engine_port_set && eff.engine_port != port {
+        fail .Denied
+    }
+}
+
+priv fn run_live_guarded(model: str, prompt: str, mode: str, eff: EffectiveConfig, max_turns: u64, run_verify: bool, mut reason: str) -> i32
+    needs { Changes, engine.Transport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
+        std.sys.Random, std.os.Libc, SandboxSys, EventSink, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll } {
+    try { live_with(model, prompt, mode, eff, max_turns, run_verify)? } catch {
+        Problem.Denied => { reason = "permission or approval gate rejected"; 2i32 },
+        engine.Error.Limit => { reason = "context budget exhausted or max_turns reached"; 4i32 },
+        engine.Error.Transport | engine.Error.Incomplete | engine.Error.Invalid | engine.Error.Cancelled => { reason = "engine transport or stream error"; 5i32 },
+        std.json.Bad { .. } => { reason = "invalid engine JSON"; 5i32 },
+        Problem.Outside | Problem.TooLarge | Problem.Stale | Problem.Ambiguous | Problem.Invalid | Problem.Missing | Problem.Conflict => { reason = "workspace or request error"; 1i32 },
+        std.sys.IoError { .. } => { reason = "workspace I/O error"; 1i32 },
+        std.Malformed { .. } => { reason = "invalid UTF-8"; 1i32 },
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { reason = "workspace database error"; 1i32 },
+    }
+}
+
+priv fn run_trust_cli(args: Vec<str>, json: bool) -> i32
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Random, std.os.Libc, SandboxSys } {
+    if json || args.len() > 2 {
+        std.sys.Stdio.eprintln("usage: pdxh trust [status|inspect|approve|revoke]")
+        return 1
+    }
+    let sub = if args.len() == 2 { args[1].clone() } else { "status" }
+    let res: Result<str, ConfigError> = try {
+        if sub == "status" {
+            let info = try { inspect_workspace_trust(".")? } catch {
+                ConfigError { detail } => fail ConfigError { detail },
+                _ => fail ConfigError { detail: "failed to inspect workspace trust" },
+            }
+            format_trust_status(info)
+        } else if sub == "inspect" {
+            let info = try { inspect_workspace_trust(".")? } catch {
+                ConfigError { detail } => fail ConfigError { detail },
+                _ => fail ConfigError { detail: "failed to inspect workspace trust" },
+            }
+            format_trust_inspect(info)
+        } else if sub == "approve" {
+            let info = try { approve_workspace_trust(".")? } catch {
+                ConfigError { detail } => fail ConfigError { detail },
+                _ => fail ConfigError { detail: "failed to approve workspace trust" },
+            }
+            "Approved workspace trust: ${info.workspace}\nDigest: ${info.digest}"
+        } else if sub == "revoke" {
+            let removed = try { revoke_workspace_trust(".")? } catch {
+                ConfigError { detail } => fail ConfigError { detail },
+                _ => fail ConfigError { detail: "failed to revoke workspace trust" },
+            }
+            if removed { "Revoked workspace trust" } else { "Workspace had no stored trust entry" }
+        } else {
+            fail ConfigError { detail: "usage: pdxh trust [status|inspect|approve|revoke]" }
+        }
+    }
+    match res {
+        .Ok(text) => return write_stdout_line("$text\n"),
+        .Err(ce) => { std.sys.Stdio.eprintln("error: ${ce.detail}"); return 1 },
+    }
+}
+
+priv fn prepare_replay_cli(opts: CliOpts, args: Vec<str>, json: bool) -> Result<(str, bool, u64, EffectiveConfig), str>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random, std.os.Libc } {
+    if !(args.len() == 2 || (args.len() == 3 && args[2] == "--fault")) {
+        std.sys.Stdio.eprintln("usage: pdxh replay [--json] [--max-turns N] <tape> [--fault]")
+        return .Err(if json { "invalid replay arguments" } else { "" })
+    }
+    let cfg_res = try load_effective_config_checked(".", opts.cli_cfg)
+    let .Ok(eff) = cfg_res else {
+        let msg = if cfg_res is .Err(ce) { ce.detail } else { "failed to load config" }
+        std.sys.Stdio.eprintln("config error: $msg")
+        return .Err(if json { msg } else { "" })
+    }
+    if !eff.config_notice.is_empty() {
+        std.sys.Stdio.eprintln("notice: ${eff.config_notice}")
+    }
+    let tape_res: Option<str> = try std.sys.Fs.read_text(args[1])
+    let .Some(tape) = tape_res else {
+        std.sys.Stdio.eprintln("error: failed to read replay tape '${args[1]}'")
+        return .Err(if json { "failed to read replay tape" } else { "" })
+    }
+    if tape.len() > 8388608 {
+        std.sys.Stdio.eprintln("error: replay tape exceeds 8 MiB limit")
+        return .Err(if json { "replay tape too large" } else { "" })
+    }
+    let turns = if opts.max_turns_set { opts.max_turns } else { 64u64 }
+    .Ok((move tape, args.len() == 3, turns, eff.clone()))
+}
+
+priv fn execute_replay_json(tape: str, fault: bool, turns: u64, eff: EffectiveConfig) -> i32
+    needs { sql.Db, EventSink } {
+    let reason = "completed"
+    let exit_code = try { let _ = simulate_with(tape, fault, turns, eff)?; 0i32 } catch {
+        engine.Error.Limit => { reason = "context budget exhausted or max_turns reached"; 4i32 },
+        engine.Error.Transport | engine.Error.Incomplete | engine.Error.Invalid | engine.Error.Cancelled => { reason = "engine stream error"; 5i32 },
+        std.json.Bad { .. } => { reason = "invalid JSON in stream"; 5i32 },
+        Problem.Denied => { reason = "permission gate rejected"; 2i32 },
+        Problem.Outside | Problem.TooLarge | Problem.Stale | Problem.Ambiguous | Problem.Invalid | Problem.Missing | Problem.Conflict => { reason = "replay request error"; 1i32 },
+        std.sys.IoError { .. } => { reason = "replay I/O error"; 1i32 },
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => { reason = "replay database error"; 1i32 },
+    }
+    EventSink.run_exit(exit_code, reason)
+    exit_code
+}
