@@ -202,9 +202,13 @@ run_ci_body() {
     fi
 
     if [[ "$skip_pkg" -eq 0 ]]; then
-        echo "==> Smoke-testing release packaging and installer"
+        echo "==> Smoke-testing release packaging, installer, and clean-account /prompts discovery"
         local dist_dir="$work/dist"
         local prefix_dir="$work/install-prefix"
+        local clean_home="$work/clean-home"
+        local clean_ws="$work/clean-ws"
+        local sys_bin="$work/sys-bin"
+        local sys_share="$work/sys-usr/share"
         ./scripts/package-release.sh --skip-checks --version ci-smoke --out-dir "$dist_dir"
         ./scripts/install.sh --from-dist "$dist_dir" --prefix "$prefix_dir/bin"
         "$prefix_dir/bin/pdxh" --version
@@ -214,6 +218,22 @@ run_ci_body() {
         test -f "$prefix_dir/share/pdxh/templates/prompts/review.md"
         test -f "$prefix_dir/share/pdxh/templates/prompts/commit-msg.md"
         test -f "$prefix_dir/share/pdxh/templates/prompts/audit.md"
+
+        mkdir -p "$clean_home" "$clean_ws" "$sys_bin" "$sys_share/pdxh"
+        local prompts_prefix
+        prompts_prefix="$(cd "$clean_ws" && printf '/prompts\n/quit\n' | env -i PATH="/usr/bin:/bin" HOME="$clean_home" "$prefix_dir/bin/pdxh" --plain chat local-offline)"
+        grep -Fq '/review [system]' <<<"$prompts_prefix"
+        grep -Fq '/commit-msg [system]' <<<"$prompts_prefix"
+        grep -Fq '/audit [system]' <<<"$prompts_prefix"
+        test ! -e "$clean_home/.local/share/pdxh"
+
+        install -m 0755 "$prefix_dir/bin/pdxh" "$sys_bin/pdxh"
+        cp -R "$prefix_dir/share/pdxh/templates" "$sys_share/pdxh/templates"
+        local prompts_sys
+        prompts_sys="$(cd "$clean_ws" && printf '/prompts\n/quit\n' | env -i PATH="/usr/bin:/bin" HOME="$clean_home" XDG_DATA_DIRS="$sys_share" "$sys_bin/pdxh" --plain chat local-offline)"
+        grep -Fq '/review [system]' <<<"$prompts_sys"
+        grep -Fq '/commit-msg [system]' <<<"$prompts_sys"
+        grep -Fq '/audit [system]' <<<"$prompts_sys"
     fi
 }
 
@@ -312,7 +332,7 @@ else
             fi
 
             if [[ "$SKIP_PACKAGE" -eq 0 ]]; then
-                echo "==> Smoke-testing release packaging and installer"
+                echo "==> Smoke-testing release packaging, installer, and clean-account /prompts discovery"
                 ./scripts/package-release.sh --skip-checks --version ci-smoke --out-dir /work/dist
                 ./scripts/install.sh --from-dist /work/dist --prefix /work/install-prefix/bin
                 /work/install-prefix/bin/pdxh --version
@@ -322,6 +342,20 @@ else
                 test -f /work/install-prefix/share/pdxh/templates/prompts/review.md
                 test -f /work/install-prefix/share/pdxh/templates/prompts/commit-msg.md
                 test -f /work/install-prefix/share/pdxh/templates/prompts/audit.md
+
+                mkdir -p /work/clean-home /work/clean-ws /work/sys-bin /work/sys-usr/share/pdxh
+                prompts_prefix="$(cd /work/clean-ws && printf "/prompts\n/quit\n" | env -i PATH="/usr/bin:/bin" HOME="/work/clean-home" /work/install-prefix/bin/pdxh --plain chat local-offline)"
+                grep -Fq "/review [system]" <<<"$prompts_prefix"
+                grep -Fq "/commit-msg [system]" <<<"$prompts_prefix"
+                grep -Fq "/audit [system]" <<<"$prompts_prefix"
+                test ! -e /work/clean-home/.local/share/pdxh
+
+                install -m 0755 /work/install-prefix/bin/pdxh /work/sys-bin/pdxh
+                cp -R /work/install-prefix/share/pdxh/templates /work/sys-usr/share/pdxh/templates
+                prompts_sys="$(cd /work/clean-ws && printf "/prompts\n/quit\n" | env -i PATH="/usr/bin:/bin" HOME="/work/clean-home" XDG_DATA_DIRS="/work/sys-usr/share" /work/sys-bin/pdxh --plain chat local-offline)"
+                grep -Fq "/review [system]" <<<"$prompts_sys"
+                grep -Fq "/commit-msg [system]" <<<"$prompts_sys"
+                grep -Fq "/audit [system]" <<<"$prompts_sys"
             fi
         '
     echo "=== [docker:$IMAGE] paradox-harness Ubuntu 24.04 CI Parity PASSED ==="

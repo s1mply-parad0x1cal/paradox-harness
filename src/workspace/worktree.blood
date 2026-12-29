@@ -31,8 +31,17 @@ priv fn check_filters(dir: str) needs { std.sys.Process } fails { std.sys.IoErro
 pub fn worktree(args: Vec<str>, plain: bool) needs {
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, LinuxFs
 } fails { std.sys.IoError, Problem } {
+    let flags: Vec<str> = if plain { ["--plain"] } else { [] }
+    if worktree_with(args, flags)? != 0 { fail .Conflict }
+}
+
+/// Runs a harness subcommand inside a detached-HEAD `.pdxh/worktrees/<session>` checkout with allowlisted `PDXH_*` env and CLI flags, then archives `.pdxh/results/<session>/changes.patch`.
+pub fn worktree_with(args: Vec<str>, flags: Vec<str>) -> i32 needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, LinuxFs
+} fails { std.sys.IoError, Problem } {
     let modes: Vec<str> = ["run", "chat", "dry", "socket", "host", "headless"]
-    if (args.len() != 4 && !(args.len() == 3 && args[1] == "chat")) || !modes.contains(args[1]) { fail .Invalid }
+    if args.len() < 2 || args.len() > 4 || !modes.contains(args[1]) { fail .Invalid }
+    if args[1] != "chat" && args.len() < 3 { fail .Invalid }
     let _ = engine_port(std.sys.Env.var("PDXH_ENGINE_PORT"))?
     check_filters(".")?
     if !git(".", ["rev-parse", "--show-prefix"])?.trim().is_empty() ||
@@ -52,18 +61,15 @@ pub fn worktree(args: Vec<str>, plain: bool) needs {
     std.sys.Stdio.eprintln("isolated workspace $path")
     let cmd = std.sys.command("/proc/self/exe")
     cmd.cwd = path.clone()
-    if plain { cmd.args.push("--plain") }
-    cmd.args.push(args[1].clone())
-    cmd.args.push(args[2].clone())
-    if args.len() == 4 { cmd.args.push(args[3].clone()) }
-    let mode = std.sys.Env.var("PDXH_SANDBOX_FS") ?? "overlay"
+    cmd.args.append_cloned(flags)
+    cmd.args.push("--")
+    for i in 1..args.len() { cmd.args.push(args[i].clone()) }
     let verbose = std.sys.Env.var("PDXH_VERBOSE") ?? "0"
-    let env: Vec<str> = ["PATH=/usr/bin:/bin", "PDXH_WORKTREE_SESSION=$id", "PDXH_VERBOSE=$verbose",
-        "PDXH_SANDBOX_FS=$mode"]
+    let env: Vec<str> = ["PATH=/usr/bin:/bin", "PDXH_WORKTREE_SESSION=$id", "PDXH_VERBOSE=$verbose"]
     for name in ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_DATA_DIRS", "PDXH_DEFAULT_MODEL", "PDXH_ENGINE_PORT", "PDXH_ENGINE_PORTS", "TERM",
         "PDXH_CONTEXT_LIMIT", "PDXH_CONTEXT_CAP", "PDXH_MAX_TOKENS", "PDXH_CONTEXT_PRESSURE",
-        "PDXH_SANDBOX_PROFILE", "PDXH_BUILD_CACHE", "PDXH_CACHE_MAX_MIB", "PDXH_MASK_TOOLCHAIN",
-        "PDXH_VERIFIER_PORT", "PDXH_VERIFIER_MODEL"] {
+        "PDXH_SANDBOX_FS", "PDXH_SANDBOX_PROFILE", "PDXH_BUILD_CACHE", "PDXH_CACHE_MAX_MIB", "PDXH_MASK_TOOLCHAIN",
+        "PDXH_VERIFIER_PORT", "PDXH_VERIFIER_MODEL", "PDXH_THINK"] {
         if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") }
     }
     cmd.env = .Some(move env)
@@ -74,10 +80,14 @@ pub fn worktree(args: Vec<str>, plain: bool) needs {
     // Preserve the isolated ledger and a binary patch before cleanup. Leave
     // the checkout for inspection if exporting the changes fails.
     check_filters(path)?
-    let _ = git(path, ["add", "--intent-to-add", "--all", "--", ".", ":(exclude).pdxh"])?
-    let _ = git(path, ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--output=.pdxh/changes.patch", "HEAD", "--", ".", ":(exclude).pdxh"])?
     archive_worktree(id)?
+    let _ = git(path, ["add", "--intent-to-add", "--all", "--", "."])?
+    let _ = git(path, ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--output=../../results/$id/changes.patch", "HEAD", "--", "."])?
     std.sys.Stdio.eprintln("worktree results .pdxh/results/$id/changes.patch")
     let _ = git(".", ["worktree", "remove", "--force", path.clone()])?
-    if status != .Code(0) { fail .Conflict }
+    match status {
+        .Code(code) => code.to_i32(),
+        .Signal(number) => 128i32 + number.to_i32(),
+        .Unknown => 1i32,
+    }
 }

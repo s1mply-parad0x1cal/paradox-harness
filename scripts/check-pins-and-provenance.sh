@@ -17,7 +17,7 @@ Enforces Blood toolchain / pdxh version synchronization and Hybrid AI-only
 commit provenance + test-delta invariants.
 
 Options:
-  --pins                 Verify Blood (0.0.26) and pdxh (0.9.5) version pins
+  --pins                 Verify Blood (0.0.26) and pdxh (1.0.0) version pins
                          across manifest, source, scripts, packaging, and CI
   --provenance           Validate Hybrid AI-only commit trailers and test-delta
                          rules across non-merge commits in <base>..<head>
@@ -251,12 +251,12 @@ run_selftest() {
     cat > "${p}/package.blood" <<'EOF'
 Package {
     name: "pdxh"
-    version: "0.9.5"
+    version: "1.0.0"
     toolchain: "0.0.26"
 }
 EOF
     cat > "${p}/src/main.blood" <<'EOF'
-pub const VERSION: str = "0.9.5"
+pub const VERSION: str = "1.0.0"
 fn v() -> str { "pdxh $VERSION (Blood 0.0.26)\n" }
 EOF
     cat > "${p}/src/main_tests.blood" <<'EOF'
@@ -268,8 +268,8 @@ BLOOD_VERSION="0.0.26"
 EOF
     printf 'env:\n  BLOOD_VERSION: "0.0.26"\n' > "${p}/.github/workflows/ci.yml"
     printf 'env:\n  BLOOD_VERSION: "0.0.26"\n' > "${p}/.github/workflows/release.yml"
-    printf 'pkgver=0.9.5\n' > "${p}/packaging/arch/PKGBUILD"
-    printf '      placeholder: "pdxh 0.9.5 (Blood 0.0.26)"\n' > "${p}/.github/ISSUE_TEMPLATE/bug_report.yml"
+    printf 'pkgver=1.0.0\n' > "${p}/packaging/arch/PKGBUILD"
+    printf '      placeholder: "pdxh 1.0.0 (Blood 0.0.26)"\n' > "${p}/.github/ISSUE_TEMPLATE/bug_report.yml"
 
     check_pins "$p" >/dev/null
     printf 'pkgver=0.9.3\n' > "${p}/packaging/arch/PKGBUILD"
@@ -295,7 +295,7 @@ EOF
     git -C "$g" commit -qm "$(cat <<'EOF'
 Add mod and unit test
 
-Agent-Harness: pdxh/0.9.5
+Agent-Harness: pdxh/1.0.0
 Agent-Model: mock-coder
 Human-Spec-Author: Spec Author <spec@example.com>
 Verification-Receipt: ci_local.sh PASS

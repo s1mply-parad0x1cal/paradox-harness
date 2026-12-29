@@ -1,18 +1,20 @@
 # Maintainer: paradox-harness contributors
 pkgname=pdxh
-pkgver=0.9.5
+pkgver=1.0.0
 pkgrel=1
 pkgdesc="Local-first, kernel-sandboxed coding agent harness written in Blood"
 arch=('x86_64')
 url="https://github.com/s1mply-parad0x1cal/paradox-harness"
 license=('MIT')
 depends=('glibc')
-makedepends=('clang' 'lld' 'git' 'curl' 'tar')
+makedepends=('clang' 'lld' 'binutils' 'git' 'curl' 'tar')
 optdepends=(
     'git: git_inspect and --worktree support'
     'clang: source builds and C/Blood compilation tasks'
 )
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+# In-repo PKGBUILD builds from git tag archive v${pkgver}.tar.gz (contains PKGBUILD itself; pin via updpkgsums when publishing externally).
+# Note: check() runs kernel-sandboxed native tests and requires unprivileged user namespaces (CLONE_NEWUSER).
 sha256sums=('SKIP')
 
 prepare() {
@@ -48,6 +50,14 @@ check() {
 
     blood test --engine native
     blood lint src tests
+
+    local needed expected
+    needed="$(LC_ALL=C readelf -d ./pdxh | awk '/\(NEEDED\)/ { gsub(/\[|\]/, "", $NF); print $NF }' | LC_ALL=C sort)"
+    expected="$(printf 'libc.so.6\nlibm.so.6')"
+    if [[ "$needed" != "$expected" ]]; then
+        printf 'error: unexpected dynamic library dependencies on ./pdxh:\n%s\n' "$needed" >&2
+        return 1
+    fi
 }
 
 package() {

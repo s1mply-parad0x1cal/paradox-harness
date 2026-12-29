@@ -239,6 +239,56 @@ test "sandbox profiles enforce build vs strict rlimits and pdxh doctor completes
     }
 }
 
+test "pdxh doctor honors explicit memfd sandbox mode without false overlay warning" {
+    provide { std.sys.Host } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.write_text("$root/probe.txt", "memfd-doctor\n")?
+
+        let closed_port = {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.local_port(listener)?
+        }
+
+        let cmd_cli = std.sys.command(bin)
+        cmd_cli.cwd = root.clone()
+        cmd_cli.env = .Some(["PATH=/usr/bin:/bin", "PDXH_ENGINE_PORT=$closed_port"])
+        cmd_cli.args = ["--sandbox-fs", "memfd", "doctor", "--json"]
+        let out_cli = std.sys.run_bytes(cmd_cli, 32768)?
+        assert out_cli.status == .Code(0)
+        let rep_cli = std.json.decode<DoctorReport>(std.text.from_utf8_slice(out_cli.stdout)?)?
+        assert rep_cli.ok && rep_cli.failed == 0
+        let matched_cli = false
+        for item in rep_cli.checks {
+            if item.id == "sandbox.overlay" {
+                assert item.status == "PASS" && item.detail == "sealed memfd copy active on workspace (build profile, configured)" && item.hint.is_empty()
+                matched_cli = true
+            }
+        }
+        assert matched_cli
+
+        let cmd_env = std.sys.command(bin)
+        cmd_env.cwd = root
+        cmd_env.env = .Some(["PATH=/usr/bin:/bin", "PDXH_ENGINE_PORT=$closed_port", "PDXH_SANDBOX_FS=memfd"])
+        cmd_env.args = ["--sandbox-profile", "strict", "doctor", "--json"]
+        let out_env = std.sys.run_bytes(cmd_env, 32768)?
+        assert out_env.status == .Code(0)
+        let rep_env = std.json.decode<DoctorReport>(std.text.from_utf8_slice(out_env.stdout)?)?
+        assert rep_env.ok && rep_env.failed == 0
+        let matched_env = false
+        for item in rep_env.checks {
+            if item.id == "sandbox.overlay" {
+                assert item.status == "PASS" && item.detail == "sealed memfd copy active on workspace (strict profile, configured)" && item.hint.is_empty()
+                matched_env = true
+            }
+        }
+        assert matched_env
+    }
+}
+
 test "restoring v0.6.0 version two snapshots upgrades uncompacted schemas and clears stale prompt anchors" {
     provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed } {
         ledger.init()?

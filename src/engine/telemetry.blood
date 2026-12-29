@@ -20,11 +20,15 @@ pub struct Metrics {
     pub verifier: Option<VerifierMetrics> = .None,
 }
 
-priv fn detail(value: std.json.Cursor, key: str, field: str, bound: u64) -> Option<u64> {
-    let .Ok(obj) = try value.field(key) else { return .None }
-    let n = obj.u64_or(field, std.u64.MAX) ?? std.u64.MAX
+priv fn bounded_u64(value: std.json.Cursor, field: str, bound: u64) -> Option<u64> {
+    let n = value.u64_or(field, std.u64.MAX) ?? std.u64.MAX
     if n > bound { return .None }
     .Some(n)
+}
+
+priv fn detail(value: std.json.Cursor, key: str, field: str, bound: u64) -> Option<u64> {
+    let .Ok(obj) = try value.field(key) else { return .None }
+    bounded_u64(obj, field, bound)
 }
 
 priv fn usage_frame(root: std.json.Cursor) -> Option<Usage> {
@@ -32,9 +36,18 @@ priv fn usage_frame(root: std.json.Cursor) -> Option<Usage> {
     let p = data.u64_or("prompt_tokens", 0) ?? 0
     let n = data.u64_or("completion_tokens", std.u64.MAX) ?? std.u64.MAX
     if p == 0 || p > 262144 || n > 262144 { return .None }
-    .Some(Usage { prompt: p, generated: n,
-        cached: detail(data, "prompt_tokens_details", "cached_tokens", p),
-        reasoning: detail(data, "completion_tokens_details", "reasoning_tokens", n) })
+    let cached: Option<u64> = match detail(data, "prompt_tokens_details", "cached_tokens", p) {
+        .Some(v) => .Some(v),
+        .None => match bounded_u64(data, "cached_tokens", p) {
+            .Some(v) => .Some(v),
+            .None => detail(root, "timings", "cache_n", p),
+        },
+    }
+    let reasoning: Option<u64> = match detail(data, "completion_tokens_details", "reasoning_tokens", n) {
+        .Some(v) => .Some(v),
+        .None => bounded_u64(data, "reasoning_tokens", n),
+    }
+    .Some(Usage { prompt: p, generated: n, cached, reasoning })
 }
 
 pub fn mark_time(mut r: Response, start: u64, now: u64, trace: str) {
