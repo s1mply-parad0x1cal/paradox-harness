@@ -100,13 +100,30 @@ pub fn xdg_installed_prompts_dir() -> Option<str> needs { std.sys.Env } {
     .Some("$dir/templates/prompts")
 }
 
-// Returns system prompt directories in ascending precedence order (lowest first)
-// per XDG Base Directory Specification ($XDG_DATA_DIRS, default /usr/local/share:/usr/share).
-pub fn xdg_system_prompts_dirs() -> Vec<str> needs { std.sys.Env } {
-    let raw = std.sys.Env.var("XDG_DATA_DIRS") ?? ""
+/// Derives `<prefix>/share/pdxh/templates/prompts` when `exe_path` is an absolute `<prefix>/bin/<name>` path.
+pub fn xdg_prefix_prompts_dir_from_exe(exe_path: str) -> Option<str> {
+    if exe_path.is_empty() || !exe_path.starts_with("/") || exe_path.ends_with("/") ||
+        exe_path.contains("\0") || exe_path.contains("\n") || exe_path.contains("\r") {
+        return .None
+    }
+    let parts = exe_path.split("/")
+    if parts.len() < 4 || parts[parts.len() - 2] != "bin" { return .None }
+    for i in 1..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part == "." || part == ".." { return .None }
+    }
+    let prefix = ""
+    for i in 1..parts.len() - 2 {
+        prefix.push("/${parts[i]}")
+    }
+    .Some("$prefix/share/pdxh/templates/prompts")
+}
+
+/// Lists system prompt directories in ascending precedence order (`<prefix>/share` fallback first, then `$XDG_DATA_DIRS` right-to-left).
+pub fn xdg_system_prompts_dirs_with(data_dirs: str, exe_path: Option<str>) -> Vec<str> {
     let bases: Vec<str> = []
-    if !raw.trim().is_empty() {
-        for part in raw.split(":") {
+    if !data_dirs.trim().is_empty() {
+        for part in data_dirs.split(":") {
             let trimmed = part.trim()
             if trimmed.is_empty() || !trimmed.starts_with("/") || trimmed.contains("\0") ||
                 trimmed.contains("\n") || trimmed.contains("\r") { continue }
@@ -122,10 +139,26 @@ pub fn xdg_system_prompts_dirs() -> Vec<str> needs { std.sys.Env } {
     }
     bases.reverse()
     let dirs: Vec<str> = []
+    if exe_path is .Some(exe) {
+        if xdg_prefix_prompts_dir_from_exe(exe) is .Some(prefix_dir) {
+            let present = for base in bases {
+                if "$base/pdxh/templates/prompts" == prefix_dir { break true }
+            } else { false }
+            if !present { dirs.push(move prefix_dir) }
+        }
+    }
     for base in bases {
         dirs.push("$base/pdxh/templates/prompts")
     }
     move dirs
+}
+
+// Returns system prompt directories in ascending precedence order (lowest first)
+// per XDG Base Directory Specification ($XDG_DATA_DIRS, default /usr/local/share:/usr/share),
+// with binary-adjacent <prefix>/share/pdxh/templates/prompts as lowest-precedence fallback.
+pub fn xdg_system_prompts_dirs() -> Vec<str> needs { std.sys.Env, std.os.Libc } {
+    let raw = std.sys.Env.var("XDG_DATA_DIRS") ?? ""
+    xdg_system_prompts_dirs_with(raw, host_executable_path())
 }
 
 pub fn trust_ledger_path() -> Option<str> needs { std.sys.Env } {

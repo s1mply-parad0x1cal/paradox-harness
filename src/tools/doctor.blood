@@ -11,12 +11,14 @@ pub struct DoctorReport {
     pub elapsed_ms: u64, pub checks: Vec<DoctorCheck>,
 }
 
-priv fn probe_sandbox(binary: str, base: str, profile: str, mut checks: Vec<DoctorCheck>)
+priv fn probe_sandbox(binary: str, base: str, config: SandboxConfig, mut checks: Vec<DoctorCheck>)
     needs { std.sys.Process } {
+    let profile = config.profile
+    let probe_mode = if config.fs == "memfd" { "memfd" } else { "probe" }
     let cmd = std.sys.command(binary)
     cmd.cwd = base.clone()
     cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "PDXH_SANDBOX_PROFILE=$profile", "PDXH_BUILD_CACHE=off", "PDXH_MASK_TOOLCHAIN=1"])
-    cmd.args = ["__sandbox_init", "3000", "probe", "printenv PDXH_SANDBOX_FS"]
+    cmd.args = ["__sandbox_init", "3000", probe_mode, "printenv PDXH_SANDBOX_FS"]
     cmd.timeout_ns = 4000000000
     let result = try std.sys.run_bytes(cmd, 4096)
     let .Ok(out) = move result else {
@@ -26,7 +28,7 @@ priv fn probe_sandbox(binary: str, base: str, profile: str, mut checks: Vec<Doct
     let stdout = (std.text.from_utf8_slice(out.stdout) ?? "").trim()
     let stderr = (std.text.from_utf8_slice(out.stderr) ?? "").trim()
     if out.status != .Code(0) {
-        let userns_denied = stderr.contains("supervisor errno 1") || stderr.contains("supervisor errno 13")
+        let userns_denied = stderr.ends_with("supervisor errno 1") || stderr.ends_with("supervisor errno 13") || stderr.ends_with("supervisor errno 28")
         if userns_denied {
             checks.push(DoctorCheck { id: "sandbox.userns", status: "FAIL", detail: "CLONE_NEWUSER denied ($stderr)", hint: "enable sysctl kernel.unprivileged_userns_clone=1 and kernel.apparmor_restrict_unprivileged_userns=0 (or install an AppArmor profile for pdxh)" })
         } else {
@@ -35,10 +37,18 @@ priv fn probe_sandbox(binary: str, base: str, profile: str, mut checks: Vec<Doct
         return
     }
     checks.push(DoctorCheck { id: "sandbox.userns", status: "PASS", detail: "CLONE_NEWUSER + private mount/pid/net/ipc/uts namespaces active" })
-    if stdout == "overlay" {
+    if config.fs == "memfd" {
+        if stdout == "memfd" {
+            checks.push(DoctorCheck { id: "sandbox.overlay", status: "PASS", detail: "sealed memfd copy active on workspace ($profile profile, configured)" })
+        } else {
+            checks.push(DoctorCheck { id: "sandbox.overlay", status: "FAIL", detail: "unexpected sandbox filesystem mode ($stdout)", hint: "verify __sandbox_init memfd setup" })
+        }
+    } else if stdout == "overlay" {
         checks.push(DoctorCheck { id: "sandbox.overlay", status: "PASS", detail: "OverlayFS userxattr active on workspace ($profile profile)" })
-    } else {
+    } else if stdout == "memfd" {
         checks.push(DoctorCheck { id: "sandbox.overlay", status: "WARN", detail: "OverlayFS userxattr unavailable; using sealed memfd fallback ($profile profile)", hint: "use local ext4/xfs/btrfs/tmpfs for zero-copy OverlayFS sandboxes" })
+    } else {
+        checks.push(DoctorCheck { id: "sandbox.overlay", status: "FAIL", detail: "unexpected sandbox filesystem mode ($stdout)", hint: "verify __sandbox_init overlay probe" })
     }
     checks.push(DoctorCheck { id: "sandbox.seccomp", status: "PASS", detail: "x86-64 BPF seccomp allowlist active (socket/mount/unshare/pdeathsig blocked)" })
 }
@@ -197,7 +207,7 @@ pub fn run_doctor(options: DoctorOptions) -> DoctorReport
         }
     }
     doctor_host_checks(options.base, cfg, mut checks)
-    probe_sandbox(options.binary, options.base, cfg.profile, mut checks)
+    probe_sandbox(options.binary, options.base, cfg, mut checks)
     probe_ledger_and_cache(options, mut checks)
     probe_engine(options, mut checks)
     let passed = 0u64

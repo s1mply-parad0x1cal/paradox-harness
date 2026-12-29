@@ -273,3 +273,120 @@ test "worktree refuses arbitrary repository filter drivers before checkout" {
         assert denied.is_none()
     }
 }
+
+test "workspace worktree forwards PDXH_THINK and CLI flag overrides cleanly to isolated child" {
+    provide { std.sys.Host } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let _ = git(root, ["init", "-q"])?
+        let _ = git(root, ["config", "user.email", "test@localhost"])?
+        let _ = git(root, ["config", "user.name", "test"])?
+        std.sys.write_text("$root/.gitignore", ".pdxh/\n*.tmp\n")?
+        std.sys.write_text("$root/tracked.txt", "seed\n")?
+        let _ = git(root, ["add", ".gitignore", "tracked.txt"])?
+        let _ = git(root, ["commit", "-q", "-m", "init"])?
+
+        let env_cmd = std.sys.command("/bin/sh")
+        env_cmd.cwd = root.clone()
+        env_cmd.env = .Some(["PATH=/usr/bin:/bin", "HOME=$root", "PDXH_THINK=verifier", "PDXH_SANDBOX_PROFILE=strict"])
+        env_cmd.args = ["-c", "printf '/think\\n/help\\n/quit\\n' | \"$$1\" --plain --worktree chat offline", "--", bin.clone()]
+        let env_out = std.sys.run_bytes(env_cmd, 16384)?
+        assert env_out.status == .Code(0)
+        let env_stdout = std.text.from_utf8_slice(env_out.stdout)?
+        assert env_stdout.contains("Thinking verifier")
+        assert env_stdout.contains("/think [on|off|auto|default|verifier]")
+        assert std.sys.Fs.list("$root/.pdxh/worktrees")?.is_empty()
+        let archived = std.sys.Fs.list("$root/.pdxh/results")?
+        assert archived.len() == 1
+        assert std.sys.Fs.exists("$root/.pdxh/results/${archived[0].name}/ledger.db")?
+        assert std.sys.Fs.exists("$root/.pdxh/results/${archived[0].name}/changes.patch")?
+
+        let cli_cmd = std.sys.command("/bin/sh")
+        cli_cmd.cwd = root.clone()
+        cli_cmd.env = .Some(["PATH=/usr/bin:/bin", "HOME=$root", "PDXH_THINK=off"])
+        cli_cmd.args = ["-c", "printf '/think\\n/quit\\n' | \"$$1\" --think on --model offline --engine-port 18099 --plain --worktree chat", "--", bin.clone()]
+        let cli_out = std.sys.run_bytes(cli_cmd, 16384)?
+        assert cli_out.status == .Code(0)
+        let cli_stdout = std.text.from_utf8_slice(cli_out.stdout)?
+        assert cli_stdout.contains("Thinking on")
+
+        let bad_cmd = std.sys.command(bin)
+        bad_cmd.cwd = root.clone()
+        bad_cmd.env = .Some(["PATH=/usr/bin:/bin", "HOME=$root", "PDXH_THINK=bogus"])
+        bad_cmd.args = ["--plain", "--worktree", "chat", "offline"]
+        let bad_out = std.sys.run_bytes(bad_cmd, 4096)?
+        assert bad_out.status != .Code(0)
+        assert std.text.from_utf8_slice(bad_out.stderr)?.contains("env PDXH_THINK")
+        assert std.sys.Fs.list("$root/.pdxh/worktrees")?.is_empty()
+    }
+}
+
+test "worktree archives untracked changes and emits single json run_exit when .gitignore ignores .pdxh" {
+    provide { std.sys.Host, std.os.Libc } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let _ = git(root, ["init", "-q"])?
+        let _ = git(root, ["config", "user.email", "test@localhost"])?
+        let _ = git(root, ["config", "user.name", "test"])?
+        std.sys.write_text("$root/.gitignore", ".pdxh/\n*.tmp\n")?
+        std.sys.write_text("$root/tracked.txt", "v0\n")?
+        let _ = git(root, ["add", ".gitignore", "tracked.txt"])?
+        let _ = git(root, ["commit", "-q", "-m", "init"])?
+
+        let srv = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move srv)
+        let srv_port = std.sys.Net.local_port(srv)?
+        let wt_env: Vec<str> = [
+            "PATH=/usr/bin:/bin",
+            "HOME=$root",
+            "XDG_CONFIG_HOME=$root/xdg_cfg",
+            "XDG_DATA_HOME=$root/xdg_data",
+            "PDXH_ENGINE_PORT=$srv_port",
+        ]
+        std.sys.Fs.make_dir_all("$root/xdg_cfg")?
+        std.sys.Fs.make_dir_all("$root/xdg_data")?
+
+        let host_cmd = std.sys.command(bin)
+        host_cmd.cwd = root.clone()
+        host_cmd.env = .Some(wt_env.clone())
+        host_cmd.args = ["--worktree", "host", "mock-m", "create files"]
+        let tmp_args = std.json.encode("{\"path\":\"scratch.tmp\",\"content\":\"ignored\"}")
+        let ev_tmp = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w2\",\"function\":{\"name\":\"fs_write\",\"arguments\":$tmp_args}}]}}]}\n\ndata: [DONE]\n\n"
+        let reqs_host: Vec<str> = []
+        let (st_host, _, _) = serve_and_drain(host_cmd, srv, [write_event("w1", "added-in-worktree"), ev_tmp, fixture_answer()], mut reqs_host)?
+        assert st_host == 0
+        assert !std.sys.Fs.exists("$root/fixture.txt")?
+        assert !std.sys.Fs.exists("$root/scratch.tmp")?
+        assert std.sys.Fs.list("$root/.pdxh/worktrees")?.is_empty()
+        let res_dirs = std.sys.Fs.list("$root/.pdxh/results")?
+        assert res_dirs.len() == 1
+        let patch = std.sys.Fs.read_text("$root/.pdxh/results/${res_dirs[0].name}/changes.patch")?
+        assert patch.contains("fixture.txt") && patch.contains("+added-in-worktree")
+        assert !patch.contains("scratch.tmp") && !patch.contains(".pdxh")
+
+        let json_cmd = std.sys.command(bin)
+        json_cmd.cwd = root.clone()
+        json_cmd.env = .Some(wt_env)
+        json_cmd.args = ["--json", "--worktree", "headless", "mock-m", "inspect tracked"]
+        let read_args = std.json.encode("{\"path\":\"tracked.txt\"}")
+        let ev_read = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"r1\",\"function\":{\"name\":\"fs_read\",\"arguments\":$read_args}}]}}]}\n\ndata: [DONE]\n\n"
+        let reqs_json: Vec<str> = []
+        let (st_json, out_json, _) = serve_and_drain(json_cmd, srv, [ev_read, fixture_answer()], mut reqs_json)?
+        assert st_json == 0
+        let lines = parse_ndjson_lines(out_json)?
+        let exit_count = 0u64
+        for line in lines {
+            if (std.json.Cursor.new(line).str_or("event", "") ?? "") == "run_exit" {
+                assert line.contains("\"code\":0")
+                exit_count += 1
+            }
+        }
+        assert exit_count == 1
+        assert std.sys.Fs.list("$root/.pdxh/worktrees")?.is_empty()
+        assert std.sys.Fs.list("$root/.pdxh/results")?.len() == 2
+    }
+}

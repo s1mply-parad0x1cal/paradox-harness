@@ -44,7 +44,7 @@ invariants, diff inspection, and local CI execution. Every non-merge commit **mu
 trailers (enforced in CI by `scripts/check-pins-and-provenance.sh --provenance`):
 
 ```text
-Agent-Harness: pdxh/0.9.5
+Agent-Harness: pdxh/1.0.0
 Agent-Model: <exact-model-id>
 Human-Spec-Author: Jane Doe <jane@example.com>
 Verification-Receipt: ci_local.sh PASS (native/docker, 0 lint, libc+libm)

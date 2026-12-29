@@ -398,6 +398,83 @@ test "prompt templates expand ARGUMENTS and positionals block builtin shadowing 
     }
 }
 
+test "binary-adjacent prefix prompt fallback resolves <prefix>/bin/<name> deduplicates XDG_DATA_DIRS and serves clean-account /prompts" {
+    assert xdg_prefix_prompts_dir_from_exe("/opt/pdxh/bin/pdxh") == .Some("/opt/pdxh/share/pdxh/templates/prompts")
+    assert xdg_prefix_prompts_dir_from_exe("/usr/local/bin/pdxh") == .Some("/usr/local/share/pdxh/templates/prompts")
+    assert xdg_prefix_prompts_dir_from_exe("/work/repo/pdxh").is_none()
+    assert xdg_prefix_prompts_dir_from_exe("/bin/pdxh").is_none()
+    assert xdg_prefix_prompts_dir_from_exe("opt/pdxh/bin/pdxh").is_none()
+    assert xdg_prefix_prompts_dir_from_exe("/opt/pdxh/bin/").is_none()
+    assert xdg_prefix_prompts_dir_from_exe("/opt/../pdxh/bin/pdxh").is_none()
+    assert xdg_prefix_prompts_dir_from_exe("/opt//pdxh/bin/pdxh").is_none()
+    assert xdg_prefix_prompts_dir_from_exe("/opt/pdxh/bin/pdxh\n").is_none()
+
+    let fallback_dirs = xdg_system_prompts_dirs_with("", .Some("/opt/pdxh/bin/pdxh"))
+    assert fallback_dirs == [
+        "/opt/pdxh/share/pdxh/templates/prompts",
+        "/usr/share/pdxh/templates/prompts",
+        "/usr/local/share/pdxh/templates/prompts",
+    ]
+    let dedup_default = xdg_system_prompts_dirs_with("", .Some("/usr/bin/pdxh"))
+    assert dedup_default == [
+        "/usr/share/pdxh/templates/prompts",
+        "/usr/local/share/pdxh/templates/prompts",
+    ]
+    let dedup_custom = xdg_system_prompts_dirs_with("/opt/pdxh/share/:/srv/lo", .Some("/opt/pdxh/bin/pdxh"))
+    assert dedup_custom == [
+        "/srv/lo/pdxh/templates/prompts",
+        "/opt/pdxh/share/pdxh/templates/prompts",
+    ]
+
+    provide { std.sys.Host } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let prefix = "$root/custom-prefix"
+        let clean_home = "$root/clean-home"
+        let sys_xdg = "$root/sys-xdg"
+        let ws = "$root/ws"
+        std.sys.Fs.make_dir_all("$prefix/bin")?
+        std.sys.Fs.make_dir_all("$prefix/share/pdxh/templates/prompts")?
+        std.sys.Fs.make_dir_all(clean_home)?
+        std.sys.Fs.make_dir_all("$sys_xdg/pdxh/templates/prompts")?
+        std.sys.Fs.make_dir_all(ws)?
+
+        let cp = std.sys.command("/usr/bin/install")
+        cp.args = ["-m", "0755", bin, "$prefix/bin/pdxh"]
+        assert std.sys.run_bytes(cp, 1024)?.status == .Code(0)
+
+        std.sys.write_text("$prefix/share/pdxh/templates/prompts/prefix-only.md", "# Prefix fallback summary\nCheck $$ARGUMENTS\n")?
+        std.sys.write_text("$prefix/share/pdxh/templates/prompts/audit.md", "# Prefix audit summary\nAudit $$ARGUMENTS\n")?
+
+        let sh1 = std.sys.command("/bin/sh")
+        sh1.cwd = ws.clone()
+        sh1.env = .Some(["PATH=/usr/bin:/bin", "HOME=$clean_home"])
+        sh1.args = ["-c", "printf '/prompts\\n/quit\\n' | \"$$1\" --plain chat local-offline", "--", "$prefix/bin/pdxh"]
+        let out1 = std.sys.run_bytes(sh1, 16384)?
+        assert out1.status == .Code(0)
+        let txt1 = std.text.from_utf8_slice(out1.stdout)?
+        assert txt1.contains("/prefix-only [system] — Prefix fallback summary")
+        assert txt1.contains("/audit [system] — Prefix audit summary")
+
+        // Verify precedence: binary-prefix [system] < XDG_DATA_DIRS [system] < HOME/.local/share [installed].
+        std.sys.write_text("$sys_xdg/pdxh/templates/prompts/audit.md", "# XDG system audit\nAudit $$ARGUMENTS\n")?
+        std.sys.Fs.make_dir_all("$clean_home/.local/share/pdxh/templates/prompts")?
+        std.sys.write_text("$clean_home/.local/share/pdxh/templates/prompts/prefix-only.md", "# Installed override\nCheck $$ARGUMENTS\n")?
+
+        let sh2 = std.sys.command("/bin/sh")
+        sh2.cwd = ws
+        sh2.env = .Some(["PATH=/usr/bin:/bin", "HOME=$clean_home", "XDG_DATA_DIRS=$sys_xdg"])
+        sh2.args = ["-c", "printf '/prompts\\n/quit\\n' | \"$$1\" --plain chat local-offline", "--", "$prefix/bin/pdxh"]
+        let out2 = std.sys.run_bytes(sh2, 16384)?
+        assert out2.status == .Code(0)
+        let txt2 = std.text.from_utf8_slice(out2.stdout)?
+        assert txt2.contains("/audit [system] — XDG system audit") && !txt2.contains("Prefix audit summary")
+        assert txt2.contains("/prefix-only [installed] — Installed override") && !txt2.contains("Prefix fallback summary")
+    }
+}
+
 test "json NDJSON stream scrubs secrets and ANSI omits raw thinking by default enforces max-turns and returns exit codes 0 2 3 4 5" {
     provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
         let bin = std.sys.Fs.resolve("pdxh")?

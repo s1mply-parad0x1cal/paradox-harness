@@ -88,6 +88,7 @@ priv fn slash(mut run: Run, active_port: u16, input: str)
         run.scopes.clear()
         Console.say("Tier $arg")
     } else if cmd == "/think" {
+        if arg.is_empty() { Console.say("Thinking ${run.context.thinking}"); return }
         let .Some(norm) = normalize_thinking_mode(arg) else { fail .Invalid }
         run.context.thinking = Console.policy(norm)
         Console.say("Thinking $norm")
@@ -127,7 +128,7 @@ priv fn slash(mut run: Run, active_port: u16, input: str)
             .Hold(reason) => Console.say("Hold · $reason"),
         }
     } else {
-        Console.say("/sessions   /resume [id]   /new   /model [id|list]\n/rename [title]   /title <text>   /fork [title]   /rewind <turn> [--note \"...\"]\n/export [md|jsonl|json]   /delete   /pending [clear]   !<cmd>   !!<cmd>\n/undo [turn]   /diff   /discard   /tier read|dry|chat|host   /think on|off|verifier\n/skill name   /prompts   /prompt <name> [args]   /trust [status|inspect|approve|revoke]\n/verify [task]   /cache [status|clean]   /doctor   /clear   /quit\n/context [history]   /compact [preview]   /budget   /stats")
+        Console.say("/sessions   /resume [id]   /new   /model [id|list]\n/rename [title]   /title <text>   /fork [title]   /rewind <turn> [--note \"...\"]\n/export [md|jsonl|json]   /delete   /pending [clear]   !<cmd>   !!<cmd>\n/undo [turn]   /diff   /discard   /tier read|dry|chat|host   /think [on|off|auto|default|verifier]\n/skill name   /prompts   /prompt <name> [args]   /trust [status|inspect|approve|revoke]\n/verify [task]   /cache [status|clean]   /doctor   /clear   /quit\n/context [history]   /compact [preview]   /budget   /stats")
     }
 }
 

@@ -1,60 +1,69 @@
 # `paradox-harness` (`pdxh`) Roadmap
 
-This document tracks what is shipped in `pdxh`, what blocks `v1.0.0`, what is deferred to `v1.1+`,
-and what is intentionally out of scope.
+This document tracks what is shipped in `pdxh` `v1.0.0`, the completed `v1.0.0` stabilization gate,
+what is deferred to `v1.1+`, and what is intentionally out of scope.
 
 ---
 
-## 1. Shipped Architecture Baseline (`v0.1.0` -> `v0.9.5`)
+## 1. Shipped Architecture Baseline (`v0.1.0` -> `v1.0.0`)
 
-`pdxh` is already a daily-driver, offline-verified Linux x86-64 harness compiled with pinned
+`pdxh` is a production-stabilized, offline-verified Linux x86-64 harness compiled with pinned
 **Blood `0.0.26`** into a single executable linking dynamically only against `libc.so.6` and
 `libm.so.6`:
 
 - **3-Zone KV-Prefix Pipeline & Anchored 64-Bit Compaction:** Frozen Zone 0 (`SOUL.md`, `USER.md`,
   `AGENTS.md`, `MEMORY.md` cap, pinned skill summaries, 7 tool schemas), append-only Zone 1
   trajectory with non-destructive BLAKE3 projection compaction (`/compact`), and ephemeral Zone 2
-  reasoning streaming (`<think>` / `reasoning_content` kept out of history) with dynamic generation
-  reserve budgeting and split-port `/verify` routing.
-- **Transactional Pinned VFS & SQLite WAL Ledger:** `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`
+  reasoning streaming (`<think>` / `reasoning_content` / `reasoning` kept out of history) with
+  dynamic generation reserve budgeting and split-port `/verify` routing.
+- **Transactional Pinned VFS & SQLite WAL Ledger:** `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV)`
   descriptor traversal, `F_SETLEASE` read leases (with `statx` + BLAKE3 fallback), `0700`
   `.pdxh/stage/` staging with `renameat2` publication, and `synchronous=FULL` SQLite WAL
   `mutation_intents` powering crash reconciliation, verified `/undo`, and synchronized `/rewind`.
 - **Zero-External-Binary Kernel Sandbox:** Native `pdxh __sandbox_init` and `__git_sandbox`
   supervisors using unprivileged `user`/`mount`/`pid`/`net`/`ipc`/`uts` namespaces, `pivot_root`,
-  OverlayFS `userxattr` (with sealed `memfd` fallback), isolated `.pdxh/build-cache/` + read-only
-  `.toolchain` passthrough, `0000` secret masks, `close_range`, `pidfd` deadline enforcement, and an
-  x86-64 BPF `seccomp` syscall allowlist.
+  OverlayFS `userxattr` (with sealed `memfd` fallback), recursive `mount_setattr` read-only `/usr`
+  submount locking, isolated `.pdxh/build-cache/` + read-only `.toolchain` passthrough, `0000`
+  secret masks, `close_range`, `pidfd` deadline enforcement, and an x86-64 BPF `seccomp` syscall
+  allowlist.
 - **Formal Proofs, Governance & Automation:** Exhaustive finite-state model checks via `pkg/verify`
-  (`src/gate/model_spec.blood`, `src/control/compact_spec.blood`), strict 9-key XDG TOML config
+  (`src/gate/model_spec.blood`, `src/control/compact_spec.blood`), strict 10-key XDG TOML config
   with BLAKE3 workspace trust (`pdxh trust`), zero-Zone-0 Markdown prompt templates (`/prompts`),
   structured `--json` NDJSON headless mode with deterministic exit codes `0..5`, and out-of-checkout
   Blood `0.0.26` caching with Ubuntu 24.04 CI, release packaging, and Arch `PKGBUILD`.
 
 ---
 
-## 2. Active Milestone — `v1.0.0` Public Stabilization Gate
+## 2. Completed Milestone — `v1.0.0` Public Stabilization Gate
 
-Before cutting `v1.0.0`, work focuses exclusively on hardening, interoperability, and operational
-polish rather than surface-area expansion:
+`v1.0.0` completed the hardening, multi-runtime interoperability, cross-distro/filesystem
+verification, and system-packaging gate without expanding the trusted surface:
 
-- **External Tester Compatibility Matrix (`pdxh doctor --json`):** Collect and verify real host
-  reports across Linux kernels (`>= 5.9`), filesystems (`ext4`, `Btrfs`, `ZFS`, `tmpfs`), and
-  distro sandboxing policies (including Ubuntu 24.04+ AppArmor unprivileged user-namespace
-  profiles and Debian `/etc/alternatives` toolchains).
-- **Local OpenAI-Compatible Server Interop Audit:** Validate `/v1/models` context-window discovery,
-  split-port `/verify` KV retention, reasoning stream splitting, and SSE `usage.cached_tokens`
-  reporting across `paradox-engine`, `llama-server`, `llama-swap`, and `vLLM`.
-- **System Package Polish:** Verify clean-account system installs (Arch `makepkg -si` and tarball
-  deployments without `~/.local/share/pdxh`) end to end, confirming `$XDG_DATA_DIRS` /
-  `/usr/share/pdxh/templates/prompts` fallback lookup alongside `$XDG_DATA_HOME` (landed in
-  `v0.9.1`) and fail-closed tag-vs-`--version` + compiler-pin checks in `scripts/package-release.sh`
-  (landed in `v0.9.1`–`v0.9.2`).
-- **`v1.0.0` Release Exit Criteria:**
-  1. Zero open high-severity friction or safety regressions across real dogfooding sessions.
-  2. Deterministic offline native regression tests added for every reported bug.
-  3. A 48-hour interface freeze prior to tagging covering CLI flags, `config.toml` keys,
-     `.pdxh/ledger.db` schema, `.pdxh/approve.sock` JSON framing, and `--json` NDJSON event fields.
+- **Multi-Host, Kernel, Filesystem & AppArmor Compatibility (`pdxh doctor --json`):** Verified
+  portable `BLOOD_CPU=generic` binaries (`GLIBC_2.38` symbol ceiling across `glibc 2.39`–`2.44`)
+  across Arch Linux, Debian 13 (`trixie`), Proxmox VE, and Ubuntu 24.04 LTS kernels (`6.8`–`7.4`)
+  and across `ext4`, `Btrfs`, `XFS`, `tmpfs`, `fuse-overlayfs`, and 1-deep/2-deep kernel
+  `OverlayFS` mounts—including automatic `OverlayFS -> sealed memfd` fallback on nested non-`samefs`
+  overlays, recursive `mount_setattr` read-only locking when `/usr` carries submounts, and
+  fail-closed `CLONE_NEWUSER` classification with actionable AppArmor/sysctl remediation hints under
+  Ubuntu 24.04 AppArmor and unnested unprivileged LXC containers.
+- **Local OpenAI-Compatible Server Interop & Split-Verifier KV Retention:** Verified `/v1/models`,
+  `/v1/paradox/state`, and `llama-server` `/props` (`default_generation_settings.n_ctx` taking
+  precedence over `/v1/models` `meta.n_ctx_train`) context-window discovery (`8K`–`128K`),
+  ephemeral reasoning stream splitting (`<think>`, `delta.reasoning_content`, and `delta.reasoning`
+  isolated from `response.answer` and Zone 1 history), SSE KV-cache telemetry
+  (`prompt_tokens_details.cached_tokens`, `usage.cached_tokens`, and `timings.cache_n`), and
+  split-model `/verify` KV prefix preservation across live loopback `paradox-engine`, `llama-swap`,
+  `llama-server`, and `Strata` workers plus offline `vLLM` wire-protocol regression suites.
+- **System Package & Clean-Account Verification:** Verified Arch Linux `makepkg` builds (`prepare`,
+  offline `build`, native `check` + `blood lint` + `readelf -d` `libc.so.6`/`libm.so.6` linkage
+  gate, `package`), tarball `install.sh` deployments, and clean-account `/prompts` discovery via
+  `$XDG_DATA_DIRS` (`/usr/share/pdxh/templates/prompts`) and binary-adjacent
+  `<prefix>/share/pdxh/templates/prompts` fallback with zero `~/.local/share/pdxh` state.
+- **`v1.0.0` Stabilization & Interface Freeze Contracts:** Added deterministic offline native
+  regression tests for every stabilization finding (`161/161` passing, `0` lint findings) and froze
+  CLI flags, 10-key `config.toml`, additive `.pdxh/ledger.db` WAL schema, `.pdxh/approve.sock` JSON
+  framing, and `--json` NDJSON event contracts for `1.0.x`.
 
 ---
 

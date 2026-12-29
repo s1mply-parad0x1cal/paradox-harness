@@ -9,8 +9,8 @@ operator approval gates.
 
 | Version | Toolchain | Security Support |
 | --- | --- | --- |
-| `0.9.5` / `main` | Blood `0.0.26` | Supported |
-| `0.9.0`–`0.9.4` | Blood `0.0.22`–`0.0.25` | Supported |
+| `1.0.x` / `main` | Blood `0.0.26` | Supported |
+| `0.9.x` | Blood `0.0.22`–`0.0.26` | Supported |
 | `<= 0.8.x` | Blood `0.0.19` | Superseded — upgrade in place via `scripts/install.sh` |
 
 ---

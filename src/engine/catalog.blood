@@ -47,6 +47,13 @@ priv fn item_capacity(item: std.json.Cursor) -> u64 {
     found
 }
 
+priv fn item_train_capacity(item: std.json.Cursor) -> u64 {
+    let .Ok(meta) = try item.field("meta") else { return 0 }
+    let n = meta.u64_or("n_ctx_train", 0) ?? 0
+    if n > 0 { return std.num.min(n, 262144) }
+    0
+}
+
 pub fn catalog_entries(text: str, port: u16) -> Vec<ModelEntry> fails { std.json.Bad } {
     let root = std.json.Cursor.new(text)
     let _ = root.raw()?
@@ -108,6 +115,19 @@ pub fn paradox_state_capacity(text: str) -> u64 fails { std.json.Bad } {
     found
 }
 
+/// Extract active slot context capacity from a llama-server /props JSON payload.
+pub fn llama_props_capacity(text: str) -> u64 fails { std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    let _ = root.raw()?
+    if (try root.field("default_generation_settings")) is .Ok(settings) {
+        let slot = settings.u64_or("n_ctx", 0) ?? 0
+        if slot > 0 { return std.num.min(slot, 262144) }
+    }
+    let direct = root.u64_or("n_ctx", 0) ?? 0
+    if direct > 0 { return std.num.min(direct, 262144) }
+    0
+}
+
 priv fn safe_upstream_segment(model: str) -> bool {
     if model.is_empty() || model.len() > 256 || model == "." || model == ".." { return false }
     for i in 0..model.len() {
@@ -146,12 +166,53 @@ priv fn model_listed_in(text: str, model: str) -> bool fails { std.json.Bad } {
     false
 }
 
+priv fn worker_train_capacity(text: str, model: str) -> u64 fails { std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    let _ = root.raw()?
+    let data = root.field("data")?
+    let seen: Vec<str> = []
+    while data.next_elem()? is .Some(item) {
+        let id = item.str_or("id", "") ?? ""
+        if id.is_empty() || id.len() > 256 || id.trim() != id || terminal.has_term_hazard(id) ||
+            id.contains("\n") || id.contains("\r") || !chat_model(item) { continue }
+        if !seen.contains(id) {
+            if id == model { return item_train_capacity(item) }
+            seen.push(move id)
+        }
+        if seen.len() == 128 { break }
+    }
+    0
+}
+
+priv fn upstream_train_capacity(text: str, model: str) -> u64 fails { std.json.Bad } {
+    let exact = worker_train_capacity(text, model)?
+    if exact > 0 { return exact }
+    let root = std.json.Cursor.new(text)
+    let _ = root.raw()?
+    let data = root.field("data")?
+    let seen: Vec<str> = []
+    let found = 0u64
+    while data.next_elem()? is .Some(item) {
+        let id = item.str_or("id", "") ?? ""
+        if id.is_empty() || id.len() > 256 || id.trim() != id || terminal.has_term_hazard(id) ||
+            id.contains("\n") || id.contains("\r") || !chat_model(item) { continue }
+        if !seen.contains(id) {
+            let cap = item_train_capacity(item)
+            if cap > 0 && (found == 0 || cap < found) { found = cap }
+            seen.push(move id)
+        }
+        if seen.len() == 128 { break }
+    }
+    found
+}
+
 // Query the pinned port only when the operator submits a prompt. Merely
 // resuming, opening history or inspecting a checkpoint never wakes a worker.
 priv fn probe_budget(mut run: Run, target: Model)
     needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if run.probed { return }
     let cap = 0u64
+    let train_cap = 0u64
     let reachable = false
     let listed = false
     if (try model_list(target.port)) is .Ok(data) {
@@ -160,6 +221,9 @@ priv fn probe_budget(mut run: Run, target: Model)
                 reachable = true
                 cap = n
                 if (try model_listed_in(data, target.id)) is .Ok(m) { listed = m }
+                if cap == 0 && listed {
+                    if (try worker_train_capacity(data, target.id)) is .Ok(t) { train_cap = t }
+                }
             }
         }
     }
@@ -168,6 +232,9 @@ priv fn probe_budget(mut run: Run, target: Model)
             if !udata.is_empty() {
                 if (try upstream_models_capacity(udata, target.id)) is .Ok(n) {
                     if n > 0 { cap = n }
+                }
+                if cap == 0 && train_cap == 0 {
+                    if (try upstream_train_capacity(udata, target.id)) is .Ok(t) { train_cap = t }
                 }
             }
         }
@@ -190,6 +257,25 @@ priv fn probe_budget(mut run: Run, target: Model)
             }
         }
     }
+    if cap == 0 && listed && safe_upstream_segment(target.id) {
+        if (try loopback_get(target.port, "/upstream/${target.id}/props")) is .Ok(pdata) {
+            if !pdata.is_empty() {
+                if (try llama_props_capacity(pdata)) is .Ok(n) {
+                    if n > 0 { cap = n }
+                }
+            }
+        }
+    }
+    if cap == 0 && listed {
+        if (try loopback_get(target.port, "/props")) is .Ok(pdata) {
+            if !pdata.is_empty() {
+                if (try llama_props_capacity(pdata)) is .Ok(n) {
+                    if n > 0 { cap = n }
+                }
+            }
+        }
+    }
+    if cap == 0 && train_cap > 0 { cap = train_cap }
     if reachable {
         run.probed = true
         if cap > 0 { run.context.budget.worker = cap }

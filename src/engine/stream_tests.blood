@@ -59,3 +59,141 @@ test "nested trace, repeated call identifiers and filtered SSE finish" {
         assert error.is_none()
     }
 }
+
+test "SSE stream usage fallbacks and delta reasoning splitting" {
+    let nested = Response {}
+    let _ = event(mut nested, "{\"choices\":[],\"timings\":{\"cache_n\":50},\"usage\":{\"prompt_tokens\":400,\"completion_tokens\":10,\"cached_tokens\":100,\"reasoning_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":240},\"completion_tokens_details\":{\"reasoning_tokens\":6}}}")?
+    let .Some(u1) = nested.metrics.usage else { fail Error.Invalid }
+    assert u1.cached == .Some(240) && u1.reasoning == .Some(6)
+
+    let flat = Response {}
+    let _ = event(mut flat, "{\"choices\":[],\"timings\":{\"cache_n\":40},\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":12,\"cached_tokens\":180,\"reasoning_tokens\":9}}")?
+    let .Some(u2) = flat.metrics.usage else { fail Error.Invalid }
+    assert u2.cached == .Some(180) && u2.reasoning == .Some(9)
+
+    let llama = Response {}
+    let _ = event(mut llama, "{\"choices\":[],\"timings\":{\"cache_n\":128,\"prompt_n\":32},\"usage\":{\"prompt_tokens\":160,\"completion_tokens\":8}}")?
+    let .Some(u3) = llama.metrics.usage else { fail Error.Invalid }
+    assert u3.cached == .Some(128) && u3.reasoning.is_none()
+
+    for bad_cached in [
+        "{\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":51}}}",
+        "{\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":4,\"cached_tokens\":51}}",
+        "{\"choices\":[],\"timings\":{\"cache_n\":51},\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":4}}",
+        "{\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":4}}"
+    ] {
+        let check = Response {}
+        let _ = event(mut check, bad_cached)?
+        let .Some(ub) = check.metrics.usage else { fail Error.Invalid }
+        assert ub.cached.is_none() && ub.reasoning.is_none()
+    }
+    let bad_reason = Response {}
+    let _ = event(mut bad_reason, "{\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":4,\"reasoning_tokens\":5}}")?
+    let .Some(ur) = bad_reason.metrics.usage else { fail Error.Invalid }
+    assert ur.reasoning.is_none()
+
+    let split_resp = Response {}
+    assert event(mut split_resp, "{\"choices\":[{\"delta\":{\"reasoning\":\"plan \",\"content\":null}}]}")? == "plan "
+    assert event(mut split_resp, "{\"choices\":[{\"delta\":{\"reasoning_content\":\"verify \",\"reasoning\":\"ignored\",\"content\":\"\"}}]}")? == "verify "
+    assert event(mut split_resp, "{\"choices\":[{\"delta\":{\"reasoning\":\"tail \",\"content\":\"<think>tag</think>visible\"}}]}")? == "tail tag"
+    assert event(mut split_resp, "[DONE]")? == ""
+    assert split_resp.done && split_resp.answer == "visible"
+    assert split_resp.thinking_text == "plan verify tail tag" && split_resp.thinking_chars == 20
+}
+
+namespace pdxh
+
+priv fn probe_mock_worker(model_id: str, steps: Vec<(str, u16, str)>) -> u64
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, http.HostLookup, http.Tls }
+    fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let run = Run { session: "p", turn: 1, fs: overlay(), context: Context { prefix: "p", tools: "[]" } }
+    scope {
+        let worker = fork {
+            let ok = true
+            for route in steps {
+                let (expect_path, code, body) = route
+                if !test_ready(listener) { ok = false; break }
+                let .Ok(fd) = try std.sys.Net.accept(listener) else { ok = false; break }
+                defer std.sys.Net.close_quiet(move fd)
+                let bytes = std.bytes.Bytes.new()
+                let matched = false
+                while test_ready(fd) {
+                    let n = std.sys.Net.recv(fd, mut bytes) ?? 0
+                    if n == 0 || bytes.len() > 8192 { break }
+                    let req = std.text.from_utf8_lossy(bytes.view_of())
+                    if req.contains("\r\n\r\n") {
+                        matched = req.starts_with("GET $expect_path HTTP/1.1\r\n")
+                        break
+                    }
+                }
+                if !matched { ok = false; break }
+                let reason = if code == 200 { "OK" } else { "Not Found" }
+                if (try std.sys.Net.send(fd, "HTTP/1.1 $code $reason\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")).is_err() {
+                    ok = false
+                    break
+                }
+            }
+            ok
+        }
+        probe_budget(mut run, Model { id: model_id.clone(), port })
+        assert std.tasks.Task.join_ok(move worker)
+    }
+    assert run.probed && run.context.limit == effective_limit(run.context.budget)
+    run.context.budget.worker
+}
+
+test "catalog and /props stream capacity discovery precedence" {
+    assert llama_props_capacity("{\"default_generation_settings\":{\"n_ctx\":32768},\"n_ctx\":131072}")? == 32768
+    assert llama_props_capacity("{\"n_ctx\":65536}")? == 65536
+    assert llama_props_capacity("{\"default_generation_settings\":{\"n_ctx\":524288}}")? == 262144
+    assert llama_props_capacity("{\"default_generation_settings\":{\"n_ctx\":0},\"n_ctx\":-1}")? == 0
+    assert llama_props_capacity("{}")? == 0
+    assert (try llama_props_capacity("not json")).is_err()
+
+    assert worker_capacity("{\"data\":[{\"id\":\"m\",\"meta\":{\"n_ctx_train\":131072}}]}", "m")? == 0
+    assert worker_capacity("{\"data\":[{\"id\":\"m\",\"max_model_len\":49152,\"meta\":{\"n_ctx_train\":131072}}]}", "m")? == 49152
+
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, http.LiteralLookup, http.TlsNone } {
+        assert probe_mock_worker("vllm-m", [
+            ("/v1/models", 200u16, "{\"data\":[{\"id\":\"vllm-m\",\"max_model_len\":65536,\"meta\":{\"n_ctx_train\":131072}}]}")
+        ])? == 65536
+
+        assert probe_mock_worker("llama-m", [
+            ("/v1/models", 200u16, "{\"data\":[{\"id\":\"llama-m\",\"meta\":{\"n_ctx_train\":131072}}]}"),
+            ("/upstream/llama-m/v1/models", 404u16, ""),
+            ("/upstream/llama-m/v1/paradox/state", 404u16, ""),
+            ("/v1/paradox/state", 404u16, ""),
+            ("/upstream/llama-m/props", 404u16, ""),
+            ("/props", 200u16, "{\"default_generation_settings\":{\"n_ctx\":32768},\"n_ctx\":131072}")
+        ])? == 32768
+
+        assert probe_mock_worker("swap-m", [
+            ("/v1/models", 200u16, "{\"data\":[{\"id\":\"swap-m\"}]}"),
+            ("/upstream/swap-m/v1/models", 200u16, "{\"data\":[{\"id\":\"swap.gguf\",\"meta\":{\"n_ctx_train\":131072}}]}"),
+            ("/upstream/swap-m/v1/paradox/state", 404u16, ""),
+            ("/v1/paradox/state", 404u16, ""),
+            ("/upstream/swap-m/props", 200u16, "{\"default_generation_settings\":{\"n_ctx\":49152}}")
+        ])? == 49152
+
+        assert probe_mock_worker("noweb-m", [
+            ("/v1/models", 200u16, "{\"data\":[{\"id\":\"noweb-m\",\"meta\":{\"n_ctx_train\":98304}}]}"),
+            ("/upstream/noweb-m/v1/models", 404u16, ""),
+            ("/upstream/noweb-m/v1/paradox/state", 404u16, ""),
+            ("/v1/paradox/state", 404u16, ""),
+            ("/upstream/noweb-m/props", 404u16, ""),
+            ("/props", 404u16, "")
+        ])? == 98304
+
+        assert probe_mock_worker("wide-m", [
+            ("/v1/models", 200u16, "{\"data\":[{\"id\":\"wide-m\",\"meta\":{\"n_ctx_train\":524288}}]}"),
+            ("/upstream/wide-m/v1/models", 404u16, ""),
+            ("/upstream/wide-m/v1/paradox/state", 404u16, ""),
+            ("/v1/paradox/state", 404u16, ""),
+            ("/upstream/wide-m/props", 404u16, ""),
+            ("/props", 404u16, "")
+        ])? == 262144
+    }
+}

@@ -7,9 +7,10 @@ gates, context control, and tools must remain safe Blood.
 ## Pinned VFS & Atomic Publication
 
 - Resolve every workspace open beneath a pinned root `DirFd` using
-  `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`. Never fall back to string-joined host paths.
-- Reject symlinks, mount-point crossings (`st_dev` mismatch), special files, and multiply linked
-  regular files (`st_nlink != 1`).
+  `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV)`. Never fall back to
+  string-joined host paths.
+- Reject symlinks, mount-point crossings (`RESOLVE_NO_XDEV` plus directory `st_dev` validation),
+  special files, and multiply linked regular files (`st_nlink != 1`).
 - Stage file writes in `0700` `.pdxh/stage/` (`0600` files via `O_TMPFILE` + `linkat` or
   `O_CREAT | O_EXCL`), `fsync` file contents, verify target identity under `F_SETLEASE` (falling
   back to `statx` + BLAKE3 byte verification when leases are unsupported), publish via `renameat2`

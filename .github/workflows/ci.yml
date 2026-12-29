@@ -81,12 +81,24 @@ jobs:
       - name: Smoke-test release packaging and installer
         run: |
           ./scripts/package-release.sh --skip-checks --version ci-smoke
-          ./scripts/install.sh --from-dist dist --prefix /tmp/pdxh-ci/bin
-          /tmp/pdxh-ci/bin/pdxh --version
-          /tmp/pdxh-ci/bin/pdxh doctor
-          test -f /tmp/pdxh-ci/share/pdxh/docs/architecture.md
-          test -f /tmp/pdxh-ci/share/pdxh/docs/reference.md
-          test -f /tmp/pdxh-ci/share/pdxh/templates/prompts/review.md
-          test -f /tmp/pdxh-ci/share/pdxh/templates/prompts/commit-msg.md
-          test -f /tmp/pdxh-ci/share/pdxh/templates/prompts/audit.md
+          ./scripts/install.sh --from-dist dist --prefix /tmp/pdxh-ci/prefix/bin
+          /tmp/pdxh-ci/prefix/bin/pdxh --version
+          /tmp/pdxh-ci/prefix/bin/pdxh doctor
+          test -f /tmp/pdxh-ci/prefix/share/pdxh/docs/architecture.md
+          test -f /tmp/pdxh-ci/prefix/share/pdxh/docs/reference.md
+          test -f /tmp/pdxh-ci/prefix/share/pdxh/templates/prompts/review.md
+          test -f /tmp/pdxh-ci/prefix/share/pdxh/templates/prompts/commit-msg.md
+          test -f /tmp/pdxh-ci/prefix/share/pdxh/templates/prompts/audit.md
+          mkdir -p /tmp/pdxh-ci/clean-home /tmp/pdxh-ci/clean-ws /tmp/pdxh-ci/sys-bin /tmp/pdxh-ci/sys-usr/share/pdxh
+          PROMPTS_PREFIX="$(cd /tmp/pdxh-ci/clean-ws && printf '/prompts\n/quit\n' | env -i PATH="/usr/bin:/bin" HOME="/tmp/pdxh-ci/clean-home" /tmp/pdxh-ci/prefix/bin/pdxh --plain chat local-offline)"
+          grep -Fq '/review [system]' <<<"$PROMPTS_PREFIX"
+          grep -Fq '/commit-msg [system]' <<<"$PROMPTS_PREFIX"
+          grep -Fq '/audit [system]' <<<"$PROMPTS_PREFIX"
+          test ! -e /tmp/pdxh-ci/clean-home/.local/share/pdxh
+          install -m 0755 /tmp/pdxh-ci/prefix/bin/pdxh /tmp/pdxh-ci/sys-bin/pdxh
+          cp -R /tmp/pdxh-ci/prefix/share/pdxh/templates /tmp/pdxh-ci/sys-usr/share/pdxh/templates
+          PROMPTS_SYS="$(cd /tmp/pdxh-ci/clean-ws && printf '/prompts\n/quit\n' | env -i PATH="/usr/bin:/bin" HOME="/tmp/pdxh-ci/clean-home" XDG_DATA_DIRS="/tmp/pdxh-ci/sys-usr/share" /tmp/pdxh-ci/sys-bin/pdxh --plain chat local-offline)"
+          grep -Fq '/review [system]' <<<"$PROMPTS_SYS"
+          grep -Fq '/commit-msg [system]' <<<"$PROMPTS_SYS"
+          grep -Fq '/audit [system]' <<<"$PROMPTS_SYS"
           rm -rf dist /tmp/pdxh-ci

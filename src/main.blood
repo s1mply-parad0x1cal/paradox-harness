@@ -1,6 +1,6 @@
 namespace pdxh
 
-pub const VERSION: str = "0.9.5"
+pub const VERSION: str = "1.0.0"
 
 pub fn banner() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("pdxh (paradox-harness)\n")?
@@ -88,19 +88,66 @@ priv fn parse_cli_u64(flag: str, raw: str, min_v: u64, max_v: u64) -> u64 fails 
     n
 }
 
+priv fn worktree_forward_flags(opts: CliOpts) -> Vec<str> {
+    let out: Vec<str> = []
+    if opts.plain { out.push("--plain") }
+    if opts.json { out.push("--json") }
+    if opts.verbose_thinking { out.push("--verbose-thinking") }
+    if opts.verify { out.push("--verify") }
+    if opts.max_turns_set {
+        out.push("--max-turns")
+        out.push("${opts.max_turns}")
+    }
+    if opts.cli_cfg.default_model is .Some(v) {
+        out.push("--model")
+        out.push(v.clone())
+    }
+    if opts.cli_cfg.engine_port is .Some(v) {
+        out.push("--engine-port")
+        out.push("$v")
+    }
+    if opts.cli_cfg.verifier_port is .Some(v) {
+        out.push("--verifier-port")
+        out.push("$v")
+    }
+    if opts.cli_cfg.verifier_model is .Some(v) {
+        out.push("--verifier-model")
+        out.push(v.clone())
+    }
+    if opts.cli_cfg.sandbox_profile is .Some(v) {
+        out.push("--sandbox-profile")
+        out.push(v.clone())
+    }
+    if opts.cli_cfg.sandbox_fs is .Some(v) {
+        out.push("--sandbox-fs")
+        out.push(v.clone())
+    }
+    if opts.cli_cfg.build_cache is .Some(v) {
+        out.push("--build-cache")
+        out.push(if v { "on" } else { "off" })
+    }
+    if opts.cli_cfg.cache_max_mib is .Some(v) {
+        out.push("--cache-max-mib")
+        out.push("$v")
+    }
+    if opts.cli_cfg.thinking is .Some(v) {
+        out.push("--think")
+        out.push(v.clone())
+    }
+    if opts.cli_cfg.context_cap is .Some(v) {
+        out.push("--context-cap")
+        out.push("$v")
+    }
+    move out
+}
+
 priv fn parse_cli_opts(raw_args: Vec<str>) -> CliOpts fails { ConfigError } {
     let opts = CliOpts {}
-    let is_worktree = !raw_args.is_empty() && raw_args[0] == "--worktree"
     let i = 0u64
     let stop_flags = false
     while i < raw_args.len() {
         let a = raw_args[i]
-        if stop_flags || is_worktree {
-            if is_worktree && a == "--plain" && (i == 1 || (i == 2 && raw_args[1] == "chat")) {
-                opts.plain = true
-                i += 1
-                continue
-            }
+        if stop_flags {
             opts.args.push(a.clone())
             i += 1
             continue
@@ -444,8 +491,66 @@ priv fn run_cli(raw_args: Vec<str>) -> i32
     let ws_res: Option<i32> = try {
         provide { WorkspaceFs("."), WorkspaceChanges(".") } {
             if args[0] == "--worktree" {
-                let wt_res: Option<()> = try worktree(args, plain)
-                return if wt_res.is_some() { 0i32 } else { 1i32 }
+                let eff_res = try load_effective_config_checked(".", opts.cli_cfg)
+                let .Ok(eff) = eff_res else {
+                    let msg = if eff_res is .Err(ce) { ce.detail } else { "invalid configuration" }
+                    std.sys.Stdio.eprintln("config error: $msg")
+                    if json { provide { JsonEventSink(verbose_thinking) } { EventSink.run_exit(1, msg) } }
+                    return 1i32
+                }
+                let wt_modes: Vec<str> = ["run", "chat", "dry", "socket", "host", "headless"]
+                if args.len() < 2 || args.len() > 4 || !wt_modes.contains(args[1]) {
+                    std.sys.Stdio.eprintln("usage: pdxh [FLAGS] --worktree <run|chat|dry|socket|host|headless> [MODEL] [PROMPT]")
+                    if json { provide { JsonEventSink(verbose_thinking) } { EventSink.run_exit(1, "invalid --worktree arguments") } }
+                    return 1i32
+                }
+                let wt_mode = args[1]
+                let wt_json_modes: Vec<str> = ["run", "headless", "dry"]
+                if json && !wt_json_modes.contains(wt_mode) {
+                    std.sys.Stdio.eprintln("error: --json with --worktree is supported for run, headless, and dry")
+                    provide { JsonEventSink(verbose_thinking) } { EventSink.run_exit(1, "--json not supported for mode") }
+                    return 1i32
+                }
+                let wt_args = args.clone()
+                if wt_mode == "chat" {
+                    let wt_model = if args.len() >= 3 && !args[2].is_empty() { args[2].clone() } else { eff.default_model.clone() }
+                    if !wt_model.is_empty() && !valid_model_name(wt_model) {
+                        std.sys.Stdio.eprintln("error: invalid model name")
+                        return 1i32
+                    }
+                    if args.len() == 2 && opts.cli_cfg.default_model.is_none() && !eff.default_model.is_empty() {
+                        wt_args.push(eff.default_model.clone())
+                    }
+                } else if args.len() == 4 {
+                    if opts.cli_cfg.default_model.is_some() {
+                        std.sys.Stdio.eprintln("error: specify model either with --model or positionally, not both")
+                        if json { provide { JsonEventSink(verbose_thinking) } { EventSink.run_exit(1, "ambiguous model specification") } }
+                        return 1i32
+                    }
+                    if !valid_model_name(args[2]) {
+                        std.sys.Stdio.eprintln("error: invalid model name")
+                        if json { provide { JsonEventSink(verbose_thinking) } { EventSink.run_exit(1, "invalid model name") } }
+                        return 1i32
+                    }
+                } else if args.len() == 3 {
+                    if eff.default_model.is_empty() {
+                        std.sys.Stdio.eprintln("usage: pdxh --worktree $wt_mode <model> <prompt> (or configure default_model / --model)")
+                        if json { provide { JsonEventSink(verbose_thinking) } { EventSink.run_exit(1, "missing model or prompt") } }
+                        return 1i32
+                    }
+                    if opts.cli_cfg.default_model.is_none() {
+                        wt_args = ["--worktree", wt_mode.clone(), eff.default_model.clone(), args[2].clone()]
+                    }
+                } else {
+                    std.sys.Stdio.eprintln("usage: pdxh --worktree $wt_mode <model> <prompt>")
+                    if json { provide { JsonEventSink(verbose_thinking) } { EventSink.run_exit(1, "invalid --worktree arguments") } }
+                    return 1i32
+                }
+                let wt_code: Option<i32> = try worktree_with(wt_args, worktree_forward_flags(opts))
+                if wt_code is .Some(code) { return code }
+                std.sys.Stdio.eprintln("error: failed to prepare or archive isolated worktree")
+                if json { provide { JsonEventSink(verbose_thinking) } { EventSink.run_exit(1, "worktree setup or archive failure") } }
+                return 1i32
             }
             if args[0] == "cache" {
                 if args.len() > 2 {

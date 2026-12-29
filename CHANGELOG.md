@@ -2,6 +2,31 @@
 
 All notable changes to `paradox-harness` (`pdxh`) are documented in this file.
 
+## [v1.0.0] — 2026-12-29 (Public 1.0 Stabilization Release — Blood 0.0.26)
+
+### Added
+- **Multi-Runtime Context Discovery & SSE Telemetry (`src/engine/catalog.blood`, `src/engine/telemetry.blood`, `src/engine/stream_split.blood`):**
+  - Added `llama-server` `/props` and `llama-swap` `/upstream/<model>/props` `default_generation_settings.n_ctx` active-slot discovery, taking precedence over static `/v1/models` `meta.n_ctx_train` metadata (`1..262144` clamp).
+  - Added `delta.reasoning` stream splitting alongside `delta.reasoning_content` and inline `<think>` tags so reasoning traces remain isolated from `response.answer` and Zone 1 assistant history across `paradox-engine`, `llama-server`, `llama-swap`, `Strata`, and `vLLM`.
+  - Added bounded SSE KV-cache and reasoning token fallbacks (`prompt_tokens_details.cached_tokens` -> `usage.cached_tokens` -> `timings.cache_n`; `completion_tokens_details.reasoning_tokens` -> `usage.reasoning_tokens`), rejecting counts exceeding `prompt_tokens` or `completion_tokens`.
+- **Binary-Adjacent System Prompt Discovery (`src/workspace/config.blood`, `src/ffi/posix.blood`):**
+  - Resolved `/proc/self/exe` via `readlinkat` to append `<prefix>/share/pdxh/templates/prompts` as a deduplicated lowest-precedence system fallback below `$XDG_DATA_DIRS` and `${XDG_DATA_HOME}`, enabling custom-prefix `install.sh` deployments and clean system accounts to discover `/prompts` without `~/.local/share/pdxh`.
+- **Isolated `--worktree` CLI Parity & Clean-Account CI Smoke (`src/main.blood`, `src/workspace/worktree.blood`, `scripts/ci_local.sh`, `.github/workflows/ci.yml`):**
+  - Forwarded all CLI configuration overrides (`--plain`, `--json`, `--verbose-thinking`, `--verify`, `--max-turns`, `--model`, `--engine-port`, `--verifier-port`, `--verifier-model`, `--sandbox-profile`, `--sandbox-fs`, `--build-cache`, `--cache-max-mib`, `--think`, `--context-cap`) plus `PDXH_THINK` into `--worktree` child runs while propagating child exit statuses.
+  - Added argument-free `/think` policy inspection in TUI/`--plain` chat and end-to-end clean-account `/prompts` smoke tests in local and GitHub Actions CI.
+
+### Fixed
+- **Ignored-`.pdxh/` `--worktree` Archiving (`src/workspace/worktree.blood`):** Moved `archive_worktree()` ahead of `git add --intent-to-add` and `git diff` so repositories with `.pdxh/` in `.gitignore` archive `.pdxh/results/<session>/changes.patch` cleanly without Git pathspec errors or duplicate `--json` `run_exit` events.
+- **Read-Only `/usr` Submount Locking in Sandboxes (`src/ffi/posix.blood`):** Added `readonly_bind_usr()` in `__sandbox_init` and `__git_sandbox`, falling back on `EINVAL` (`MNT_LOCKED` child mounts under `/usr`) to `MS_BIND | MS_REC` paired with fail-closed recursive `mount_setattr` (`AT_RECURSIVE | AT_SYMLINK_NOFOLLOW`, `MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV`).
+- **Non-`samefs` OverlayFS VFS & Cache Traversal (`src/ffi/posix.blood`):** Relied on kernel `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV)` mount confinement for regular files and non-directory build-cache entries whose OverlayFS layers report distinct `anon_bdev` `st_dev` identifiers, fixing automatic `OverlayFS -> sealed memfd` fallback on nested overlays while still rejecting file bind-mount crossings (`EXDEV`).
+- **Explicit `memfd` `pdxh doctor` Probes (`src/tools/doctor.blood`):** Honored `--sandbox-fs memfd` / `PDXH_SANDBOX_FS=memfd` as `PASS` without emitting false OverlayFS fallback warnings, and classified `ENOSPC` (`errno 28`) user-namespace exhaustion alongside `EPERM`/`EACCES`.
+
+### Changed
+- Added ELF dynamic dependency auditing (`binutils` `readelf -d` `libc.so.6` + `libm.so.6` assertion) to `packaging/arch/PKGBUILD` `check()`.
+- Stabilized the `v1.0.0` CLI flags, 10-key `config.toml`, additive `.pdxh/ledger.db` SQLite WAL schema, `.pdxh/approve.sock` protocol, and `--json` NDJSON event contracts on pinned **Blood `0.0.26`** (`161/161` offline native tests, `0` lint findings).
+
+---
+
 ## [v0.9.5] — 2026-12-28 (Blood 0.0.26, Pre-v1.0.0 Ergonomics & Local CI Parity)
 
 ### Changed

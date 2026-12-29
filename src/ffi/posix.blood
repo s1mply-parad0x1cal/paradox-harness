@@ -14,6 +14,7 @@ pub extern service SandboxSys {
     fn limit(resource: i32, @ptr limits: [u64]) -> i32 fails { std.os.Errno } = "setrlimit"
     fn control(op: i32, ...a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
     fn mount(src: std.ffi.CStr, dest: std.ffi.CStr, kind: std.ffi.CStr, flags: u64, options: std.ffi.CStr) -> i32 fails { std.os.Errno } = "mount"
+    fn mount_setattr(nr: i64, ...dir: i64, path: std.ffi.CStr, flags: u64, @ptr attr: [u64], size: u64) -> i64 fails { std.os.Errno } = "syscall"
     fn detach(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "umount2"
     fn pivot(n: i64, ...new_root: std.ffi.CStr, old: std.ffi.CStr) -> i64 fails { std.os.Errno } = "syscall"
     fn cd(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir"
@@ -232,8 +233,7 @@ priv fn open_regular(dir: std.os.DirFd, leaf: str, how: std.sys.OpenHow, mode: u
     let st = try { fd.fstat()? } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, leaf),
     }
-    if std.sys.stat_meta(st).kind != .File || std.sys.stat_nlink(st) != 1 ||
-        std.sys.stat_dev(st) != leaf_stat(dir, ".")?.dev {
+    if std.sys.stat_meta(st).kind != .File || std.sys.stat_nlink(st) != 1 {
         fail std.sys.io(.Denied, leaf)
     }
     move fd
@@ -650,6 +650,18 @@ priv fn readonly_bind(source: str, dest: str) needs { SandboxSys } fails { std.o
     mount_fs("", dest, "", 4096 | 32 | 1 | 2 | 4, "")?
 }
 
+priv fn readonly_bind_usr() needs { SandboxSys } fails { std.os.Errno } {
+    match try mount_fs("/usr", "/tmp/root/usr", "", 4096, "") {
+        .Ok(_) => mount_fs("", "/tmp/root/usr", "", 4096 | 32 | 1 | 2 | 4, "")?,
+        .Err(err) => {
+            if err.code != 22 { fail err }
+            mount_fs("/usr", "/tmp/root/usr", "", 4096 | 16384, "")?
+            let attr: Vec<u64> = [7, 0, 0, 0]
+            let _ = SandboxSys.mount_setattr(442, -100, c"/tmp/root/usr", 0x8100, attr, 32)?
+        },
+    }
+}
+
 priv fn writable_bind(source: str, dest: str) needs { SandboxSys } fails { std.os.Errno } {
     mount_fs(source, dest, "", 4096, "")?
     mount_fs("", dest, "", 4096 | 32 | 2 | 4, "")?
@@ -821,7 +833,7 @@ priv fn rootfs(mode: str, strict: bool, cache_on: bool, mask_tc: bool) -> (bool,
     readonly_bind("/tmp/blank", "/tmp/blank")?
     mount_fs("tmpfs", "/tmp/root", "tmpfs", 6, "size=4m,mode=0755")?
     for name in ["usr","work","dev","tmp","proc"] { std.sys.Fs.create_dir("/tmp/root/$name")? }
-    readonly_bind("/usr", "/tmp/root/usr")?
+    readonly_bind_usr()?
     mount_alternatives()?
     std.sys.Fs.symlink("usr/bin", "/tmp/root/bin")?
     std.sys.Fs.symlink("usr/lib", "/tmp/root/lib")?
@@ -1054,7 +1066,7 @@ priv fn git_child(args: Vec<str>, supervisor: i32) needs { SandboxSys, LinuxFs, 
     readonly_bind("/tmp/blank", "/tmp/blank")?
     mount_fs("tmpfs", "/tmp/root", "tmpfs", 6, "size=4m,mode=0755")?
     for name in ["usr","work","dev","tmp","proc"] { std.sys.Fs.create_dir("/tmp/root/$name")? }
-    readonly_bind("/usr", "/tmp/root/usr")?
+    readonly_bind_usr()?
     mount_alternatives()?
     std.sys.Fs.symlink("usr/bin", "/tmp/root/bin")?
     std.sys.Fs.symlink("usr/lib", "/tmp/root/lib")?
@@ -1183,6 +1195,19 @@ pub fn ensure_build_cache_at(base: str) needs { std.os.Libc, LinuxFs } fails { s
     }
 }
 
+priv fn same_mount_entry(dir: std.os.DirFd, name: str) -> bool needs { LinuxFs, std.os.Libc } {
+    // O_PATH | O_NOFOLLOW | O_CLOEXEC with RESOLVE_BENEATH | RESOLVE_NO_XDEV:
+    // accepts regular files and symlinks on non-samefs OverlayFS while rejecting any mount crossing.
+    let flags = (0x200000 | std.os.o_nofollow() | std.os.O_CLOEXEC).to_u64()
+    let how: Vec<u64> = [flags, 0, 9]
+    provide { std.mem.Arena } {
+        let .Ok(path) = try std.ffi.CStr.from_str(name) else { return false }
+        let .Ok(raw) = try LinuxFs.openat2(437, dir.raw_fd().to_i64(), path, how, 24) else { return false }
+        std.os.close_quiet(std.os.from_raw(raw.to_i32()))
+        true
+    }
+}
+
 priv fn dir_bytes_bounded(dir: std.os.DirFd, dev: u64, depth: u64, stop_after: u64) -> u64
     needs { std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     if depth > 64 { fail std.sys.io(.Denied, "cache depth") }
@@ -1197,8 +1222,10 @@ priv fn dir_bytes_bounded(dir: std.os.DirFd, dev: u64, depth: u64, stop_after: u
                 fail std.sys.io_of(code, e.name)
             },
         }
-        if std.sys.stat_dev(st) != dev { fail std.sys.io(.Denied, e.name) }
         let meta = std.sys.stat_meta(st)
+        if std.sys.stat_dev(st) != dev && (meta.kind == .Dir || !same_mount_entry(dir, e.name)) {
+            fail std.sys.io(.Denied, e.name)
+        }
         if meta.kind == .Dir {
             let sub = try { beneath_dir(dir, e.name)? } catch {
                 std.os.Errno { code } => fail std.sys.io_of(code, e.name),
@@ -1257,8 +1284,11 @@ priv fn wipe_children(dir: std.os.DirFd, dev: u64, depth: u64)
                 fail std.sys.io_of(code, e.name)
             },
         }
-        if std.sys.stat_dev(st) != dev { fail std.sys.io(.Denied, e.name) }
-        if std.sys.stat_meta(st).kind == .Dir {
+        let kind = std.sys.stat_meta(st).kind
+        if std.sys.stat_dev(st) != dev && (kind == .Dir || !same_mount_entry(dir, e.name)) {
+            fail std.sys.io(.Denied, e.name)
+        }
+        if kind == .Dir {
             {
                 let sub = try { beneath_dir(dir, e.name)? } catch {
                     std.os.Errno { code } => fail std.sys.io_of(code, e.name),
@@ -1490,6 +1520,17 @@ pub fn host_resolve(path: str) -> str needs { std.os.Libc } fails { std.sys.IoEr
     if n == 0 || n >= 4096 { fail std.sys.io(.Invalid, path) }
     let .Ok(resolved) = try std.text.from_utf8_slice(buf[0..n]) else { fail std.sys.io(.Invalid, path) }
     move resolved
+}
+
+/// Resolves the running executable path via `readlinkat` on `/proc/self/exe`.
+pub fn host_executable_path() -> Option<str> needs { std.os.Libc } {
+    let .Ok(proc_dir) = try std.os.DirFd.open_dir("/proc/self") else { return .None }
+    defer std.os.DirFd.close_quiet(move proc_dir)
+    let buf: Vec<u8> = std.Vec.filled(4096, 0u8)
+    let .Ok(n) = try std.os.readlinkat(proc_dir, "exe", mut buf) else { return .None }
+    if n == 0 || n >= 4096 { return .None }
+    let .Ok(resolved) = try std.text.from_utf8_slice(buf[0..n]) else { return .None }
+    .Some(move resolved)
 }
 
 pub fn host_lstat(path: str) -> std.sys.Stat needs { std.os.Libc } fails { std.sys.IoError } {

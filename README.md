@@ -24,7 +24,7 @@ never touches shell rc files, and runs `pdxh doctor`:
 
 ```sh
 ./scripts/install.sh                                       # Install or upgrade latest release
-./scripts/install.sh --version v0.9.5 --prefix ~/.local/bin
+./scripts/install.sh --version v1.0.0 --prefix ~/.local/bin
 ./scripts/install.sh --from-dist ./dist                    # Offline install from local tarball
 ./scripts/install.sh --uninstall
 ```
@@ -54,7 +54,7 @@ BLOOD_CPU=generic blood build -o ./pdxh
 ```
 
 To build a verified release tarball (`dist/pdxh-<version>-linux-x86_64.tar.gz` + `SHA256SUMS.txt`),
-run `./scripts/package-release.sh --version v0.9.5`.
+run `./scripts/package-release.sh --version v1.0.0`.
 
 > **Ubuntu 24.04+ / Hardened Debian:** If `pdxh doctor` reports `EPERM`/`EACCES` on `sandbox.userns`
 > (`kernel.apparmor_restrict_unprivileged_userns=1`), grant `userns,` via a local AppArmor profile

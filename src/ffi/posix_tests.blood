@@ -205,6 +205,225 @@ test "sandbox_init and env_config_layer accept true and false for PDXH_BUILD_CAC
     }
 }
 
+test "sandbox_init and git_sandbox lock writable /usr submounts read-only via recursive mount_setattr" {
+    provide { std.sys.Host } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let helper_src = "$root/submount_wrap.c"
+        let helper_bin = "$root/submount_wrap"
+        std.sys.write_text(helper_src, """
+#define _GNU_SOURCE
+#include <sched.h>
+#include <stdio.h>
+#include <sys/mount.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc < 2) return 10;
+    uid_t u = geteuid();
+    gid_t g = getegid();
+    char buf[64];
+    FILE *f;
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) return 11;
+    if ((f = fopen("/proc/self/setgroups", "w"))) { fputs("deny", f); fclose(f); }
+    snprintf(buf, sizeof(buf), "0 %u 1\\n", (unsigned)u);
+    if ((f = fopen("/proc/self/uid_map", "w"))) { fputs(buf, f); fclose(f); }
+    snprintf(buf, sizeof(buf), "0 %u 1\\n", (unsigned)g);
+    if ((f = fopen("/proc/self/gid_map", "w"))) { fputs(buf, f); fclose(f); }
+    if (mount("", "/", "", MS_REC | MS_PRIVATE, "") != 0) return 12;
+    if (mount("tmpfs", "/usr/local", "tmpfs", 0, "size=1m,mode=0777") != 0) return 13;
+    if ((f = fopen("/usr/local/submount-probe", "w"))) { fputs("ro-check\\n", f); fclose(f); } else return 14;
+    execv(argv[1], argv + 1);
+    return 15;
+}
+""")?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O2", helper_src, "-o", helper_bin.clone()]
+        assert std.sys.run_bytes(cc, 8192)?.status == .Code(0)
+
+        let ws = "$root/ws"
+        std.sys.Fs.make_dir_all(ws)?
+        let gi = std.sys.command("git")
+        gi.cwd = ws.clone()
+        gi.args = ["init", "-q"]
+        assert std.sys.run_bytes(gi, 4096)?.status == .Code(0)
+        std.sys.write_text("$ws/tracked.txt", "submount-ok\n")?
+
+        let sb = std.sys.command(helper_bin)
+        sb.cwd = ws.clone()
+        sb.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+        sb.args = [bin.clone(), "__sandbox_init", "5000", "overlay", "set -eu; grep -qx ro-check /usr/local/submount-probe; ! touch /usr/local/write-attempt 2>/dev/null; ! sh -c 'echo x >/usr/local/submount-probe' 2>/dev/null"]
+        sb.timeout_ns = 8000000000
+        assert std.sys.run_bytes(sb, 4096)?.status == .Code(0)
+
+        let gs = std.sys.command(helper_bin)
+        gs.cwd = ws.clone()
+        gs.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+        gs.args = [bin.clone(), "__git_sandbox", "status", "--short", "--untracked-files=all"]
+        gs.timeout_ns = 8000000000
+        let gs_out = std.sys.run_bytes(gs, 4096)?
+        assert gs_out.status == .Code(0)
+        assert std.text.from_utf8_slice(gs_out.stdout)?.contains("tracked.txt")
+
+        let closed_port = {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.local_port(listener)?
+        }
+        let doc = std.sys.command(helper_bin)
+        doc.cwd = ws
+        doc.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "PDXH_ENGINE_PORT=$closed_port"])
+        doc.args = [bin, "doctor", "--json"]
+        doc.timeout_ns = 8000000000
+        let doc_out = std.sys.run_bytes(doc, 32768)?
+        assert doc_out.status == .Code(0)
+        let rep = std.json.decode<DoctorReport>(std.text.from_utf8_slice(doc_out.stdout)?)?
+        assert rep.ok && rep.failed == 0
+    }
+}
+
+test "non-samefs OverlayFS workspaces support memfd fallback doctor and cache while rejecting file bind mounts" {
+    provide { std.sys.Host } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let helper_src = "$root/ovl_wrap.c"
+        let helper_bin = "$root/ovl_wrap"
+        std.sys.write_text(helper_src, """
+#define _GNU_SOURCE
+#include <sched.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <unistd.h>
+static int wr(const char *p, const char *s) {
+    FILE *f = fopen(p, "w");
+    if (!f) return -1;
+    fputs(s, f);
+    fclose(f);
+    return 0;
+}
+int main(int argc, char **argv) {
+    if (argc < 4) return 10;
+    const char *base = argv[1];
+    const char *mode = argv[2];
+    uid_t u = geteuid();
+    gid_t g = getegid();
+    char b1[512], b2[512], b3[512], b4[512], opts[1536], map[64];
+    FILE *f;
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) return 11;
+    if ((f = fopen("/proc/self/setgroups", "w"))) { fputs("deny", f); fclose(f); }
+    snprintf(map, sizeof(map), "0 %u 1\\n", (unsigned)u);
+    if ((f = fopen("/proc/self/uid_map", "w"))) { fputs(map, f); fclose(f); }
+    snprintf(map, sizeof(map), "0 %u 1\\n", (unsigned)g);
+    if ((f = fopen("/proc/self/gid_map", "w"))) { fputs(map, f); fclose(f); }
+    if (mount("", "/", "", MS_REC | MS_PRIVATE, "") != 0) return 12;
+
+    snprintf(b1, sizeof(b1), "%s/low", base);
+    snprintf(b2, sizeof(b2), "%s/up", base);
+    snprintf(b3, sizeof(b3), "%s/m1", base);
+    snprintf(b4, sizeof(b4), "%s/m2", base);
+    mkdir(b1, 0700); mkdir(b2, 0700); mkdir(b3, 0700); mkdir(b4, 0700);
+    if (mount("tmpfs", b1, "tmpfs", 0, "size=4m,mode=0700") != 0) return 13;
+    if (mount("tmpfs", b2, "tmpfs", 0, "size=8m,mode=0700") != 0) return 14;
+
+    char p[512];
+    snprintf(p, sizeof(p), "%s/seed.txt", b1);
+    if (wr(p, "lower-seed\\n") != 0) return 15;
+    snprintf(p, sizeof(p), "%s/.pdxh", b1); mkdir(p, 0700);
+    snprintf(p, sizeof(p), "%s/.pdxh/build-cache", b1); mkdir(p, 0700);
+    snprintf(p, sizeof(p), "%s/.pdxh/build-cache/xdg", b1); mkdir(p, 0700);
+    snprintf(p, sizeof(p), "%s/.pdxh/build-cache/target", b1); mkdir(p, 0700);
+    snprintf(p, sizeof(p), "%s/.pdxh/build-cache/xdg/cached.bin", b1);
+    if (wr(p, "1234") != 0) return 16;
+
+    snprintf(p, sizeof(p), "%s/u1", b2); mkdir(p, 0700);
+    snprintf(p, sizeof(p), "%s/w1", b2); mkdir(p, 0700);
+    snprintf(p, sizeof(p), "%s/u2", b2); mkdir(p, 0700);
+    snprintf(p, sizeof(p), "%s/w2", b2); mkdir(p, 0700);
+    snprintf(opts, sizeof(opts), "lowerdir=%s,upperdir=%s/u1,workdir=%s/w1,userxattr", b1, b2, b2);
+    if (mount("overlay", b3, "overlay", 0, opts) != 0) return 17;
+
+    if (strcmp(mode, "bind-cache") == 0) {
+        char ext[512], dst[512];
+        snprintf(ext, sizeof(ext), "%s/ext.bin", b2);
+        snprintf(dst, sizeof(dst), "%s/.pdxh/build-cache/xdg/bound.bin", b3);
+        if (wr(ext, "outside") != 0 || wr(dst, "") != 0) return 18;
+        if (mount(ext, dst, "", MS_BIND, "") != 0) return 19;
+        if (chdir(b3) != 0) return 20;
+    } else if (strcmp(mode, "bind-ws") == 0) {
+        char ext[512], dst[512];
+        snprintf(ext, sizeof(ext), "%s/ext.txt", b2);
+        snprintf(dst, sizeof(dst), "%s/bound.txt", b3);
+        if (wr(ext, "outside\\n") != 0 || wr(dst, "") != 0) return 21;
+        if (mount(ext, dst, "", MS_BIND, "") != 0) return 22;
+        if (chdir(b3) != 0) return 23;
+    } else if (strcmp(mode, "ovl2") == 0) {
+        snprintf(opts, sizeof(opts), "lowerdir=%s,upperdir=%s/u2,workdir=%s/w2,userxattr", b3, b2, b2);
+        if (mount("overlay", b4, "overlay", 0, opts) != 0) return 24;
+        if (chdir(b4) != 0) return 25;
+    } else {
+        if (chdir(b3) != 0) return 26;
+    }
+    execv(argv[3], argv + 3);
+    return 27;
+}
+""")?
+        let cc = std.sys.command("clang")
+        cc.args = ["-O2", helper_src, "-o", helper_bin.clone()]
+        assert std.sys.run_bytes(cc, 8192)?.status == .Code(0)
+
+        // 1. 2-deep non-samefs OverlayFS triggers automatic memfd fallback (copy_sealed -> open_regular).
+        let c_ovl2 = std.sys.command(helper_bin)
+        c_ovl2.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+        c_ovl2.args = [root.clone(), "ovl2", bin.clone(), "__sandbox_init", "5000", "overlay", "set -eu; grep -qx lower-seed seed.txt; printenv PDXH_SANDBOX_FS"]
+        c_ovl2.timeout_ns = 8000000000
+        let out_ovl2 = std.sys.run_bytes(c_ovl2, 4096)?
+        assert out_ovl2.status == .Code(0)
+        assert std.text.from_utf8_slice(out_ovl2.stdout)?.trim() == "memfd"
+
+        // 2. Non-samefs OverlayFS supports doctor, cache status, and cache clean on lower-layer files.
+        let closed_port = {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.local_port(listener)?
+        }
+        let c_doc = std.sys.command(helper_bin)
+        c_doc.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "PDXH_ENGINE_PORT=$closed_port"])
+        c_doc.args = [root.clone(), "ovl1", bin.clone(), "doctor", "--json"]
+        c_doc.timeout_ns = 8000000000
+        let out_doc = std.sys.run_bytes(c_doc, 32768)?
+        assert out_doc.status == .Code(0)
+        assert std.json.decode<DoctorReport>(std.text.from_utf8_slice(out_doc.stdout)?)?.ok
+
+        let c_stat = std.sys.command(helper_bin)
+        c_stat.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "PDXH_BUILD_CACHE=on"])
+        c_stat.args = [root.clone(), "ovl1", bin.clone(), "cache", "status"]
+        let out_stat = std.sys.run_bytes(c_stat, 4096)?
+        assert out_stat.status == .Code(0)
+        assert std.text.from_utf8_slice(out_stat.stdout)?.contains("(4 bytes)")
+
+        let c_clean = std.sys.command(helper_bin)
+        c_clean.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "PDXH_BUILD_CACHE=on"])
+        c_clean.args = [root.clone(), "ovl1", bin.clone(), "cache", "clean"]
+        assert std.sys.run_bytes(c_clean, 4096)?.status == .Code(0)
+
+        // 3. File-on-file bind mounts are still rejected fail-closed by RESOLVE_NO_XDEV.
+        let c_bind_cache = std.sys.command(helper_bin)
+        c_bind_cache.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "PDXH_BUILD_CACHE=on"])
+        c_bind_cache.args = [root.clone(), "bind-cache", bin.clone(), "cache", "status"]
+        assert std.sys.run_bytes(c_bind_cache, 4096)?.status != .Code(0)
+
+        let c_bind_ws = std.sys.command(helper_bin)
+        c_bind_ws.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+        c_bind_ws.args = [root, "bind-ws", bin, "__sandbox_init", "5000", "memfd", "cat bound.txt"]
+        assert std.sys.run_bytes(c_bind_ws, 4096)?.status != .Code(0)
+    }
+}
+
 namespace pdxh
 
 pub fn test_ready(fd: std.os.Fd) -> bool needs { std.os.Libc } {
