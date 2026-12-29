@@ -1,0 +1,158 @@
+namespace pdxh
+
+priv fn rootfs(mode: str, strict: bool, cache_on: bool, mask_tc: bool) -> (bool, bool, bool)
+    needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs }
+    fails { std.os.Errno, std.sys.IoError } {
+    let source = root_dir(".")?
+    defer std.os.DirFd.close_quiet(move source)
+    let ws_dev = leaf_stat(source, ".")?.dev
+    let want_tc = !mask_tc && mode != "probe" && has_real_subdir(source, ".toolchain", ws_dev)
+    let want_cache = cache_on && mode != "probe"
+    let scratch_opts = if strict { "size=256m,mode=0700" } else { "size=512m,mode=0700" }
+    let tmp_opts = if strict { "size=64m,mode=1777" } else { "size=256m,mode=1777" }
+    mount_fs("tmpfs", "/tmp", "tmpfs", 6, scratch_opts)?
+    for name in ["root","empty","lower","upper","scratch"] { std.sys.Fs.create_dir("/tmp/$name")? }
+    std.sys.write_text("/tmp/blank", "")?
+    put_mode("/tmp/empty", 0)?
+    put_mode("/tmp/blank", 0)?
+    readonly_bind("/tmp/empty", "/tmp/empty")?
+    readonly_bind("/tmp/blank", "/tmp/blank")?
+    mount_fs("tmpfs", "/tmp/root", "tmpfs", 6, "size=4m,mode=0755")?
+    for name in ["usr","work","dev","tmp","proc"] { std.sys.Fs.create_dir("/tmp/root/$name")? }
+    readonly_bind_usr()?
+    mount_alternatives()?
+    std.sys.Fs.symlink("usr/bin", "/tmp/root/bin")?
+    std.sys.Fs.symlink("usr/lib", "/tmp/root/lib")?
+    std.sys.Fs.symlink("usr/lib64", "/tmp/root/lib64")?
+    mount_fs("tmpfs", "/tmp/root/tmp", "tmpfs", 6, tmp_opts)?
+    mount_fs("proc", "/tmp/root/proc", "proc", 15, "")?
+    for name in ["null","zero","random","urandom"] {
+        std.sys.write_text("/tmp/root/dev/$name", "")?
+        mount_fs("/dev/$name", "/tmp/root/dev/$name", "", 4096, "")?
+    }
+    let has_clang = host_exec_ok("/usr/bin/clang")
+    let overlay_mode = mount_workspace(source, mode, scratch_opts, want_tc)?
+    if want_tc {
+        let src_tc = beneath_dir(source, ".toolchain")?
+        defer std.os.DirFd.close_quiet(move src_tc)
+        if !std.sys.Fs.exists("/tmp/root/work/.toolchain")? {
+            std.sys.Fs.create_dir("/tmp/root/work/.toolchain")?
+        }
+        let work_root = root_dir("/tmp/root/work")?
+        defer std.os.DirFd.close_quiet(move work_root)
+        let check_tc = beneath_dir(work_root, ".toolchain")?
+        std.os.DirFd.close_quiet(move check_tc)
+        readonly_bind("/proc/self/fd/${src_tc.raw_fd()}", "/tmp/root/work/.toolchain")?
+    }
+    if want_cache {
+        std.sys.Fs.create_dir("/tmp/root/cache")?
+        std.sys.Fs.create_dir("/tmp/root/cache/xdg")?
+        std.sys.Fs.create_dir("/tmp/root/cache/target")?
+        let xdg_dir = directory(source, ".pdxh/build-cache/xdg")?
+        defer std.os.DirFd.close_quiet(move xdg_dir)
+        let target_dir = directory(source, ".pdxh/build-cache/target")?
+        defer std.os.DirFd.close_quiet(move target_dir)
+        writable_bind("/proc/self/fd/${xdg_dir.raw_fd()}", "/tmp/root/cache/xdg")?
+        writable_bind("/proc/self/fd/${target_dir.raw_fd()}", "/tmp/root/cache/target")?
+    }
+    let _ = SandboxSys.cd(c"/tmp/root")?
+    let _ = SandboxSys.pivot(155, c".", c".")?
+    let _ = SandboxSys.detach(c".", 2)?
+    let _ = SandboxSys.cd(c"/work")?
+    mount_fs("", "/", "", 4096 | 32 | 1 | 2 | 4, "")?
+    (overlay_mode, want_tc, has_clang)
+}
+
+priv fn sandbox_child(command: str, mode: str, strict: bool, cache_on: bool, mask_tc: bool, supervisor: i32)
+    needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs }
+    fails { std.os.Errno, std.sys.IoError } {
+    let _ = SandboxSys.control(1, 9, 0, 0, 0)? // PR_SET_PDEATHSIG
+    // getppid() cannot identify a supervisor outside this PID namespace.
+    // The inherited pidfd detects a death before the signal was armed.
+    let events: Vec<i32> = [supervisor, 1]
+    if SandboxSys.poll(mut events, 1, 0)? != 0 { fail std.sys.io(.Denied, "supervisor") }
+    let (overlay_mode, tc_mounted, has_clang) = rootfs(mode, strict, cache_on, mask_tc)?
+    let _ = SandboxSys.close_range(3, std.u32.MAX, 0)?
+    set_limit(4, 0)?
+    if strict {
+        set_limit(7, 512)?
+        set_limit(1, 67108864)?
+    } else {
+        if (try set_limit(7, 2048)).is_err() {
+            if (try set_limit(7, 1024)).is_err() { set_limit(7, 512)? }
+        }
+        set_limit(1, 536870912)?
+    }
+    set_limit(6, 1024)?
+    let _ = SandboxSys.control(38, 1, 0, 0, 0)? // PR_SET_NO_NEW_PRIVS
+    filter()?
+    // Probe the actual policy in the final namespace before every exec.
+    let denied = try SandboxSys.control(1, 0, 0, 0, 0)
+    let .Err(reason) = denied else { fail std.sys.io(.Denied, "death signal filter") }
+    if reason.code != 1 { fail reason }
+    for domain in [1i32, 2i32, 10i32] {
+        let result = try SandboxSys.socket(domain, 1, 0)
+        if result is .Err(err) { if err.code == 1 { continue } }
+        fail std.sys.io(.Denied, "socket filter")
+    }
+    provide { std.mem.Arena } {
+        let text = kernel_string(command)?
+        let backend = if overlay_mode { c"PDXH_SANDBOX_FS=overlay" } else { c"PDXH_SANDBOX_FS=memfd" }
+        let prof = if strict { c"PDXH_SANDBOX_PROFILE=strict" } else { c"PDXH_SANDBOX_PROFILE=build" }
+        let path_env = if tc_mounted { c"PATH=/work/.toolchain:/usr/bin:/bin" } else { c"PATH=/usr/bin:/bin" }
+        let argv: Vec<u64> = [c"sh".as_ptr(), c"-c".as_ptr(), c"--".as_ptr(), text.as_ptr(), 0]
+        let env: Vec<u64> = [path_env.as_ptr(), c"LC_ALL=C".as_ptr(),
+            c"HOME=/tmp".as_ptr(), c"TMPDIR=/tmp".as_ptr(), backend.as_ptr(), prof.as_ptr()]
+        if tc_mounted && has_clang { env.push(c"BLOOD_CC=/usr/bin/clang".as_ptr()) }
+        if cache_on && mode != "probe" {
+            env.push(c"XDG_CACHE_HOME=/cache/xdg".as_ptr())
+            env.push(c"BLOOD_CACHE_DIR=/cache/xdg/blood".as_ptr())
+            env.push(c"CARGO_TARGET_DIR=/cache/target".as_ptr())
+        }
+        env.push(0)
+        set_limit(9, if strict { 2147483648 } else { 17179869184 })?
+        let _ = SandboxSys.exec(c"/bin/sh", argv, env)?
+    }
+}
+
+// Called only in the separately exec'd trampoline, before opening a ledger.
+// PID 1 owns the process tree. Killing it also ends descendants that setsid.
+/// Entrypoint for `pdxh __sandbox_init`; unshares `user`/`mnt`/`pid`/`net`/`ipc`/`uts` namespaces, masks secrets, installs x86-64 seccomp-BPF, supervises via `pidfd`, and `_exit`s.
+pub fn sandbox_init(args: Vec<str>)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, SandboxSys, LinuxFs } {
+    let code = try {
+        if args.len() != 4 { fail std.os.Errno { code: 22 } }
+        let ms = std.num.parse_u64(args[1]) ?? 0
+        let mode = args[2]
+        if ms == 0 || ms > 600000 || (mode != "overlay" && mode != "memfd" && mode != "probe") ||
+            args[3].is_empty() || args[3].len() > 16384 { fail std.os.Errno { code: 22 } }
+        let prof_var = std.sys.Env.var("PDXH_SANDBOX_PROFILE") ?? "build"
+        if prof_var != "build" && prof_var != "strict" { fail std.os.Errno { code: 22 } }
+        let cache_var = std.sys.Env.var("PDXH_BUILD_CACHE") ?? "off"
+        if cache_var != "on" && cache_var != "off" && cache_var != "true" && cache_var != "false" { fail std.os.Errno { code: 22 } }
+        let mask_var = std.sys.Env.var("PDXH_MASK_TOOLCHAIN") ?? "0"
+        if mask_var != "0" && mask_var != "1" { fail std.os.Errno { code: 22 } }
+        let deadline = std.sys.Clock.now() + ms * 1000000
+        for fd in 0i32..3i32 {
+            if std.sys.Stdio.is_tty(fd) { fail std.os.Errno { code: 1 } }
+        }
+        let supervisor = SandboxSys.pidfd(std.os.current_pid().to_i32(), 0)?
+        let guard = std.os.from_raw(supervisor)
+        defer std.os.close_quiet(move guard)
+        isolate()?
+        let pid = SandboxSys.fork()?
+        if pid == 0 {
+            try {
+                sandbox_child(args[3], mode, prof_var == "strict", cache_var == "on" || cache_var == "true", mask_var == "1", supervisor)?
+            } catch {
+                std.os.Errno { code: err } => std.sys.Stdio.eprintln("sandbox setup errno $err"),
+                std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("sandbox setup refused ${terminal.sanitize_visible(path)}"),
+            }
+            SandboxSys.quit(125)
+        }
+        watch(pid, deadline)?
+    } catch {
+        std.os.Errno { code: err } => { std.sys.Stdio.eprintln("sandbox supervisor errno $err"); 125 },
+    }
+    SandboxSys.quit(code)
+}

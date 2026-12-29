@@ -55,35 +55,6 @@ pub fn tool_gate_label(run: Run, call: Call) -> str {
     }
 }
 
-/// Constructs an initial fail-closed (`status: 1`) `gate.ToolReceipt` with scrubbed target metadata before authorization or execution.
-pub fn receipt(run: Run, call: Call) -> gate.ToolReceipt {
-    let target = if call.tool == "shell_exec" { scrub(call.command).trim() }
-        else if call.tool == "code_search" { scrub(call.pattern).trim() }
-        else if call.tool == "git_inspect" {
-            let op = if !call.op.is_empty() { call.op } else { call.action }
-            scrub("$op ${call.rev} ${call.path}").trim()
-        }
-        else if call.tool == "harness_ctl" { scrub("${call.action} ${call.name}").trim() }
-        else if call.tool == "fs_read" || call.tool == "fs_write" || call.tool == "fs_edit" { call.path.clone() }
-        else { "" }
-    gate.ToolReceipt { session: run.session.clone(), turn: run.turn, call_id: call.id.clone(),
-        tool: call.tool.clone(), target, status: 1, output: "" }
-}
-
-priv fn proposal(r: gate.ToolReceipt, scope: str, preview: str) -> gate.Request {
-    gate.Request { session: r.session.clone(), turn: r.turn, call_id: r.call_id.clone(),
-        scope: scope.clone(), preview: preview.clone() }
-}
-
-priv fn review_file(mut run: Run, r: gate.ToolReceipt, tool: str, before: str, after: str, existed: bool)
-    needs { gate.ApprovalGate } fails { Problem } {
-    let source = if existed { r.target.clone() } else { "/dev/null" }
-    let .Ok(diff_text) = try diff.format_unified(before, after, source, r.target, 3).to_str() else { fail .Invalid }
-    let preview = "${numbered(diff_text, before)}\nAfter ${stamp(after)} · existed=$existed"
-    let request = proposal(r, "$tool ${r.target}", preview)
-    if gate.pre_execute(run.tier, .Write, request, mut run.scopes) != .Commit { fail .Denied }
-}
-
 priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
     needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.Db, Shell, Verifier, EventSink }
     fails { Problem, std.sys.IoError, std.Malformed, sql.Error } {
@@ -216,45 +187,6 @@ priv fn plan(mut run: Run, call: Call, mut r: gate.ToolReceipt) -> str
         run.fs.files.write(call.path, std.bytes.of_str(after))?
     }
     "stamp: ${stamp(after)}\n$delta"
-}
-
-priv fn preflight(img: ledger.Image) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
-    let exists = inspect(img.path)?
-    if exists != img.existed || (exists && std.sys.Fs.read(img.path)? != img.original) { fail .Stale }
-}
-
-/// Re-verifies live disk pre-images, prompts approval per file, and commits staged `status: 100` dry-run mutations through the SQLite WAL ledger.
-pub fn flush(mut run: Run) needs { Changes, std.sys.Fs, gate.ApprovalGate, sql.Db }
-    fails { Problem, std.sys.IoError, sql.Error } {
-    if run.tier != .Tier2_WorkspaceWrite && run.tier != .Tier3_HostPrivileged { fail .Denied }
-    let approved: Vec<ledger.Image> = []
-    for r in run.fs.changed {
-        if !ledger.pending(r)? { fail .Denied }
-        let img = ledger.staged(r)?
-        if img.expected != run.fs.files.read(r.target)? { fail .Conflict }
-        preflight(img)?
-        let .Ok(before) = try std.text.from_utf8_slice(img.original) else { fail .Invalid }
-        let .Ok(after) = try std.text.from_utf8_slice(img.expected) else { fail .Invalid }
-        review_file(mut run, r, "flush", before, after, img.existed)?
-        approved.push(move img)
-    }
-    run.fs.changed.reverse()
-    defer { run.fs.changed.reverse() }
-    for img in approved {
-        let next = run.fs.changed.len()-1
-        let turn = run.fs.changed[next].turn
-        // Remove a completed or aborted attempt, leaving later items retryable.
-        let result = try { commit_image(run.session, turn, img, false)?; true } catch {
-            Problem.Stale | Problem.Conflict | Problem.Denied | std.sys.IoError { .. } => false,
-            _ => ?
-        }
-        if !ledger.pending(run.fs.changed[next])? {
-            let _ = run.fs.changed.try_pop()
-            run.fs.files.remove(img.path)?
-        }
-        if !result { fail .Conflict }
-    }
-    run.fs = overlay()
 }
 
 /// Routes one tool call through `gate.pre_execute`, scrubbing/spill `post_execute`, and WAL publication (`0` committed, `1` failed/rejected, `100` dry-staged, `102` abandoned).

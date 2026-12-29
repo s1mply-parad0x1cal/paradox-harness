@@ -1,0 +1,42 @@
+namespace pdxh.gate
+
+// The exclusive workspace lock owns this private address for the whole
+// approval. Only a same-owner socket left behind by a dead holder is stale.
+priv fn socket_prompt(input: Request, start: u64) -> Reply
+    needs { ApprovalInput, std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError } {
+    let .Some(uid) = std.os.current_euid() else { fail std.sys.io(.Denied, "uid") }
+    let dir = try { std.os.DirFd.open_dir_nofollow(".pdxh")? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ".pdxh"),
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let .Ok(meta) = try dir.borrow().fstat() else { fail std.sys.io(.Denied, ".pdxh") }
+    if std.sys.stat_uid(meta) != uid || (std.sys.stat_mode(meta) & 63) != 0 { fail std.sys.io(.Denied, ".pdxh") }
+    let path = "/proc/self/fd/${dir.raw_fd()}/approve.sock"
+    if (try std.os.lstat(path)) is .Ok(st) {
+        if (std.sys.stat_mode(st) & 0xf000) != 0xc000 || std.sys.stat_uid(st) != uid { fail std.sys.io(.Denied, path) }
+        std.os.unlink_quiet(path)
+    }
+    let request = input.clone()
+    request.workspace = provide { std.sys.FsSys } { std.sys.cwd()? }
+    let entropy = std.sys.Random.bytes(32) ?? []
+    if entropy.len() != 32 { fail std.sys.io(.Denied, "nonce") }
+    request.nonce = pdxh.ledger.digest(entropy)
+    let listener = std.sys.Unix.listen(path, 4)?
+    let .Ok(bound) = try std.os.lstat(path) else { std.sys.Net.close_quiet(move listener); fail std.sys.io(.Denied, path) }
+    defer {
+        if (try std.os.lstat(path)) is .Ok(current) {
+            if std.sys.stat_ino(current) == std.sys.stat_ino(bound) { std.os.unlink_quiet(path) }
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    await_approval(listener, uid, request, start)?
+}
+
+/// Prompts same-UID local peers over mode-`0700` `.pdxh/approve.sock` with `SO_PEERCRED` check, 32-byte nonce, and 30s fail-closed deadline.
+pub layer SocketApprovalGate: ApprovalGate needs { std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Poll } {
+    fn ask(request: Request) -> Reply {
+        provide { PollPeer } { socket_prompt(request, std.sys.Clock.now()) ?? Reply.Reject }
+    }
+}

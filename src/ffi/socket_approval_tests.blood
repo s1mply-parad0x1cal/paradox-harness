@@ -1,0 +1,25 @@
+namespace pdxh.gate
+
+test "Unix approval requires peer credentials and a matching nonce" {
+    provide { std.sys.Host, PollPeer } {
+        let uid = std.os.current_euid() ?? 0
+        let request = Request { session: "s", turn: 1, call_id: "a", scope: "test", nonce: "current" }
+        for value in ["allow_once", "reject", "unknown"] {
+            let (peer, server) = std.sys.Unix.pair()?
+            defer std.sys.Net.close_quiet(move peer)
+            defer std.sys.Net.close_quiet(move server)
+            std.sys.Net.send(peer, "{\"decision\":\"$value\",\"nonce\":\"current\"}\n")?
+            let answer = respond(server, uid, request, std.sys.Clock.now())?
+            assert (answer == .Some(.AllowOnce)) == (value == "allow_once")
+            assert (answer == .Some(.Reject)) == (value == "reject")
+            let response = std.bytes.Bytes.new()
+            assert std.sys.Net.recv(peer, mut response)? > 0
+            assert response.to_str()? == "${std.json.encode(request)}\n"
+        }
+        assert parse_decision("{\"decision\":\"allow_scope\",\"nonce\":\"old\"}", "current")?.is_none()
+        let (client, wrong) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move wrong)
+        assert respond(wrong, uid ^ 1, request, std.sys.Clock.now())?.is_none()
+    }
+}

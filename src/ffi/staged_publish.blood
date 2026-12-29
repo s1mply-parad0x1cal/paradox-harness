@@ -1,0 +1,217 @@
+namespace pdxh
+
+// A lease-break notification must never terminate the harness. Request
+// SIGURG (ignored by default) before acquiring and check F_GETLEASE just
+// before publication. EAGAIN means an active writer and is never a fallback.
+priv fn acquire_lease(fd: i32) -> bool needs { LinuxFs } fails { std.sys.IoError } {
+    try {
+        let _ = LinuxFs.lease(fd, 10, 23)?
+        let _ = LinuxFs.lease(fd, 1024, 0)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            if code == 95 || code == 22 || code == 38 { return false }
+            fail std.sys.io_of(code, "read lease")
+        },
+    }
+}
+
+priv fn metadata_at(fd: i32, name: str) -> Vec<u64> needs { LinuxFs } fails { std.sys.IoError } {
+    let data = Vec.filled<u64>(32, 0)
+    provide { std.mem.Arena } {
+        let .Ok(path) = try std.ffi.CStr.from_str(name) else { fail std.sys.io(.Invalid, name) }
+        try {
+            // STATX_BASIC_STATS without atime. Never follow a replaced link.
+            let _ = LinuxFs.statx(fd, path, 0x1100, 0x7df, mut data)?
+        } catch { std.os.Errno { code } => fail std.sys.io_of(code, name) }
+    }
+    // The kernel may return atime even if it wasn't requested.
+    data[0] = data[0] & 0xffffffffffffffdf
+    data[8] = 0
+    data[9] = 0
+    move data
+}
+
+// The target must still be the verified single-link file. Read through
+// the leased descriptor, not a second lookup. No speculative exchange.
+priv fn replace_verified(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>,
+    stage: std.os.DirFd, temp: str, old: std.sys.Stat, before: Option<Vec<u8>>, replacement: Option<std.sys.Stat>)
+    needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { std.sys.IoError } {
+    let leaf = parts[parts.len() - 1]
+    let fd = pinned_open(root, std.text.join(parts, "/"), .Read, 0)?
+    defer std.os.close_quiet(move fd)
+    let raw = fd.borrow().raw_fd()
+    let leased = acquire_lease(raw)?
+    let identity = metadata_at(raw, "")?
+    if std.sys.Fs.stat_fd(fd)? != old { fail std.sys.io(.Denied, leaf) }
+    if before is .Some(bytes) {
+        let actual = read_fd(fd, leaf, 1048576)?
+        if ledger.digest(actual) != ledger.digest(bytes) { fail std.sys.io(.Denied, leaf) }
+    }
+    confirm_parent(root, dir, parts)?
+    if leaf_stat(dir, leaf)? != old || metadata_at(dir.raw_fd(), leaf)? != identity {
+        fail std.sys.io(.Denied, leaf)
+    }
+    if leased && (LinuxFs.lease(raw, 1025, 0) ?? -1) != 0 { fail std.sys.io(.Denied, leaf) }
+    if replacement is .Some(staged) {
+        if leaf_stat(stage, temp)? != staged { fail std.sys.io(.Denied, temp) }
+        rename_checked(stage, temp, dir, leaf, true)?
+    } else { rename_checked(dir, leaf, stage, temp, false)? }
+}
+
+priv fn retire(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>, old: std.sys.Stat, before: Option<Vec<u8>>) -> Publication
+    needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { std.sys.IoError } {
+    let stage = directory(root, ".pdxh/stage")?
+    defer std.os.DirFd.close_quiet(move stage)
+    let (pid, nonce) = std.sys.Fs.temp_seed(parts[parts.len() - 1])
+    let temp = "publish-$pid-$nonce.tmp"
+    replace_verified(root, dir, parts, stage, temp, old, before, .None)?
+    if (try confirm_parent(root, dir, parts)) is .Err(e) { return .Uncertain(move e) }
+    if (try unlink_known(stage, temp, old)) is .Err(e) { return .Published(move e) }
+    finish_publication(stage, dir)
+}
+
+priv fn finish_publication(stage: std.os.DirFd, dir: std.os.DirFd) -> Publication needs { std.os.Libc } {
+    if (try sync_pair(stage, dir)) is .Err(e) { return .Published(move e) }
+    .Durable
+}
+
+priv fn sync_pair(root: std.os.DirFd, dir: std.os.DirFd)
+    needs { std.os.Libc } fails { std.sys.IoError } {
+    try { dir.sync()?; root.sync()? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "sync"),
+    }
+}
+
+priv fn pinned_remove(root: std.os.DirFd, path: str)
+    needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { std.sys.IoError } {
+    let parts = components(path)?
+    let dir = descend(root, parts, parts.len() - 1)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let leaf = parts[parts.len() - 1]
+    let old = leaf_stat(dir, leaf)?
+    if old.kind != .File { fail std.sys.io(.Denied, path) }
+    if path.starts_with(".pdxh/") { unlink_known(dir, leaf, old)? }
+    else { require_durable(retire(root, dir, parts, old, .None)?)? }
+}
+
+priv fn fill_stage(fd: std.os.Fd, data: Vec<u8>, previous: Option<std.sys.Stat>)
+    needs { std.os.Libc } fails { std.sys.IoError } {
+    try {
+        std.os.write_all(fd, data)?
+        if previous is .Some(old) { std.os.fchmod(fd.borrow().raw_fd(), (old.mode & 511).to_u32())? }
+        std.os.sync(fd)?
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, "stage") }
+}
+
+// Link only the completed inode. /proc/self/fd works without the
+// AT_EMPTY_PATH privilege on Linux. Keep exclusive creation as fallback.
+priv fn create_stage(stage: std.os.DirFd, temp: str, data: Vec<u8>, previous: Option<std.sys.Stat>) -> std.os.Fd
+    needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { std.sys.IoError } {
+    let flags = 0x410000 | std.os.O_WRONLY
+    if (try beneath(stage, ".", flags, 384)) is .Ok(raw) {
+        let fd = std.os.from_raw(raw)
+        errdefer std.os.close_quiet(move fd)
+        fill_stage(fd, data, previous)?
+        provide { std.mem.Arena } {
+            let .Ok(name) = try std.ffi.CStr.from_str(temp) else { fail std.sys.io(.Invalid, temp) }
+            let .Ok(source) = try std.ffi.CStr.from_str("/proc/self/fd/$raw") else { fail std.sys.io(.Invalid, temp) }
+            if (try LinuxFs.link(-100, source, stage.raw_fd(), name, 0x400)).is_ok() { return move fd }
+        }
+        std.os.close_quiet(move fd)
+    }
+    let fd = open_regular(stage, temp, .CreateNew, 384)?
+    errdefer {
+        if (try std.sys.Fs.stat_fd(fd)) is .Ok(ours) { let _ = (try unlink_known(stage, temp, ours)).is_ok() }
+        std.os.close_quiet(move fd)
+    }
+    fill_stage(fd, data, previous)?
+    move fd
+}
+
+priv fn publish(root: std.os.DirFd, dir: std.os.DirFd, parts: Vec<str>, data: Vec<u8>, previous: Option<std.sys.Stat>, before: Option<Vec<u8>>) -> Publication
+    needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { std.sys.IoError } {
+    let leaf = parts[parts.len() - 1]
+    confirm_parent(root, dir, parts)?
+    let stage = directory(root, ".pdxh/stage")?
+    defer std.os.DirFd.close_quiet(move stage)
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    let temp = "publish-$pid-$nonce.tmp"
+    let fd = create_stage(stage, temp, data, previous)?
+    defer std.os.close_quiet(move fd)
+    errdefer {
+        if (try std.sys.Fs.stat_fd(fd)) is .Ok(ours) {
+            let _ = (try unlink_known(stage, temp, ours)).is_ok()
+        }
+    }
+    try {
+        let staged = std.sys.stat_meta(fd.fstat()?)
+        confirm_parent(root, dir, parts)?
+        if staged != leaf_stat(stage, temp)? { fail std.sys.io(.Denied, temp) }
+        if previous is .Some(old) {
+            replace_verified(root, dir, parts, stage, temp, old, before, .Some(staged))?
+        } else {
+            rename_checked(stage, temp, dir, leaf, false)?
+        }
+        // The rename succeeded. Lost identity or parent pinning makes the
+        // workspace result uncertain even if a fresh lookup has the same bytes.
+        if !matches_entry(dir, leaf, staged) { return .Uncertain(std.sys.io(.Denied, leaf)) }
+        if (try confirm_parent(root, dir, parts)) is .Err(e) { return .Uncertain(move e) }
+        finish_publication(stage, dir)
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, leaf),
+        _ => ?
+    }
+}
+
+priv fn pinned_apply(root: std.os.DirFd, img: ledger.Image, undo: bool) -> Publication
+    needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !relative(img.path) { fail .Outside }
+    let parts = components(img.path)?
+    let dir = descend(root, parts, parts.len() - 1)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let leaf = parts[parts.len() - 1]
+    if !undo && !img.existed {
+        return publish(root, dir, parts, img.expected, .None, .None)?
+    }
+    let fd = pinned_open(root, img.path, .Read, 0)?
+    defer std.os.close_quiet(move fd)
+    let meta = std.sys.Fs.stat_fd(fd)?
+    let actual = read_fd(fd, leaf, 1048576)?
+    if actual != (if undo { img.expected } else { img.original }) { fail .Stale }
+    if undo && !img.existed {
+        confirm_parent(root, dir, parts)?
+        if leaf_stat(dir, leaf)? != meta { fail .Stale }
+        retire(root, dir, parts, meta, .Some(move actual))?
+    } else if undo { publish(root, dir, parts, img.original, .Some(meta), .Some(move actual))? }
+    else { publish(root, dir, parts, img.expected, .Some(meta), .Some(move actual))? }
+}
+
+priv fn pinned_write(root: std.os.DirFd, path: str, data: Vec<u8>)
+    needs { std.os.Libc, LinuxFs, std.sys.Fs } fails { std.sys.IoError } {
+    let parts = components(path)?
+    let dir = descend(root, parts, parts.len() - 1)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let leaf = parts[parts.len() - 1]
+    // Exports are create-only, even if a competing writer wins the name.
+    if path.starts_with(".pdxh/exports/") || path.starts_with(".pdxh/scratch/") {
+        require_durable(publish(root, dir, parts, data, .None, .None)?)?
+        return
+    }
+    let prior: Option<std.sys.Stat> = try { .Some(leaf_stat(dir, leaf)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?
+    }
+    if prior is .Some(old) { if old.kind != .File { fail std.sys.io(.Denied, path) } }
+    require_durable(publish(root, dir, parts, data, prior, .None)?)?
+}
+
+/// Publishes or reverses `ledger.Image` file mutations beneath a pinned `DirFd` using `openat2`, `F_SETLEASE`/`statx` pre-image checks, `.pdxh/stage/`, and `renameat2`.
+pub layer WorkspaceChanges(base: str): Changes needs { std.sys.Fs, std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    let root: std.os.DirFd = root_dir(base)?
+    defer std.os.DirFd.close_quiet(move root)
+
+    fn apply(image: ledger.Image, undo: bool) -> Publication fails { std.sys.IoError, Problem } {
+        pinned_apply(root, image, undo)?
+    }
+}

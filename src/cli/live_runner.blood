@@ -1,0 +1,130 @@
+namespace pdxh
+
+priv struct ResolvedLiveMode {
+    mode: str,
+    smoke: bool,
+    model: str,
+    prompt: str,
+    resume: Option<str>,
+}
+
+priv fn parse_continue_override(args: Vec<str>) -> Option<str> {
+    let override_model = if args[0] == "chat" {
+        if args.len() > 3 { return .None }
+        if args.len() == 3 { args[2].clone() } else { "" }
+    } else {
+        if args.len() > 2 { return .None }
+        if args.len() == 2 { args[1].clone() } else { "" }
+    }
+    if !override_model.is_empty() && !valid_model_name(override_model) { return .None }
+    .Some(move override_model)
+}
+
+priv fn parse_resume_prefix(args: Vec<str>) -> Option<str> {
+    if args[0] == "chat" {
+        if args.len() > 3 { return .None }
+        .Some(if args.len() == 3 { args[2].clone() } else { "" })
+    } else {
+        if args.len() > 2 { return .None }
+        .Some(if args.len() == 2 { args[1].clone() } else { "" })
+    }
+}
+
+priv fn load_continued_session(override_model: str, eff: EffectiveConfig) -> (str, ChatSnapshot)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sql.Db }
+    fails { sql.Error, Problem, std.sys.IoError } {
+    open_ledger()?
+    let id = ledger.latest_session()?
+    let saved = ledger.restore(id)?
+    validate_resume_port(saved.port, eff)?
+    if !override_model.is_empty() && override_model != saved.model {
+        let raw = ledger.verified(id)?
+        raw.model = override_model.clone()
+        let pv = raw.context.metrics.verifier.clone()
+        raw.context.metrics = engine.Metrics { verifier: move pv }
+        let write = ledger.snapshot_write_meta(raw, estimate(raw.context).to_i64())
+        sql.tx_write({ mut tx => let _ = tx.exec(write)? })?
+        ledger.remember_model(Model { id: override_model.clone(), port: saved.port })?
+        saved.model = override_model.clone()
+        let pv2 = saved.context.metrics.verifier.clone()
+        saved.context.metrics = engine.Metrics { verifier: move pv2 }
+    }
+    (move id, move saved)
+}
+
+priv fn load_resumed_session(prefix: str, eff: EffectiveConfig) -> (str, ChatSnapshot)
+    needs { std.sys.Env, sql.Db }
+    fails { sql.Error, Problem } {
+    let exact_id = ledger.resolve_session(prefix)?
+    let saved = ledger.restore(exact_id)?
+    validate_resume_port(saved.port, eff)?
+    (move exact_id, move saved)
+}
+
+priv fn resolve_live_mode(opts: CliOpts, mut args: Vec<str>, eff: EffectiveConfig, is_tty: bool, json: bool) -> Result<ResolvedLiveMode, str>
+    needs { std.sys.Stdio, std.sys.Fs } {
+    let resume: Option<str> = .None
+    if args[0] == "resume" && args.len() <= 2 {
+        if !is_tty {
+            std.sys.Stdio.eprintln("Resume requires a terminal. Use pdxh sessions to list saved chats.")
+            return .Err("")
+        }
+        resume = .Some(if args.len() == 2 { args[1].clone() } else { "" })
+        args = ["chat", ""]
+    }
+
+    let mode = args[0].clone()
+    let smoke = mode == "smoke"
+    let modes: Vec<str> = ["run", "chat", "read", "dry", "socket", "headless", "host"]
+    if !smoke && !modes.contains(mode) {
+        std.sys.Stdio.eprintln("error: unknown mode '$mode'")
+        return .Err(if json { "unknown mode" } else { "" })
+    }
+    let json_modes: Vec<str> = ["run", "read", "headless", "dry"]
+    if json && !json_modes.contains(mode) {
+        std.sys.Stdio.eprintln("error: --json is supported for run, read, headless, dry, replay, and doctor")
+        return .Err("--json not supported for mode")
+    }
+
+    let model = ""
+    let prompt = ""
+    if smoke {
+        if args.len() != 2 || (std.sys.Fs.list(".") ?? []).len() != 1 ||
+            !(inspect("value.txt") ?? false) || (std.sys.Fs.read_text("value.txt") ?? "") != "red\n" {
+            return .Err("")
+        }
+        model = args[1].clone()
+        prompt = "Use three tools in order. First fs_read value.txt. Then fs_edit value.txt using the exact returned stamp, old red and replacement green, preserving the newline. Then shell_exec with command exactly grep -qx green value.txt and timeout_ms 5000. Do not use other tools. Report the exit code."
+    } else if mode == "chat" {
+        if args.len() == 1 {
+            model = eff.default_model.clone()
+        } else if args.len() == 2 {
+            model = if args[1].is_empty() { eff.default_model.clone() } else { args[1].clone() }
+        } else if args.len() == 3 {
+            model = args[1].clone()
+            prompt = args[2].clone()
+        } else {
+            return .Err("")
+        }
+    } else {
+        if args.len() == 3 {
+            if opts.cli_cfg.default_model.is_some() {
+                std.sys.Stdio.eprintln("error: specify model either with --model or positionally, not both")
+                return .Err(if json { "ambiguous model specification" } else { "" })
+            }
+            model = args[1].clone()
+            prompt = args[2].clone()
+        } else if args.len() == 2 && !eff.default_model.is_empty() {
+            model = eff.default_model.clone()
+            prompt = args[1].clone()
+        } else {
+            std.sys.Stdio.eprintln("usage: pdxh $mode <model> <prompt> (or configure default_model / --model)")
+            return .Err(if json { "missing model or prompt" } else { "" })
+        }
+    }
+    if !model.is_empty() && !valid_model_name(model) {
+        std.sys.Stdio.eprintln("error: invalid model name")
+        return .Err(if json { "invalid model name" } else { "" })
+    }
+    .Ok(ResolvedLiveMode { mode: move mode, smoke, model: move model, prompt: move prompt, resume: move resume })
+}

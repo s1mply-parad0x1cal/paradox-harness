@@ -1,0 +1,181 @@
+namespace pdxh
+
+priv fn kernel_string(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std.os.Errno } {
+    try { std.ffi.CStr.from_str(text)? } catch { std.Malformed { .. } => fail std.os.Errno { code: 22 } }
+}
+
+priv fn mount_fs(source: str, dest: str, kind: str, flags: u64, options: str)
+    needs { SandboxSys } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let _ = SandboxSys.mount(kernel_string(source)?, kernel_string(dest)?, kernel_string(kind)?, flags, kernel_string(options)?)?
+    }
+}
+
+priv fn readonly_bind(source: str, dest: str) needs { SandboxSys } fails { std.os.Errno } {
+    mount_fs(source, dest, "", 4096, "")?
+    mount_fs("", dest, "", 4096 | 32 | 1 | 2 | 4, "")?
+}
+
+priv fn readonly_bind_usr() needs { SandboxSys } fails { std.os.Errno } {
+    match try mount_fs("/usr", "/tmp/root/usr", "", 4096, "") {
+        .Ok(_) => mount_fs("", "/tmp/root/usr", "", 4096 | 32 | 1 | 2 | 4, "")?,
+        .Err(err) => {
+            if err.code != 22 { fail err }
+            mount_fs("/usr", "/tmp/root/usr", "", 4096 | 16384, "")?
+            let attr: Vec<u64> = [7, 0, 0, 0]
+            let _ = SandboxSys.mount_setattr(442, -100, c"/tmp/root/usr", 0x8100, attr, 32)?
+        },
+    }
+}
+
+priv fn writable_bind(source: str, dest: str) needs { SandboxSys } fails { std.os.Errno } {
+    mount_fs(source, dest, "", 4096, "")?
+    mount_fs("", dest, "", 4096 | 32 | 2 | 4, "")?
+}
+
+priv fn has_real_subdir(root: std.os.DirFd, name: str, dev: u64) -> bool needs { std.os.Libc, LinuxFs } {
+    let .Ok(d) = try beneath_dir(root, name) else { return false }
+    defer std.os.DirFd.close_quiet(move d)
+    if (try d.borrow().fstat()) is .Ok(st) { return std.sys.stat_dev(st) == dev }
+    false
+}
+
+priv fn mapping(path: str, value: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CLOEXEC, 0)?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, value)?
+}
+
+priv fn isolate() needs { std.os.Libc, SandboxSys } fails { std.os.Errno } {
+    let .Some(uid) = std.os.current_euid() else { fail std.os.Errno { code: 1 } }
+    let .Some(gid) = std.os.current_egid() else { fail std.os.Errno { code: 1 } }
+    // NEWUSER | NEWNS | NEWPID | NEWNET | NEWIPC | NEWUTS
+    let _ = SandboxSys.unshare(0x7c020000)?
+    mapping("/proc/self/setgroups", "deny")?
+    mapping("/proc/self/uid_map", "1000 $uid 1\n")?
+    mapping("/proc/self/gid_map", "1000 $gid 1\n")?
+    mount_fs("", "/", "", 0x44000, "")? // MS_REC | MS_PRIVATE
+}
+
+priv fn put_mode(path: str, mode: u32) needs { SandboxSys } fails { std.os.Errno } {
+    provide { std.mem.Arena } { let _ = SandboxSys.mode(kernel_string(path)?, mode)? }
+}
+
+// Reuse a single sealed memfd per file, independent of repository file count.
+// Always resolve via root-relative pinned_open so concurrent host renames of a
+// parent directory outside the workspace root cannot escape confinement.
+priv fn copy_sealed(root: std.os.DirFd, path: str, dest: str)
+    needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let input = pinned_open(root, path, .Read, 0)?
+    defer std.os.close_quiet(move input)
+    let info = std.sys.Fs.stat_fd(input)?
+    let raw = SandboxSys.memory(c"pdxh-copy", 3)?
+    let buffer = std.os.from_raw(raw)
+    defer std.os.close_quiet(move buffer)
+    let bytes = read_fd(input, path, 67108864)?
+    if info != std.sys.Fs.stat_fd(input)? { fail std.sys.io(.Denied, path) }
+    std.os.write_all(buffer, bytes)?
+    let _ = SandboxSys.seal(raw, 1033, 15)?
+    let _ = buffer.lseek(0, 0)?
+    let out = std.os.open(dest, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 384)?
+    defer std.os.close_quiet(move out)
+    std.os.write_all(out, read_fd(buffer, path, 67108864)?)?
+    std.os.fchmod(out.borrow().raw_fd(), if (info.mode & 73) == 0 { 420 } else { 493 })?
+}
+
+priv fn populate_dir(root: std.os.DirFd, dir: std.os.DirFd, root_dev: u64, prefix: str, depth: u64, overlay_mode: bool, keep_tc: bool)
+    needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    if depth > 100 { fail std.sys.io(.Denied, "workspace depth") }
+    let entries = dir.list_dir()?
+    for e in entries {
+        let path = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        if depth == 0 && keep_tc && e.name == ".toolchain" && e.kind == .Dir { continue }
+        let dest = "/tmp/root/work/$path"
+        let masked = !relative(path)
+        if e.kind == .File {
+            // Single component openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV)
+            // plus fstat validates type and st_nlink == 1 without re-descending from root.
+            let raw = beneath(dir, e.name, 0x200000, 0)?
+            let fd = std.os.from_raw(raw)
+            defer std.os.close_quiet(move fd)
+            let st = fd.fstat()?
+            let kind = std.sys.stat_meta(st).kind
+            if kind != .File { fail std.sys.io(.Denied, path) }
+            if std.sys.stat_nlink(st) != 1 { masked = true }
+            if masked {
+                if overlay_mode {
+                    mount_fs("/tmp/blank", "/proc/self/fd/$raw", "", 4096, "")?
+                }
+            } else if !overlay_mode {
+                copy_sealed(root, path, dest)?
+            }
+        } else if masked {
+            if overlay_mode && e.kind == .Symlink {
+                // Only the merged disposable upper layer is writable here.
+                dir.unlink_at(e.name, 0)?
+            } else if overlay_mode {
+                // Pin the mountpoint without following links. Never mount through
+                // a path supplied by a workspace symlink.
+                let raw = beneath(dir, e.name, 0x200000, 0)?
+                let fd = std.os.from_raw(raw)
+                defer std.os.close_quiet(move fd)
+                let kind = std.sys.Fs.stat_fd(fd)?.kind
+                if kind != .File && kind != .Dir { fail std.sys.io(.Denied, path) }
+                mount_fs(if kind == .Dir { "/tmp/empty" } else { "/tmp/blank" }, "/proc/self/fd/$raw", "", 4096, "")?
+            }
+        } else if e.kind == .Dir {
+            let sub = beneath_dir(dir, e.name)?
+            defer std.os.DirFd.close_quiet(move sub)
+            if std.sys.stat_dev(sub.borrow().fstat()?) != root_dev { fail std.sys.io(.Denied, path) }
+            if !overlay_mode { std.sys.Fs.create_dir(dest)? }
+            populate_dir(root, sub, root_dev, path, depth + 1, overlay_mode, false)?
+        }
+    }
+}
+
+priv fn mount_workspace(source: std.os.DirFd, mode: str, scratch_opts: str, keep_tc: bool) -> bool
+    needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let mounted = false
+    if mode == "overlay" || mode == "probe" {
+        readonly_bind("/proc/self/fd/${source.raw_fd()}", "/tmp/lower")?
+        mounted = try {
+            mount_fs("overlay", "/tmp/root/work", "overlay", 6, "lowerdir=/tmp/lower,upperdir=/tmp/upper,workdir=/tmp/scratch,userxattr")?
+            true
+        } catch {
+            std.os.Errno { code } => {
+                if code != 1 && code != 22 { fail std.os.Errno { code } }
+                false
+            },
+        }
+    }
+    if mode == "probe" {
+        if !mounted { mount_fs("tmpfs", "/tmp/root/work", "tmpfs", 6, "size=16m,mode=0700")? }
+        return mounted
+    }
+    if mounted {
+        let merged = root_dir("/tmp/root/work")?
+        defer std.os.DirFd.close_quiet(move merged)
+        let dev = std.sys.stat_dev(merged.borrow().fstat()?)
+        populate_dir(merged, merged, dev, "", 0, true, keep_tc)?
+    } else {
+        mount_fs("tmpfs", "/tmp/root/work", "tmpfs", 6, scratch_opts)?
+        let dev = std.sys.stat_dev(source.borrow().fstat()?)
+        populate_dir(source, source, dev, "", 0, false, false)?
+    }
+    mounted
+}
+
+priv fn mount_alternatives() needs { SandboxSys, std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    // Debian/Ubuntu/Fedora manage /usr/bin/{awk,cc,...} via /etc/alternatives symlinks;
+    // expose only that read-only directory while keeping the rest of /etc unmounted.
+    let alt = try { std.os.DirFd.open_dir_nofollow("/etc/alternatives")? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ELOOP || code == 20 { return }
+            fail std.os.Errno { code }
+        },
+    }
+    defer std.os.DirFd.close_quiet(move alt)
+    std.sys.Fs.create_dir("/tmp/root/etc")?
+    std.sys.Fs.create_dir("/tmp/root/etc/alternatives")?
+    readonly_bind("/proc/self/fd/${alt.raw_fd()}", "/tmp/root/etc/alternatives")?
+}

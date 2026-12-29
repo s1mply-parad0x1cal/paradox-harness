@@ -1,0 +1,225 @@
+namespace pdxh
+
+priv fn parse_ndjson_lines(raw: str) -> Vec<str> fails { std.json.Bad } {
+    let lines_out: Vec<str> = []
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        assert !trimmed.contains("\x1b")
+        let _ = std.json.Cursor.new(trimmed).raw()?
+        lines_out.push(trimmed)
+    }
+    move lines_out
+}
+
+priv fn find_event(lines: Vec<str>, name: str) -> Option<str> {
+    for line in lines {
+        let c = std.json.Cursor.new(line)
+        if (c.str_or("event", "") ?? "") == name { return .Some(line.clone()) }
+    }
+    .None
+}
+
+priv fn drain_child(move child: std.sys.IoChild) -> (i32, str, str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let out_b = std.bytes.Bytes.new()
+    let err_b = std.bytes.Bytes.new()
+    loop {
+        let r = try child.read_stdout_within(mut out_b, 2000000000)
+        match r {
+            .Ok(n) => { if n == 0 { break } },
+            .Err(e) => { if e.kind == .TimedOut { break } else { std.sys.IoChild.abort(move child); fail e } },
+        }
+    }
+    loop {
+        let r = try child.read_stderr_within(mut err_b, 2000000000)
+        match r {
+            .Ok(n) => { if n == 0 { break } },
+            .Err(e) => { if e.kind == .TimedOut { break } else { std.sys.IoChild.abort(move child); fail e } },
+        }
+    }
+    let code = match std.sys.IoChild.wait(move child)? {
+        .Code(c) => c.to_i32(),
+        _ => -1i32,
+    }
+    let out_s = out_b.to_str()?
+    let err_s = err_b.to_str()?
+    (code, move out_s, move err_s)
+}
+
+priv fn serve_and_drain(cmd: std.sys.Command, listener: std.os.Fd, resps: Vec<str>, mut reqs: Vec<str>)
+    -> (i32, str, str) needs { std.sys.Process, std.os.Libc, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })?
+    for resp in resps {
+        let req = ""
+        let got = try fixture_request(listener, mut req, resp)
+        match move got {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); reqs.push(move req) },
+            .Err(e) => { std.sys.IoChild.abort(move child); fail e },
+        }
+    }
+    drain_child(move child)?
+}
+
+priv fn serve_and_verify_drain(cmd: std.sys.Command, srv: std.os.Fd, resps: Vec<str>, vsrv: std.os.Fd, v_resp: str)
+    -> (i32, str, str) needs { std.sys.Process, std.os.Libc, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })?
+    for resp in resps {
+        let req = ""
+        let got = try fixture_request(srv, mut req, resp)
+        match move got {
+            .Ok(fd) => std.sys.Net.close_quiet(move fd),
+            .Err(e) => { std.sys.IoChild.abort(move child); fail e },
+        }
+    }
+    let vreq = ""
+    let vgot = try fixture_request(vsrv, mut vreq, v_resp)
+    match move vgot {
+        .Ok(fd) => std.sys.Net.close_quiet(move fd),
+        .Err(e) => { std.sys.IoChild.abort(move child); fail e },
+    }
+    drain_child(move child)?
+}
+
+test "json NDJSON stream scrubs secrets and ANSI omits raw thinking by default enforces max-turns and returns exit codes 0 2 3 4 5" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tape_path = std.sys.Fs.resolve("fixtures/inspect.sse")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let clean_env: Vec<str> = [
+            "PATH=/usr/bin:/bin",
+            "XDG_CONFIG_HOME=$root/xdg_cfg",
+            "XDG_DATA_HOME=$root/xdg_data",
+            "HOME=$root",
+        ]
+        std.sys.Fs.make_dir_all("$root/xdg_cfg")?
+        std.sys.Fs.make_dir_all("$root/xdg_data")?
+        std.sys.write_text("$root/a.txt", "hello-gate14\n")?
+
+        // 1. replay --json fixtures/inspect.sse (exit 0, raw <think> omitted)
+        let r_ok = std.sys.command(bin)
+        r_ok.cwd = root.clone()
+        r_ok.env = .Some(clean_env.clone())
+        r_ok.args = ["replay", "--json", tape_path.clone()]
+        let r_ok_out = std.sys.run_bytes(r_ok, 32768)?
+        assert r_ok_out.status == .Code(0)
+        let r_ok_txt = std.text.from_utf8_slice(r_ok_out.stdout)?
+        assert !r_ok_txt.contains("hidden") && !r_ok_txt.contains("\x1b")
+        let r_lines = parse_ndjson_lines(r_ok_txt)?
+        assert find_event(r_lines, "session_start").is_some()
+        assert find_event(r_lines, "turn_start").is_some()
+        let th = find_event(r_lines, "thinking_summary") ?? ""
+        assert th.contains("\"chars\":6") && !th.contains("thinking_text")
+        assert (find_event(r_lines, "tool_call") ?? "").contains("\"gate\":\"allow\"")
+        assert (find_event(r_lines, "tool_receipt") ?? "").contains("\"stamp\":\"b3-")
+        assert (find_event(r_lines, "run_exit") ?? "").contains("\"code\":0")
+
+        // 2. replay --json --verbose-thinking includes thinking_text; --max-turns 2 exits 4.
+        let r_vt = std.sys.command(bin)
+        r_vt.cwd = root.clone()
+        r_vt.env = .Some(clean_env.clone())
+        r_vt.args = ["replay", "--json", "--verbose-thinking", tape_path.clone()]
+        let r_vt_out = std.sys.run_bytes(r_vt, 32768)?
+        assert r_vt_out.status == .Code(0)
+        assert std.text.from_utf8_slice(r_vt_out.stdout)?.contains("\"thinking_text\":\"hidden\"")
+
+        let r_mt = std.sys.command(bin)
+        r_mt.cwd = root.clone()
+        r_mt.env = .Some(clean_env.clone())
+        r_mt.args = ["replay", "--json", "--max-turns", "2", tape_path]
+        let r_mt_out = std.sys.run_bytes(r_mt, 32768)?
+        assert r_mt_out.status == .Code(4)
+        let mt_lines = parse_ndjson_lines(std.text.from_utf8_slice(r_mt_out.stdout)?)?
+        assert (find_event(mt_lines, "run_exit") ?? "").contains("\"code\":4")
+
+        // 3. Loopback mock headless --json: exit 0 with secret + ANSI scrubbing and usage metrics.
+        let srv = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move srv)
+        let srv_port = std.sys.Net.local_port(srv)?
+        let srv_env = clean_env.clone()
+        srv_env.push("PDXH_ENGINE_PORT=$srv_port")
+
+        let c0 = std.sys.command(bin)
+        c0.cwd = root.clone()
+        c0.env = .Some(srv_env.clone())
+        c0.args = ["headless", "--json", "mock-m", "read a.txt"]
+        let read_args = std.json.encode("{\"path\":\"a.txt\"}")
+        let ev0a = "data: {\"choices\":[{\"delta\":{\"content\":\"<think>secret_thought</think>\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"fs_read\",\"arguments\":$read_args}}]}}]}\n\ndata: [DONE]\n\n"
+        let ev0b = "data: {\"choices\":[{\"delta\":{\"content\":\"\\u001b[31mDone\\u001b[0m\\nAPI_KEY=leaked999\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":320,\"completion_tokens\":14,\"prompt_tokens_details\":{\"cached_tokens\":200}}}\n\ndata: [DONE]\n\n"
+        let reqs0: Vec<str> = []
+        let (st0, out0, _) = serve_and_drain(c0, srv, [ev0a.clone(), ev0b], mut reqs0)?
+        assert st0 == 0
+        assert !out0.contains("leaked999") && !out0.contains("secret_thought") && !out0.contains("\x1b")
+        let lines0 = parse_ndjson_lines(out0)?
+        assert (find_event(lines0, "thinking_summary") ?? "").contains("\"chars\":14")
+        assert (find_event(lines0, "tool_receipt") ?? "").contains("\"exit_code\":0")
+        let te0 = lines0[lines0.len() - 2]
+        assert te0.contains("\"event\":\"turn_end\"") && te0.contains("Done") && te0.contains("[redacted]")
+        assert te0.contains("\"prompt_tokens\":320") && te0.contains("\"cached_tokens\":200") && te0.contains("\"completion_tokens\":14")
+        assert (find_event(lines0, "run_exit") ?? "").contains("\"code\":0")
+
+        // 4. Exit 2: headless --json rejects fs_write approval gate.
+        let c2 = std.sys.command(bin)
+        c2.cwd = root.clone()
+        c2.env = .Some(srv_env.clone())
+        c2.args = ["headless", "--json", "mock-m", "write file"]
+        let reqs2b: Vec<str> = []
+        let (st2, out2, _) = serve_and_drain(c2, srv, [write_event("w1", "blocked")], mut reqs2b)?
+        assert st2 == 2
+        let lines2 = parse_ndjson_lines(out2)?
+        assert (find_event(lines2, "tool_call") ?? "").contains("\"gate\":\"ask\"")
+        assert (find_event(lines2, "tool_receipt") ?? "").contains("\"exit_code\":1")
+        assert (find_event(lines2, "run_exit") ?? "").contains("\"code\":2")
+
+        // 5. Exit 3: headless --json --verify exits 3 when verifier returns Hold.
+        let vsrv = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move vsrv)
+        let vport = std.sys.Net.local_port(vsrv)?
+        let v_env = srv_env.clone()
+        v_env.push("PDXH_VERIFIER_PORT=$vport")
+        v_env.push("PDXH_VERIFIER_MODEL=ver-m")
+
+        let c3 = std.sys.command(bin)
+        c3.cwd = root.clone()
+        c3.env = .Some(v_env)
+        c3.args = ["headless", "--json", "--verify", "mock-m", "read and verify"]
+        let hold_ev = "data: {\"choices\":[{\"delta\":{\"content\":\"Hold: incomplete evidence\"}}]}\n\ndata: [DONE]\n\n"
+        let (st3, out3, _) = serve_and_verify_drain(c3, srv, [ev0a.clone(), fixture_answer()], vsrv, hold_ev)?
+        assert st3 == 3
+        let lines3 = parse_ndjson_lines(out3)?
+        let vr3 = find_event(lines3, "verifier_result") ?? ""
+        assert vr3.contains("\"verdict\":\"Hold\"") && vr3.contains("\"model\":\"ver-m\"") && vr3.contains("\"port\":$vport")
+        assert (find_event(lines3, "run_exit") ?? "").contains("\"code\":3")
+
+        // 6. Exit 4: run --json --max-turns 1 stops cleanly with code 4 before completion.
+        let c4 = std.sys.command(bin)
+        c4.cwd = root.clone()
+        c4.env = .Some(srv_env)
+        c4.args = ["run", "--json", "--max-turns", "1", "mock-m", "read forever"]
+        let reqs4: Vec<str> = []
+        let (st4, out4, _) = serve_and_drain(c4, srv, [ev0a], mut reqs4)?
+        assert st4 == 4
+        let lines4 = parse_ndjson_lines(out4)?
+        assert (find_event(lines4, "run_exit") ?? "").contains("\"code\":4")
+
+        // 7. Exit 5: engine transport failure against closed loopback port.
+        let dead_port = 0u16
+        {
+            let dead = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+            defer std.sys.Net.close_quiet(move dead)
+            dead_port = std.sys.Net.local_port(dead)?
+        }
+        let dead_env = clean_env.clone()
+        dead_env.push("PDXH_ENGINE_PORT=$dead_port")
+        let c5 = std.sys.command(bin)
+        c5.cwd = root.clone()
+        c5.env = .Some(dead_env)
+        c5.args = ["headless", "--json", "mock-m", "connect"]
+        let out5 = std.sys.run_bytes(c5, 16384)?
+        assert out5.status == .Code(5)
+        let lines5 = parse_ndjson_lines(std.text.from_utf8_slice(out5.stdout)?)?
+        assert (find_event(lines5, "run_exit") ?? "").contains("\"code\":5")
+    }
+}

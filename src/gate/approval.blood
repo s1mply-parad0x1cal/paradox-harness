@@ -97,15 +97,6 @@ pub layer Keyboard: ApprovalInput needs { pdxh.Console } {
     }
 }
 
-pub layer PeerOnly: ApprovalInput needs { std.sys.Clock } {
-    fn poll(fd: i32, writing: bool) -> (bool, Option<Reply>) {
-        let _ = fd
-        let _ = writing
-        std.sys.Clock.sleep(std.time.millis(10))
-        (true, .None)
-    }
-}
-
 pub layer PollPeer: ApprovalInput needs { std.sys.Poll } {
     fn poll(fd: i32, writing: bool) -> (bool, Option<Reply>) {
         if fd < 0 { return (false, .None) }

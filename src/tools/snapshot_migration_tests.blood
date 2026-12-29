@@ -1,0 +1,137 @@
+namespace pdxh
+
+test "restoring v0.6.0 version two snapshots upgrades uncompacted schemas and clears stale prompt anchors" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed } {
+        ledger.init()?
+        let v060_tools = """
+[
+{"type":"function","function":{"name":"fs_read","parameters":{"type":"object"}}},
+{"type":"function","function":{"name":"harness_ctl","parameters":{"type":"object"}}}
+]
+"""
+        ledger.begin("u060", 1)?
+        let uncompacted = ChatSnapshot {
+            version: 2, session: "u060", model: "q", port: 8080, turn: 1, title: "v060",
+            context: Context {
+                prefix: "frozen", tools: v060_tools.clone(),
+                messages: [message("user", "hello"), message("assistant", "world")],
+                metrics: engine.Metrics { messages: 1, reductions: 0, policy: "default",
+                    usage: .Some(engine.Usage { prompt: 120, generated: 4, cached: .None, reasoning: .None }) },
+            },
+            prompts: [0], read_only: false, dry: false, staged: false, interrupted: false, mutation: 0,
+        }
+        let raw_u = std.json.encode(uncompacted)
+        let _ = sql.exec("INSERT INTO chat_sessions(session,model,port,turn,title,updated,interrupted,snapshot,checksum) VALUES('u060','q',8080,1,'v060','now',0,?,?)",
+            [sql.text(raw_u), sql.text(ledger.digest(std.bytes.of_str(raw_u)))])?
+        let restored_u = ledger.restore("u060")?
+        assert restored_u.context.tools.contains("\"git_inspect\"")
+        assert restored_u.context.metrics.usage.is_none()
+        let floor_u = token_cost(restored_u.context.prefix) + token_cost(restored_u.context.tools)
+        assert estimate(restored_u.context) > floor_u
+
+        ledger.begin("c060", 1)?
+        let run = Run { session: "c060", turn: 1, prompts: [0], fs: overlay(),
+            context: Context { prefix: "frozen", tools: v060_tools } }
+        run.context.messages.push(message("user", "inspect"))
+        run.context.messages.push("{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"k\",\"type\":\"function\",\"function\":{\"name\":\"fs_read\",\"arguments\":\"{}\"}}]}")
+        let out = "long enough tool output from v0.6.0 session"
+        run.context.messages.push("{\"role\":\"tool\",\"tool_call_id\":\"k\",\"content\":${std.json.encode(out)}}")
+        run.context.messages.push(message("assistant", "done"))
+        ledger.record(gate.ToolReceipt { session: "c060", turn: 1, call_id: "k", tool: "fs_read", target: "a", status: 0, output: out })?
+        let .Some(cut) = plan_reduction(run, "manual", "")? else { fail Problem.Missing }
+        run.context.reductions.push(move cut)
+        run.context.metrics = engine.Metrics { messages: 4, reductions: 1, policy: "default",
+            usage: .Some(engine.Usage { prompt: 95, generated: 2, cached: .None, reasoning: .None }) }
+        ledger.checkpoint(run, Model { id: "q", port: 8080 }, false)?
+        let restored_c = ledger.restore("c060")?
+        assert valid_projection(restored_c.context) && restored_c.context.metrics.usage.is_none()
+        let floor_c = token_cost(restored_c.context.prefix) + token_cost(restored_c.context.tools)
+        assert estimate(restored_c.context) > floor_c
+    }
+}
+
+test "v0.7.0 ledger migrates atomically titles sanitize to 64 chars and -c/-r resume sessions accurately" {
+    let dirty_title = "  \x1b[31mFix   the\n\nparser   bug\x1b[0m   with   extra   words   that   exceed   sixty   four   characters   easily  "
+    let clean_t = derive_session_title(dirty_title)
+    assert !clean_t.contains("\x1b") && !clean_t.contains("\n") && clean_t.len() <= 64
+    assert derive_session_title("API_KEY=leaked_value") == "[redacted]"
+
+    provide { std.sys.Host, std.os.Libc, LinuxFs } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.create_dir_mode("$root/.pdxh", 448)?
+
+        // 1. Seed a genuine v0.7.0 ledger schema (no parent_session / fork_turn / last_tokens / archived columns).
+        provide { WorkspaceFs(root), sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
+            sql.exec_script("""
+CREATE TABLE model_default(slot INTEGER PRIMARY KEY CHECK(slot=1), port INTEGER NOT NULL, id TEXT NOT NULL);
+CREATE TABLE sessions(session TEXT PRIMARY KEY);
+CREATE TABLE chat_sessions(
+ seq INTEGER PRIMARY KEY, session TEXT UNIQUE NOT NULL REFERENCES sessions,
+ model TEXT NOT NULL, port INTEGER NOT NULL, turn INTEGER NOT NULL,
+ title TEXT NOT NULL, updated TEXT NOT NULL, interrupted INTEGER NOT NULL,
+ snapshot TEXT NOT NULL, checksum TEXT NOT NULL);
+CREATE TABLE turns(session TEXT REFERENCES sessions, turn INTEGER, PRIMARY KEY(session, turn));
+""")?
+            let snap_a = ChatSnapshot {
+                version: 2, session: "s_alpha_111", model: "old-model", port: 8123, turn: 1, title: "alpha legacy",
+                context: Context { prefix: "frozen-a", tools: schemas(), messages: [message("user", "alpha hello"), message("assistant", "alpha reply")] },
+                prompts: [0], read_only: false, dry: false, staged: false, interrupted: false, mutation: 0,
+            }
+            let raw_a = std.json.encode(snap_a)
+            let _ = sql.exec("INSERT INTO sessions VALUES('s_alpha_111')", [])?
+            let _ = sql.exec("INSERT INTO turns VALUES('s_alpha_111',1)", [])?
+            let _ = sql.exec("INSERT INTO chat_sessions(session,model,port,turn,title,updated,interrupted,snapshot,checksum) VALUES('s_alpha_111','old-model',8123,1,'alpha legacy','2026-12-24T10:00Z',0,?,?)",
+                [sql.text(raw_a), sql.text(ledger.digest(std.bytes.of_str(raw_a)))])?
+
+            // Run open_ledger() additive migration and add a second newer session.
+            open_ledger()?
+            assert sql.scalar<str>("PRAGMA integrity_check", [])? == "ok"
+            let rows_after = ledger.history()?
+            assert rows_after.len() == 1 && rows_after[0].session == "s_alpha_111" && rows_after[0].parent_session == ""
+
+            let run_b = Run { session: "s_beta_222", turn: 1, title: "", prompts: [0], fs: overlay(),
+                context: Context { prefix: "frozen-b", tools: schemas(), messages: [message("user", "beta question"), message("assistant", "beta done")] } }
+            ledger.checkpoint(run_b, Model { id: "old-model", port: 8123 }, true)?
+            assert ledger.latest_session()? == "s_beta_222"
+            assert ledger.resolve_session("s_alp")? == "s_alpha_111"
+            let ambig: Option<str> = try ledger.resolve_session("s_")
+            assert ambig.is_none()
+        }
+
+        // 2. Test CLI `pdxh --plain -r` listing table without waking any worker.
+        let list_cmd = std.sys.command(bin)
+        list_cmd.cwd = root.clone()
+        list_cmd.args = ["--plain", "-r"]
+        let list_out = std.sys.run_bytes(list_cmd, 8192)?
+        assert list_out.status == .Code(0)
+        let table = std.text.from_utf8_slice(list_out.stdout)?
+        assert table.contains("s_beta_222") && table.contains("s_alpha_111") && table.contains("beta question")
+
+        // 3. Test CLI `pdxh --plain chat -c override-model` and PTY `pdxh -r s_alp`.
+        let cont_cmd = std.sys.command("/bin/sh")
+        cont_cmd.cwd = root.clone()
+        cont_cmd.env = .Some(["PATH=/usr/bin:/bin", "PDXH_ENGINE_PORT=8123"])
+        cont_cmd.args = ["-c", "printf '/title Custom Beta Title\\n/quit\\n' | \"$$1\" --plain chat -c override-model", "--", bin.clone()]
+        let cont_out = std.sys.run_bytes(cont_cmd, 8192)?
+        assert cont_out.status == .Code(0)
+        assert std.text.from_utf8_slice(cont_out.stderr)?.contains("session s_beta_222")
+        assert std.text.from_utf8_slice(cont_out.stdout)?.contains("Renamed · Custom Beta Title")
+
+        let res_cmd = std.sys.command("/bin/sh")
+        res_cmd.cwd = root.clone()
+        res_cmd.env = .Some(["PATH=/usr/bin:/bin", "PDXH_ENGINE_PORT=8123"])
+        res_cmd.args = ["-c", "printf '/quit\\n' | \"$$1\" --plain -r s_alp", "--", bin]
+        let res_out = std.sys.run_bytes(res_cmd, 8192)?
+        assert res_out.status == .Code(0)
+        assert std.text.from_utf8_slice(res_out.stderr)?.contains("session s_alpha_111")
+
+        provide { WorkspaceFs(root), sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
+            let restored = ledger.restore("s_beta_222")?
+            assert restored.model == "override-model" && restored.title == "Custom Beta Title"
+            assert restored.context.prefix == "frozen-b"
+        }
+    }
+}

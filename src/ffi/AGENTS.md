@@ -1,8 +1,10 @@
 # Kernel FFI, Pinned VFS & Sandbox Rules (`src/ffi/`)
 
 This subtree holds all `allow_ffi` / raw POSIX and Linux syscall bindings for `pdxh`. Keep unsafe
-and syscall-level code strictly inside `src/ffi/` (`src/ffi/posix.blood`); core logic, policy
-gates, context control, and tools must remain safe Blood.
+and syscall-level code strictly inside `src/ffi/` (`pinned_vfs.blood`, `staged_publish.blood`,
+`sandbox_seccomp.blood`, `sandbox_mounts.blood`, `sandbox_init.blood`, `git_sandbox.blood`,
+`socket_approval.blood`, `build_cache.blood`, `doctor_host.blood`, `host_fs.blood`); core logic,
+policy gates, context control, and tools must remain safe Blood.
 
 ## Pinned VFS & Atomic Publication
 

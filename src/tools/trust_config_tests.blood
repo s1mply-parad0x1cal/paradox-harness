@@ -1,0 +1,211 @@
+namespace pdxh
+
+test "XDG config precedence CLI > env > trusted repo > XDG global > default and security ceiling rejects unsafe keys" {
+    let xdg_toml = """
+default_model = "xdg-model"
+engine_port = 18081
+verifier_port = 18082
+verifier_model = "xdg-verifier"
+sandbox_profile = "strict"
+sandbox_fs = "memfd"
+build_cache = false
+cache_max_mib = 512
+context_cap = 16384
+"""
+    let repo_toml = """
+default_model = "repo-model"
+engine_port = 18091
+sandbox_profile = "build"
+cache_max_mib = 1024
+context_cap = 32768
+"""
+    let xdg = parse_config_toml("xdg/config.toml", xdg_toml)?
+    let repo = parse_config_toml(".pdxh/config.toml", repo_toml)?
+    let env = ConfigLayer {
+        engine_port: .Some(18095),
+        verifier_model: .Some("env-verifier"),
+        build_cache: .Some(true),
+    }
+    let cli = ConfigLayer {
+        default_model: .Some("cli-model"),
+        context_cap: .Some(65536),
+    }
+    let eff = merge_config(xdg, repo, env, cli, false)
+    assert eff.default_model == "cli-model"
+    assert eff.engine_port == 18095
+    assert eff.verifier_port == 18082
+    assert eff.verifier_model == "env-verifier"
+    assert eff.sandbox_profile == "build"
+    assert eff.sandbox_fs == "memfd"
+    assert eff.build_cache
+    assert eff.cache_max_mib == 1024
+    assert eff.context_cap == 65536
+
+    // Defaults when all layers are empty.
+    let def = merge_config(ConfigLayer {}, ConfigLayer {}, ConfigLayer {}, ConfigLayer {}, false)
+    assert def.default_model.is_empty() && def.engine_port == 18080 && !def.engine_port_set
+    assert def.sandbox_profile == "build" && def.sandbox_fs == "overlay" && def.build_cache && def.cache_max_mib == 2048
+
+    // Security ceiling: reject unknown, out-of-range, and security-weakening keys with file/key diagnostics.
+    let bad_configs: Vec<(str, str)> = [
+        ("host = \"0.0.0.0\"\n", "host"),
+        ("engine_host = \"10.0.0.5\"\n", "engine_host"),
+        ("tier = \"host\"\n", "tier"),
+        ("mode = \"host\"\n", "mode"),
+        ("unmask = [\".git\", \".ssh\", \".env\"]\n", "unmask"),
+        ("mask_toolchain = false\n", "mask_toolchain"),
+        ("engine_port = 0\n", "engine_port"),
+        ("engine_port = 70000\n", "engine_port"),
+        ("sandbox_profile = \"unsafe\"\n", "sandbox_profile"),
+        ("sandbox_fs = \"host\"\n", "sandbox_fs"),
+        ("build_cache = \"yes\"\n", "build_cache"),
+        ("cache_max_mib = 0\n", "cache_max_mib"),
+        ("context_cap = 512\n", "context_cap"),
+        ("context_cap = 999999\n", "context_cap"),
+    ]
+    for item in bad_configs {
+        let (body, key) = item
+        let res = try parse_config_toml("test-config.toml", body)
+        let .Err(ce) = res else { assert false; return }
+        assert ce.detail.contains("test-config.toml") && ce.detail.contains(key)
+    }
+}
+
+test "workspace trust lifecycle ignores untrusted repo config activates on approve invalidates on byte edit and clears on revoke" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let xdg_cfg = "$root/xdg_cfg"
+        let xdg_data = "$root/xdg_data"
+        let ws = "$root/ws"
+        std.sys.Fs.make_dir_all("$xdg_cfg/pdxh")?
+        std.sys.Fs.make_dir_all(xdg_data)?
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.create_dir_mode("$ws/.pdxh", 448)?
+        std.sys.Fs.create_dir_mode("$ws/.pdxh/prompts", 448)?
+
+        let xdg_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move xdg_listener)
+        let repo_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move repo_listener)
+        let xdg_port = std.sys.Net.local_port(xdg_listener)?
+        let repo_port = std.sys.Net.local_port(repo_listener)?
+
+        std.sys.write_text("$xdg_cfg/pdxh/config.toml", "default_model = \"xdg-model\"\nengine_port = $xdg_port\n")?
+        std.sys.write_text("$ws/.pdxh/config.toml", "default_model = \"repo-model\"\nengine_port = $repo_port\ncontext_cap = 16384\n")?
+        std.sys.write_text("$ws/.pdxh/prompts/check.md", "# Repo check\nInspect $$ARGUMENTS carefully.\n")?
+
+        let base_env: Vec<str> = [
+            "PATH=/usr/bin:/bin",
+            "XDG_CONFIG_HOME=$xdg_cfg",
+            "XDG_DATA_HOME=$xdg_data",
+            "HOME=$root",
+        ]
+
+        // 1. Untrusted headless --json ignores repo config (hits xdg_port/xdg-model), emits stderr notice + config_notice event, never blocks on stdin.
+        let h1 = std.sys.command(bin)
+        h1.cwd = ws.clone()
+        h1.env = .Some(base_env.clone())
+        h1.args = ["headless", "--json", "say ok"]
+        let reqs1: Vec<str> = []
+        let (st1, out1, err1) = serve_and_drain(h1, xdg_listener, [fixture_answer()], mut reqs1)?
+        let req1 = reqs1[0]
+        assert st1 == 0
+        assert req1.contains("\"model\":\"xdg-model\"")
+        assert err1.contains("Untrusted repo config/prompts ignored")
+        let evs1 = parse_ndjson_lines(out1)?
+        assert find_event(evs1, "config_notice").is_some()
+        let ss1 = find_event(evs1, "session_start") ?? ""
+        assert ss1.contains("\"model\":\"xdg-model\"") && ss1.contains("\"port\":$xdg_port") && ss1.contains("\"config_notice\":")
+
+        // 2. `pdxh trust inspect` and `pdxh trust approve` create 0700 dir and 0600 trust.toml.
+        let insp = std.sys.command(bin)
+        insp.cwd = ws.clone()
+        insp.env = .Some(base_env.clone())
+        insp.args = ["trust", "inspect"]
+        let insp_out = std.sys.run_bytes(insp, 16384)?
+        assert insp_out.status == .Code(0)
+        let insp_txt = std.text.from_utf8_slice(insp_out.stdout)?
+        assert insp_txt.contains("Trust: untrusted") && insp_txt.contains(".pdxh/config.toml") && insp_txt.contains(".pdxh/prompts/check.md")
+
+        let app = std.sys.command(bin)
+        app.cwd = ws.clone()
+        app.env = .Some(base_env.clone())
+        app.args = ["trust", "approve"]
+        let app_out = std.sys.run_bytes(app, 8192)?
+        assert app_out.status == .Code(0)
+        let dir_meta = host_lstat("$xdg_data/pdxh")?
+        let file_meta = host_lstat("$xdg_data/pdxh/trust.toml")?
+        assert (dir_meta.mode & 511) == 448
+        assert (file_meta.mode & 511) == 384
+
+        // 3. After approve, repo config is active (hits repo_port/repo-model, budget_limit=16384, no config_notice).
+        let h2 = std.sys.command(bin)
+        h2.cwd = ws.clone()
+        h2.env = .Some(base_env.clone())
+        h2.args = ["headless", "--json", "say ok"]
+        let reqs2: Vec<str> = []
+        let (st2, out2, err2) = serve_and_drain(h2, repo_listener, [fixture_answer()], mut reqs2)?
+        let req2 = reqs2[0]
+        assert st2 == 0
+        assert req2.contains("\"model\":\"repo-model\"")
+        assert !err2.contains("Untrusted")
+        let evs2 = parse_ndjson_lines(out2)?
+        assert find_event(evs2, "config_notice").is_none()
+        let ts2 = find_event(evs2, "turn_start") ?? ""
+        assert ts2.contains("\"budget_limit\":16384")
+
+        // 4. Modifying 1 byte of .pdxh/config.toml invalidates BLAKE3 trust digest automatically.
+        std.sys.write_text("$ws/.pdxh/config.toml", "default_model = \"repo-model\"\nengine_port = $repo_port\ncontext_cap = 16385\n")?
+        let st_cmd1 = std.sys.command(bin)
+        st_cmd1.cwd = ws.clone()
+        st_cmd1.env = .Some(base_env.clone())
+        st_cmd1.args = ["trust", "status"]
+        let st_out1 = std.sys.run_bytes(st_cmd1, 8192)?
+        assert st_out1.status == .Code(0)
+        assert std.text.from_utf8_slice(st_out1.stdout)?.contains("Trust: changed")
+
+        // Re-approve, then modify 1 byte of .pdxh/prompts/check.md -> also invalidates trust!
+        let app2 = std.sys.command(bin)
+        app2.cwd = ws.clone()
+        app2.env = .Some(base_env.clone())
+        app2.args = ["trust", "approve"]
+        assert std.sys.run_bytes(app2, 8192)?.status == .Code(0)
+
+        std.sys.write_text("$ws/.pdxh/prompts/check.md", "# Repo check\nInspect $$ARGUMENTS very carefully.\n")?
+        let st_cmd2 = std.sys.command(bin)
+        st_cmd2.cwd = ws.clone()
+        st_cmd2.env = .Some(base_env.clone())
+        st_cmd2.args = ["trust", "status"]
+        let st_out2 = std.sys.run_bytes(st_cmd2, 8192)?
+        assert std.text.from_utf8_slice(st_out2.stdout)?.contains("Trust: changed")
+
+        // 5. Revoke clears stored trust entry.
+        let rev = std.sys.command(bin)
+        rev.cwd = ws.clone()
+        rev.env = .Some(base_env.clone())
+        rev.args = ["trust", "revoke"]
+        let rev_out = std.sys.run_bytes(rev, 8192)?
+        assert rev_out.status == .Code(0)
+        assert std.text.from_utf8_slice(rev_out.stdout)?.contains("Revoked")
+
+        let st_cmd3 = std.sys.command(bin)
+        st_cmd3.cwd = ws.clone()
+        st_cmd3.env = .Some(base_env.clone())
+        st_cmd3.args = ["trust", "status"]
+        let st_out3 = std.sys.run_bytes(st_cmd3, 8192)?
+        assert std.text.from_utf8_slice(st_out3.stdout)?.contains("Trust: untrusted")
+
+        // 6. Security ceiling during `trust approve`: disallowed key cannot be approved.
+        std.sys.write_text("$ws/.pdxh/config.toml", "tier = \"host\"\n")?
+        let bad_app = std.sys.command(bin)
+        bad_app.cwd = ws.clone()
+        bad_app.env = .Some(base_env)
+        bad_app.args = ["trust", "approve"]
+        let bad_app_out = std.sys.run_bytes(bad_app, 8192)?
+        assert bad_app_out.status == .Code(1)
+        assert std.text.from_utf8_slice(bad_app_out.stderr)?.contains("tier")
+    }
+}
