@@ -45,6 +45,14 @@ priv fn publish_attestation(path: str, body: str)
             let parts = components(host)?
             let dir = attest_host_parent(parts)?
             defer std.os.DirFd.close_quiet(move dir)
+            // Staging beside an absolute destination preserves atomic rename
+            // across workspace filesystems. Require a private directory on
+            // the actual pinned descriptor before creating any temporary entry.
+            let meta = dir.borrow().fstat()?
+            if std.os.current_euid() != .Some(std.sys.stat_uid(meta)) ||
+                (std.sys.stat_mode(meta) & 511) != 448 {
+                fail AttestError { detail: "absolute --out requires a caller-owned mode-0700 directory" }
+            }
             let leaf = parts[parts.len()-1].clone()
             require_durable(publish_from_stage(dir, dir, [leaf], dir, std.bytes.of_str(body), .None, .None)?)?
             let fresh = attest_host_parent(parts)?
@@ -61,6 +69,7 @@ priv fn publish_attestation(path: str, body: str)
             require_durable(publish(root, dir, parts, std.bytes.of_str(body), .None, .None)?)?
         }
     } catch {
+        AttestError { detail } => fail AttestError { detail },
         _ => fail AttestError { detail: "cannot publish --out safely (check parent, permissions and existing file)" },
     }
 }

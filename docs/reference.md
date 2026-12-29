@@ -115,6 +115,8 @@ database. Neither generation nor verification calls a model.
 - By default JSON goes to stdout and the `Attestation-Digest` trailer to stderr. With
   `--out`, a new mode-0600 file receives the JSON and stdout carries the trailer. Existing
   files are never replaced. Use a new name under `.pdxh/exports/` to keep evidence private.
+  An absolute output path requires an existing mode-0700 parent directory owned by the
+  caller. The harness stages there for atomic publication even on another filesystem.
   Manifest and event inputs are limited to 4 MiB each.
 
 `--verify FILE` checks canonical `pdxh.attest.v1` JSON, field consistency and the BLAKE3

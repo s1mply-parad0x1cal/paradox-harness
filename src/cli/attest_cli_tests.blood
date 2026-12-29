@@ -21,7 +21,7 @@ test "attest-pr uses create-only pinned private output and bounded nofollow inpu
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.path()
-        std.sys.Fs.create_dir("$root/dest")?
+        std.sys.Fs.create_dir_mode("$root/dest", 448)?
         std.sys.Fs.symlink("$root/dest", "$root/link")?
         let target = "$root/dest/proof.json"
         publish_attestation(target, "original")?

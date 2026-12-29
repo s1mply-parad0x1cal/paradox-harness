@@ -136,7 +136,8 @@ test "pdxh attest-pr attests multi-turn WAL chain scrubs receipts exports 0600 m
         let _ = attest_test_git(root, ["add", "src/lib.blood", "src/lib_tests.blood"])?
         let _ = attest_test_git(root, ["commit", "-q", "-m", "feat: answer 42"])?
         let head_sha = attest_test_git(root, ["rev-parse", "HEAD"])?
-        let ext_manifest = "${ext_dir.path()}/committed-attest.json"
+        std.sys.Fs.create_dir_mode("${ext_dir.path()}/private", 448)?
+        let ext_manifest = "${ext_dir.path()}/private/committed-attest.json"
         let head_cmd = std.sys.command(bin)
         head_cmd.cwd = root.clone()
         head_cmd.args = ["attest-pr", "--base", base_sha.clone(), "--head", "HEAD", "--out", ext_manifest.clone()]
