@@ -29,14 +29,14 @@ test "read tier rejects writes and has no scratch spill" {
         let text = ""
         for i in 0..1000 { text.push("0123456789") }
         std.sys.write_text("file", text)?
-        let r = execute(mut run, Call { id: "read", tool: "fs_read", path: "file" })?
+        let r = execute(mut run, Call.fs_read("read", "file"))?
         assert r.output.contains("omitted")
-        let w = execute(mut run, Call { id: "write", tool: "fs_write", path: "file", content: "blocked" })?
-        assert w.status != 0
+        let w = execute(mut run, Call.fs_write("write", "file", "blocked"))?
+        assert w.status != gate.STATUS_COMMITTED
         assert std.sys.Fs.read_text("file")? == text
         assert !std.sys.Fs.exists(".pdxh")?
-        let shell = execute(mut run, Call { id: "shell", tool: "shell_exec", command: "true", timeout_ms: 1000 })?
-        assert shell.status != 0
+        let shell = execute(mut run, Call.shell_exec("shell", "true", 1000))?
+        assert shell.status != gate.STATUS_COMMITTED
     }
 }
 

@@ -25,7 +25,7 @@ test "checkpoints keep frozen context, skills and compacted tools without runtim
         run.context.messages.push("{\"role\":\"tool\",\"tool_call_id\":\"k\",\"content\":\"$output\"}")
         run.context.messages.push(message("assistant", "finished"))
         ledger.record(gate.ToolReceipt { session: "one", turn: 1, call_id: "k", tool: "fs_read",
-            target: "src/a", status: 0, output })?
+            target: "src/a", status: gate.STATUS_COMMITTED, output })?
         let .Some(cut) = plan_reduction(run, "manual", "")? else { fail Problem.Missing }
         run.context.reductions.push(move cut)
         ledger.checkpoint(run, target, false)?
@@ -74,8 +74,8 @@ test "resuming a dry session drops staged bytes and never applies them to disk" 
         let target = Model { id: "local", port: 8123 }
         run.dry = true
         ledger.checkpoint(run, target, true)?
-        let r = execute(mut run, Call { id: "create", tool: "fs_write", path: "draft", content: "staged" })?
-        assert r.status == 100
+        let r = execute(mut run, Call.fs_write("create", "draft", "staged"))?
+        assert r.status == gate.STATUS_STAGED
         ledger.checkpoint(run, target, false)?
         let saved = ledger.restore("dry")?
         assert saved.staged && saved.dry && saved.context.messages[1].contains("discarded")
@@ -152,8 +152,8 @@ test "light turn start avoids rewriting snapshot until turn end and recovers cle
         assert !final_snap.interrupted && final_snap.turn == 4 && final_snap.prompts.len() == 4
 
         // Verify /rewind invalidates cached msg_tokens and keeps estimate accurate.
-        let w = execute(mut resumed, Call { id: "rw1", tool: "fs_write", path: "f.txt", content: "v1\n" })?
-        assert w.status == 0
+        let w = execute(mut resumed, Call.fs_write("rw1", "f.txt", "v1\n"))?
+        assert w.status == gate.STATUS_COMMITTED
         resumed.context.messages.push(message("assistant", "long response text for turn 3"))
         sync_token_cache(mut resumed.context)
         ledger.checkpoint(resumed, target, false)?
@@ -172,9 +172,9 @@ test "secret-like filenames are scrubbed in code_search and fs_write/fs_edit dif
         ledger.begin("secpath", 1)?
         let run = Run { session: "secpath", turn: 1, fs: overlay(), context: freeze() }
         let fname = "api_key=supersecret.txt"
-        let w = execute(mut run, Call { id: "w1", tool: "fs_write", path: fname, content: "hello world\n" })?
-        assert w.status == 0 && !w.output.contains("supersecret") && w.output.contains("[redacted]")
-        let s = execute(mut run, Call { id: "s1", tool: "code_search", pattern: "hello" })?
-        assert s.status == 0 && !s.output.contains("supersecret") && s.output.contains("[redacted]:1:hello world")
+        let w = execute(mut run, Call.fs_write("w1", fname, "hello world\n"))?
+        assert w.status == gate.STATUS_COMMITTED && !w.output.contains("supersecret") && w.output.contains("[redacted]")
+        let s = execute(mut run, Call.code_search("s1", "hello"))?
+        assert s.status == gate.STATUS_COMMITTED && !s.output.contains("supersecret") && s.output.contains("[redacted]:1:hello world")
     }
 }

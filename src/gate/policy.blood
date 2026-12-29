@@ -37,6 +37,12 @@ pub fn resolve(action: Action, decision: Decision, reply: Reply) -> Outcome {
     }
 }
 
+pub const STATUS_COMMITTED: i64 = 0
+pub const STATUS_ERROR: i64 = 1
+pub const STATUS_STAGED: i64 = 100
+pub const STATUS_UNDONE: i64 = 101
+pub const STATUS_ABANDONED: i64 = 102
+
 /// Durable SQLite receipt binding `(session, turn, call_id, tool, target)` with status `0` (ok), `1` (error/denied), `100` (staged), `101` (undone), or `102` (abandoned).
 @derive(Eq, sql.Row)
 pub struct ToolReceipt {
@@ -44,10 +50,10 @@ pub struct ToolReceipt {
     pub target: str, pub status: i64, pub output: str,
 }
 
-/// Verifies completion claims strictly against a matching `status == 0` receipt, returning `Hold` on missing or mismatched evidence.
+/// Verifies completion claims strictly against a matching `status == STATUS_COMMITTED` receipt, returning `Hold` on missing or mismatched evidence.
 pub fn complete(claim: ToolReceipt, evidence: Option<ToolReceipt>) -> Completion {
     let .Some(r) = evidence else { return .Hold }
-    if r.status == 0 && r.session == claim.session && r.turn == claim.turn &&
+    if r.status == STATUS_COMMITTED && r.session == claim.session && r.turn == claim.turn &&
         r.call_id == claim.call_id && r.tool == claim.tool && r.target == claim.target {
         return .Pass
     }

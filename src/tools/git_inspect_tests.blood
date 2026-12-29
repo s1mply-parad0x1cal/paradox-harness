@@ -45,42 +45,42 @@ test "git_inspect supports status diff log show blame blocks flag injection and 
             let run = Run { session: "g", turn: 1, tier: .Tier1_ReadOnly, fs: overlay(), context: freeze() }
             assert run.context.tools.contains("\"git_inspect\"")
 
-            let st = execute(mut run, Call { id: "s1", tool: "git_inspect", op: "status" })?
-            assert st.status == 0 && st.output.contains("## ") && st.output.contains("src/app.blood")
+            let st = execute(mut run, Call.git_inspect("s1", .Status))?
+            assert st.status == gate.STATUS_COMMITTED && st.output.contains("## ") && st.output.contains("src/app.blood")
             assert !st.output.contains("GIT_CONFIG_SECRET_MARKER") && !st.output.contains("ghp_secretvalue")
 
-            let unstaged = execute(mut run, Call { id: "d1", tool: "git_inspect", op: "diff", path: "src/app.blood" })?
-            assert unstaged.status == 0 && unstaged.output.contains("+line3_unstaged") && !unstaged.output.contains("+line1_staged")
+            let unstaged = execute(mut run, Call { id: "d1", payload: .GitInspect { op: .Diff, path: "src/app.blood" } })?
+            assert unstaged.status == gate.STATUS_COMMITTED && unstaged.output.contains("+line3_unstaged") && !unstaged.output.contains("+line1_staged")
 
-            let staged = execute(mut run, Call { id: "d2", tool: "git_inspect", op: "diff", staged: true, path: "src/app.blood" })?
-            assert staged.status == 0 && staged.output.contains("+line1_staged")
+            let staged = execute(mut run, Call { id: "d2", payload: .GitInspect { op: .Diff, staged: true, path: "src/app.blood" } })?
+            assert staged.status == gate.STATUS_COMMITTED && staged.output.contains("+line1_staged")
 
-            let ranged = execute(mut run, Call { id: "d3", tool: "git_inspect", op: "diff", rev: "HEAD~1..HEAD", path: "src/app.blood" })?
-            assert ranged.status == 0 && ranged.output.contains("+line2_committed")
+            let ranged = execute(mut run, Call { id: "d3", payload: .GitInspect { op: .Diff, rev: "HEAD~1..HEAD", path: "src/app.blood" } })?
+            assert ranged.status == gate.STATUS_COMMITTED && ranged.output.contains("+line2_committed")
 
-            let log = execute(mut run, Call { id: "l1", tool: "git_inspect", op: "log", limit: 500 })?
-            assert log.status == 0 && log.output.contains("second commit") && log.output.contains("initial commit")
+            let log = execute(mut run, Call { id: "l1", payload: .GitInspect { op: .Log, limit: 500 } })?
+            assert log.status == gate.STATUS_COMMITTED && log.output.contains("second commit") && log.output.contains("initial commit")
 
-            let show = execute(mut run, Call { id: "sh1", tool: "git_inspect", op: "show", rev: "HEAD" })?
-            assert show.status == 0 && show.output.contains("second commit") && show.output.contains("[middle omitted]")
+            let show = execute(mut run, Call { id: "sh1", payload: .GitInspect { op: .Show, rev: "HEAD" } })?
+            assert show.status == gate.STATUS_COMMITTED && show.output.contains("second commit") && show.output.contains("[middle omitted]")
             assert !show.output.contains("[log: .pdxh/scratch/")
 
-            let blame = execute(mut run, Call { id: "b1", tool: "git_inspect", op: "blame", path: "src/app.blood", first: 1, last: 2 })?
-            assert blame.status == 0 && blame.output.contains("Tester")
+            let blame = execute(mut run, Call { id: "b1", payload: .GitInspect { op: .Blame, path: "src/app.blood", first: 1, last: 2 } })?
+            assert blame.status == gate.STATUS_COMMITTED && blame.output.contains("Tester")
 
             let bad_revs: Vec<str> = ["--upload-pack=/bin/false", "--output=/tmp/x", "-n1", "HEAD:.env"]
             for idx in 0..bad_revs.len() {
-                let inj = execute(mut run, Call { id: "bad_$idx", tool: "git_inspect", op: "diff", rev: bad_revs[idx].clone() })?
-                assert inj.status == 1 && inj.output.contains("error: invalid request")
+                let inj = execute(mut run, Call { id: "bad_$idx", payload: .GitInspect { op: .Diff, rev: bad_revs[idx].clone() } })?
+                assert inj.status == gate.STATUS_ERROR && inj.output.contains("error: invalid request")
             }
-            assert execute(mut run, Call { id: "rng", tool: "git_inspect", op: "show", rev: "HEAD~1..HEAD" })?.status == 1
-            assert execute(mut run, Call { id: "blm_big", tool: "git_inspect", op: "blame", path: "src/app.blood", first: 1, last: 251 })?.status == 1
-            assert execute(mut run, Call { id: "cfg_path", tool: "git_inspect", op: "diff", path: ".git/config" })?.status == 1
-            assert execute(mut run, Call { id: "env_path", tool: "git_inspect", op: "diff", path: ".env" })?.status == 1
+            assert execute(mut run, Call { id: "rng", payload: .GitInspect { op: .Show, rev: "HEAD~1..HEAD" } })?.status == gate.STATUS_ERROR
+            assert execute(mut run, Call { id: "blm_big", payload: .GitInspect { op: .Blame, path: "src/app.blood", first: 1, last: 251 } })?.status == gate.STATUS_ERROR
+            assert execute(mut run, Call { id: "cfg_path", payload: .GitInspect { op: .Diff, path: ".git/config" } })?.status == gate.STATUS_ERROR
+            assert execute(mut run, Call { id: "env_path", payload: .GitInspect { op: .Diff, path: ".env" } })?.status == gate.STATUS_ERROR
 
             run.tier = .Tier0_PureSim
-            let sim = execute(mut run, Call { id: "sim1", tool: "git_inspect", op: "status" })?
-            assert sim.status == 1 && sim.output.contains("error: rejected")
+            let sim = execute(mut run, Call.git_inspect("sim1", .Status))?
+            assert sim.status == gate.STATUS_ERROR && sim.output.contains("error: rejected")
         }
         assert !std.sys.Fs.exists("$root/.pdxh")?
     }

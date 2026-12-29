@@ -85,7 +85,7 @@ test "adversarial regressions: non-blocking FIFO config, untrusted bad UTF-8, do
             ledger.init()?
             let run = Run { session: "gmask", turn: 1, fs: overlay(), context: freeze(), tier: .Tier1_ReadOnly }
             ledger.begin("gmask", 1)?
-            let d = execute(mut run, Call { id: "gd1", tool: "git_inspect", op: "diff" })?
+            let d = execute(mut run, Call.git_inspect("gd1", .Diff))?
             assert !d.output.contains("SUPER_SECRET_PEM_PAYLOAD_999")
         }
     }

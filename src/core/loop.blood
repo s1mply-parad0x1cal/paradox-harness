@@ -38,26 +38,36 @@ pub fn message(role: str, text: str) -> str {
     "{\"role\":${std.json.encode(role)},\"content\":${std.json.encode(text)}}"
 }
 
+/// Decodes a streaming tool-call `Delta` into a typed `Call`, rejecting invalid identifiers, unknown tools/enums, and unsolicited `"background": true`.
 pub fn decode_call(d: engine.Delta) -> Call fails { std.json.Bad, Problem } {
     if !valid_id(d.id) { fail Problem.Invalid }
     let a = std.json.Cursor.new(d.args)
-    let is_git = d.name == "git_inspect"
-    let c = Call { id: d.id.clone(), tool: d.name.clone(),
-        path: a.str_or("path", "")?,
-        first: if is_git { a.u64_or("start_line", 0)? } else { a.u64_or("first", 1)? },
-        last: if is_git { a.u64_or("end_line", 0)? } else { a.u64_or("last", 0)? },
-        tag: a.str_or("stamp", "")?, old: a.str_or("old", "")?,
-        content: if d.name == "fs_edit" { a.field("replacement")?.as_str()? }
-            else if d.name == "fs_write" { a.field("content")?.as_str()? } else { "" },
-        fuzzy: a.bool_or("fuzzy", false)?, pattern: a.str_or("pattern", "")?,
-        glob: a.str_or("glob", "")?, max_results: a.u64_or("max_results", 0)?,
-        files_only: a.bool_or("files_only", false)?,
-        action: a.str_or("action", "")?, name: a.str_or("name", "")?,
-        op: a.str_or("op", "")?, rev: a.str_or("rev", "")?,
-        staged: a.bool_or("staged", false)?, limit: a.u64_or("limit", 10)?,
-        command: a.str_or("command", "")?, timeout_ms: a.u64_or("timeout_ms", 0)?,
-        background: a.bool_or("background", false)? }
-    move c
+    let payload: CallPayload = if d.name == "fs_read" {
+        .FsRead { path: a.str_or("path", "")?, first: a.u64_or("first", 1)?, last: a.u64_or("last", 0)? }
+    } else if d.name == "fs_edit" {
+        .FsEdit { path: a.str_or("path", "")?, tag: a.str_or("stamp", "")?,
+            old: a.str_or("old", "")?, content: a.field("replacement")?.as_str()?,
+            fuzzy: a.bool_or("fuzzy", false)? }
+    } else if d.name == "fs_write" {
+        .FsWrite { path: a.str_or("path", "")?, content: a.field("content")?.as_str()? }
+    } else if d.name == "code_search" {
+        .CodeSearch { pattern: a.str_or("pattern", "")?, path: a.str_or("path", "")?,
+            glob: a.str_or("glob", "")?, max_results: a.u64_or("max_results", 0)?,
+            files_only: a.bool_or("files_only", false)? }
+    } else if d.name == "git_inspect" {
+        .GitInspect { op: GitOp.from_name(a.str_or("op", "")?)?, path: a.str_or("path", "")?,
+            rev: a.str_or("rev", "")?, staged: a.bool_or("staged", false)?,
+            limit: a.u64_or("limit", 10)?, first: a.u64_or("start_line", 0)?,
+            last: a.u64_or("end_line", 0)? }
+    } else if d.name == "shell_exec" {
+        if a.bool_or("background", false)? { fail Problem.Invalid }
+        .ShellExec { command: a.str_or("command", "")?, timeout_ms: a.u64_or("timeout_ms", 0)? }
+    } else if d.name == "harness_ctl" {
+        .HarnessCtl { action: ControlAction.from_name(a.str_or("action", "")?)?, name: a.str_or("name", "")? }
+    } else {
+        fail Problem.Invalid
+    }
+    Call { id: d.id.clone(), payload: move payload }
 }
 
 /// Executes one streaming model round and its tool batch, rolling back in-memory Zone 1 messages on batch failure while preserving committed WAL receipts.
@@ -121,13 +131,22 @@ pub fn exchange_ev(mut run: Run, model: str) -> Option<str>
     for idx in 0..total_calls {
         let d = reply.calls[idx]
         run.emit_ctx_footer = idx + 1 == total_calls
-        let call = decode_call(d)?
+        let call = try { decode_call(d)? } catch {
+            Problem.Invalid => {
+                if !valid_id(d.id) { fail Problem.Invalid }
+                let tool = if d.name == "shell_exec" || d.name == "git_inspect" || d.name == "harness_ctl" {
+                    d.name.clone()
+                } else { "invalid_tool" }
+                Call { id: d.id.clone(), payload: .Invalid { tool } }
+            },
+            _ => ?
+        }
         let r = if EventSink.is_json() { execute_ev(mut run, call)? } else { execute(mut run, call)? }
         let answer = std.json.encode(r.output)
         let id = std.json.encode(d.id)
         run.context.messages.push("{\"role\":\"tool\",\"tool_call_id\":$id,\"content\":$answer}")
         sync_token_cache(mut run.context)
-        if (call.tool == "fs_edit" || call.tool == "fs_write") && r.status == 0 &&
+        if call.mutation_path().is_some() && r.status == gate.STATUS_COMMITTED &&
             ledger.check_claim(r)? != .Pass { fail .Conflict }
     }
     EventSink.turn_end(ev_t, reply.answer, prompt_tok, cached_tok, comp_tok, ttft_ms, total_ms)

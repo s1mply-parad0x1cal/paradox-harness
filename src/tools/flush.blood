@@ -1,18 +1,22 @@
 namespace pdxh
 
-/// Constructs an initial fail-closed (`status: 1`) `gate.ToolReceipt` with scrubbed target metadata before authorization or execution.
+/// Constructs an initial fail-closed (`status: gate.STATUS_ERROR`) `gate.ToolReceipt` with scrubbed target metadata before authorization or execution.
 pub fn receipt(run: Run, call: Call) -> gate.ToolReceipt {
-    let target = if call.tool == "shell_exec" { scrub(call.command).trim() }
-        else if call.tool == "code_search" { scrub(call.pattern).trim() }
-        else if call.tool == "git_inspect" {
-            let op = if !call.op.is_empty() { call.op } else { call.action }
-            scrub("$op ${call.rev} ${call.path}").trim()
-        }
-        else if call.tool == "harness_ctl" { scrub("${call.action} ${call.name}").trim() }
-        else if call.tool == "fs_read" || call.tool == "fs_write" || call.tool == "fs_edit" { call.path.clone() }
-        else { "" }
+    let target = match call.payload {
+        .ShellExec { command, .. } => scrub(command).trim(),
+        .CodeSearch { pattern, .. } => scrub(pattern).trim(),
+        .GitInspect { op, rev, path, .. } => scrub("${op.name()} $rev $path").trim(),
+        .HarnessCtl { action, name } => {
+            let safe_name = scrub(name).trim()
+            "${action.name()} $safe_name".trim()
+        },
+        .Invalid { .. } => "",
+        .FsRead { path, .. } => path.clone(),
+        .FsEdit { path, .. } => path.clone(),
+        .FsWrite { path, .. } => path.clone(),
+    }
     gate.ToolReceipt { session: run.session.clone(), turn: run.turn, call_id: call.id.clone(),
-        tool: call.tool.clone(), target, status: 1, output: "" }
+        tool: call.tool_name(), target, status: gate.STATUS_ERROR, output: "" }
 }
 
 priv fn proposal(r: gate.ToolReceipt, scope: str, preview: str) -> gate.Request {

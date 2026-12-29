@@ -56,10 +56,11 @@ priv fn build_rewind_summary(session: str, from_turn: i64, to_turn: i64, reverte
     let paths: Vec<str> = reverted_paths.clone()
     let failures: Vec<str> = []
     for row in rows {
-        if (row.tool == "fs_edit" || row.tool == "fs_write") && (row.status == 0 || row.status == 101) {
+        if (row.tool == "fs_edit" || row.tool == "fs_write") &&
+            (row.status == gate.STATUS_COMMITTED || row.status == gate.STATUS_UNDONE) {
             let p = terminal.sanitize_visible(scrub(row.target).trim())
             if !p.is_empty() && !paths.contains(p) { paths.push(move p) }
-        } else if row.status != 0 && row.status != 100 && row.status != 101 {
+        } else if row.status != gate.STATUS_COMMITTED && row.status != gate.STATUS_STAGED && row.status != gate.STATUS_UNDONE {
             let tgt = terminal.sanitize_visible(scrub(row.target).trim())
             let cid = terminal.sanitize_visible(row.call_id)
             let entry = if tgt.is_empty() { "T${row.turn} [$cid] ${row.tool} (status ${row.status})" }

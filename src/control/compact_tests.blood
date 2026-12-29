@@ -65,7 +65,7 @@ test "compaction keeps failures staged edits dispatched jobs and reversed writes
         ledger.init()?
         let run = fixture_run()
         run.dry = true
-        for n in [1i64, 100, 101, 102, 124, 125, 130, 202] {
+        for n in [gate.STATUS_ERROR, gate.STATUS_STAGED, gate.STATUS_UNDONE, gate.STATUS_ABANDONED, 124, 125, 130, 202] {
             add_exchange(mut run, "fs_write", "id", "not a committed mutation", n)?
         }
         assert plan_reduction(run,"manual","")?.is_none()
@@ -147,7 +147,7 @@ test "compacted file evidence keeps the stamp and independent receipt" {
         add_exchange(mut run, "fs_read", "one", "stamp: $tag\n1: long long file body that may be omitted",0)?
         reduce_fixture(mut run)?
         assert projected(run.context)[2].contains(tag)
-        assert ledger.observed(receipt(run, Call { id: "later", tool: "fs_edit", path: "a" }), tag)?
+        assert ledger.observed(receipt(run, Call.fs_edit("later", "a", "", "", "")), tag)?
     }
 }
 

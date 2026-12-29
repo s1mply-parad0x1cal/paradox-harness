@@ -8,21 +8,21 @@ test "PEM redaction precedes ranges, regex search, spill and cross-session acces
         let text = "-----BEGIN OPENSSH PRIVATE KEY-----\nopaque-material\n-----END OPENSSH PRIVATE KEY-----\n"
         for _ in 0..1000 { text.push("line 123456789\n") }
         std.sys.write_text("notes", text)?
-        let all = execute(mut run, Call { id: "full", tool: "fs_read", path: "notes" })?
+        let all = execute(mut run, Call.fs_read("full", "notes"))?
         let path = scratch_path(all)
         assert all.output.contains(path) && !std.sys.Fs.read_text(path)?.contains("opaque-material")
         assert !code_search(run.fs, "opaque-material")?.contains("opaque-material")
-        let part = execute(mut run, Call { id: "part", tool: "fs_read", path: "notes", first: 2, last: 2 })?
+        let part = execute(mut run, Call.fs_read_range("part", "notes", 2, 2))?
         assert part.output.contains("2: [redacted]")
-        let slice = execute(mut run, Call { id: "slice", tool: "fs_read", path: path.clone(), first: 3, last: 3 })?
-        assert slice.status == 0 && slice.output.contains("[redacted]") && !slice.output.contains("opaque-material")
+        let slice = execute(mut run, Call.fs_read_range("slice", path, 3, 3))?
+        assert slice.status == gate.STATUS_COMMITTED && slice.output.contains("[redacted]") && !slice.output.contains("opaque-material")
         run.turn = 2
         ledger.begin("first", 2)?
-        let again = execute(mut run, Call { id: "full", tool: "fs_read", path: "notes" })?
+        let again = execute(mut run, Call.fs_read("full", "notes"))?
         assert scratch_path(again) != path
         run.session = "second"
         ledger.begin("second", 2)?
-        assert execute(mut run, Call { id: "cross", tool: "fs_read", path })?.status == 1
+        assert execute(mut run, Call.fs_read("cross", path))?.status == gate.STATUS_ERROR
     }
 }
 
@@ -33,11 +33,11 @@ test "headless denies Tier 2 edits and creates regardless of interface" {
         for id in ["plain", "tui"] {
             ledger.begin(id, 1)?
             let run = Run { session: id.clone(), turn: 1, interactive: id == "tui", fs: overlay(), context: freeze() }
-            let _ = execute(mut run, Call { tool: "fs_read", path: "a", id: "read" })?
-            let edit = Call { tool: "fs_edit", id: "edit", path: "a", tag: stamp("before"), old: "before", content: "after" }
-            assert execute(mut run, edit)?.status == 1
-            assert execute(mut run, Call { tool: "fs_write", id: "new", path: "Makefile", content: "x" })?.status == 1
-            assert execute(mut run, Call { tool: "fs_write", id: "replace", path: "a", content: "y" })?.status == 1
+            let _ = execute(mut run, Call.fs_read("read", "a"))?
+            let edit = Call.fs_edit("edit", "a", stamp("before"), "before", "after")
+            assert execute(mut run, edit)?.status == gate.STATUS_ERROR
+            assert execute(mut run, Call.fs_write("new", "Makefile", "x"))?.status == gate.STATUS_ERROR
+            assert execute(mut run, Call.fs_write("replace", "a", "y"))?.status == gate.STATUS_ERROR
             assert run.fs.changed.is_empty() && ledger.committed(id, 1)?.is_empty()
         }
         assert std.sys.Fs.read_text("a")? == "before" && !std.sys.Fs.exists("Makefile")?
@@ -70,7 +70,7 @@ test "race during approval cannot wedge live overlay or expose phantom content" 
         ledger.begin("s", 1)?
         std.sys.write_text("a", "before")?
         let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
-        let blocked: Option<gate.ToolReceipt> = try execute(mut run, Call { tool: "fs_write", id: "write", path: "a", content: "after" })
+        let blocked: Option<gate.ToolReceipt> = try execute(mut run, Call.fs_write("write", "a", "after"))
         assert blocked.is_none() && run.fs.changed.is_empty()
         assert read(run.fs, "a")? == "other" && ledger.unresolved()?.is_none()
     }
@@ -82,8 +82,8 @@ test "partial dry flush reconciles a failed write and leaves later items retryab
         ledger.begin("s", 1)?
         let run = Run { session: "s", turn: 1, dry: true, fs: overlay(), context: freeze() }
         for path in ["a", "b", "c"] {
-            let r = execute(mut run, Call { tool: "fs_write", id: path.clone(), path: path.clone(), content: "new" })?
-            assert r.status == 100
+            let r = execute(mut run, Call.fs_write(path, path, "new"))?
+            assert r.status == gate.STATUS_STAGED
         }
         let failed: Option<()> = try flush(mut run)
         assert failed.is_none() && ledger.unresolved()?.is_none()
@@ -109,8 +109,8 @@ data: [DONE]
         let run = Run { session: "s", turn: 1, fs: overlay(), context: freeze() }
         let blocked: Option<Option<str>> = try exchange(mut run, "fixture")
         assert blocked.is_none() && !std.sys.Fs.exists("a")? && !ledger.used("s", 1, "dup")?
-        let _ = execute(mut run, Call { tool: "fs_write", id: "dup", path: "a", content: "first" })?
-        let rejected: Option<gate.ToolReceipt> = try execute(mut run, Call { tool: "harness_ctl", id: "dup", action: "undo_turn" })
+        let _ = execute(mut run, Call.fs_write("dup", "a", "first"))?
+        let rejected: Option<gate.ToolReceipt> = try execute(mut run, Call.harness_ctl("dup", .UndoTurn, ""))
         assert rejected.is_none() && std.sys.Fs.read_text("a")? == "first"
         assert !valid_id("bad\nid") && !valid_id("bad id") && valid_id("call_0")
     }
@@ -135,11 +135,13 @@ test "model verifier requires consent and durable successful current-turn eviden
         run.context.messages.push(message("user", "not-for-verifier"))
         run.context.messages.push(message("tool", "[pruned]"))
         std.sys.write_text("a", "proof\npassword=not-for-verifier")?
-        let _ = execute(mut run, Call { tool: "fs_read", path: "a", id: "read" })?
-        let check = Call { tool: "harness_ctl", id: "verify", action: "verify_subagent", path: "spoof", name: "password=hidden" }
+        let _ = execute(mut run, Call.fs_read("read", "a"))?
+        let check = Call.harness_ctl("verify", .VerifySubagent, "password=hidden")
         let verified = execute(mut run, check)?
-        assert verified.status == 0 && !verified.target.contains("hidden") && !verified.target.contains("spoof")
-        let _ = execute(mut run, Call { tool: "fs_read", id: "missing", path: "no-file" })?
+        assert verified.status == gate.STATUS_COMMITTED && !verified.target.contains("hidden") && verified.target == "verify_subagent [redacted]"
+        let other = receipt(run, Call.harness_ctl("skill", .LoadSkill, "verify_subagent spoof"))
+        assert other.target == "load_skill verify_subagent spoof"
+        let _ = execute(mut run, Call.fs_read("missing", "no-file"))?
         assert verify_receipts(mut run, "ignored")? is .Hold(_)
         check.id = "rejected"
         provide { gate.HeadlessFailClosedGate } {
@@ -152,7 +154,7 @@ test "model verifier requires consent and durable successful current-turn eviden
         tight.context.limit = 2048
         tight.context.thinking = "verifier"
         ledger.begin("s", 2)?
-        let _ = execute(mut tight, Call { tool: "fs_read", path: "a", id: "ok" })?
+        let _ = execute(mut tight, Call.fs_read("ok", "a"))?
         let expanding = ""
         for _ in 0..200 { expanding.push("a://u:p@h\n") }
         match verify_receipts(mut tight, expanding)? {
@@ -179,7 +181,7 @@ test "nested rules survive compacting large reads and pinned skills reject chang
         let body = ""
         for _ in 0..1000 { body.push("0123456789\n") }
         std.sys.write_text("sub/a", body)?
-        let r = execute(mut run, Call { tool: "fs_read", path: "sub/a", id: "read" })?
+        let r = execute(mut run, Call.fs_read("read", "sub/a"))?
         assert r.output.contains("NESTED RULE") && r.output.contains("omitted")
         assert run.context.seen.len() == 1
         for name in [".NETRC", "Sub/.Docker/config", ".env.test", "key.PEM", "cert.PFX", ".gitmodules", "id_ed25519"] {
@@ -197,9 +199,9 @@ test "large scratch reread never spills a second log" {
         let data = ""
         for _ in 0..1024 { data.push("0123456789\n") }
         std.sys.write_text("notes", data)?
-        let initial = execute(mut run, Call { id: "first", tool: "fs_read", path: "notes" })?
-        let next = execute(mut run, Call { id: "again", tool: "fs_read", path: scratch_path(initial) })?
-        assert next.status == 0 && next.output.contains("omitted")
+        let initial = execute(mut run, Call.fs_read("first", "notes"))?
+        let next = execute(mut run, Call.fs_read("again", scratch_path(initial)))?
+        assert next.status == gate.STATUS_COMMITTED && next.output.contains("omitted")
         assert std.sys.Fs.list(".pdxh/scratch")?.len() == 1
     }
 }

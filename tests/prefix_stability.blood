@@ -24,13 +24,13 @@ test "zone zero remains byte identical for ten turns with dynamic skills and nes
             std.sys.Fs.make_dir_all("dir$i")?
             std.sys.write_text("dir$i/AGENTS.md", "nested $i")?
             std.sys.write_text("dir$i/a", "data")?
-            let loaded = execute(mut run, Call { tool: "harness_ctl", id: "l", action: "load_skill", name: "dev" })?
+            let loaded = execute(mut run, Call.harness_ctl("l", .LoadSkill, "dev"))?
             assert loaded.output.contains("ONLY ON DEMAND")
             run.context.messages.push(loaded.output.clone())
-            let r = execute(mut run, Call { tool: "fs_read", id: "a", path: "dir$i/a" })?
+            let r = execute(mut run, Call.fs_read("a", "dir$i/a"))?
             assert r.output.contains("nested $i")
             run.context.messages.push(r.output.clone())
-            let again = execute(mut run, Call { tool: "fs_read", id: "b", path: "dir$i/a" })?
+            let again = execute(mut run, Call.fs_read("b", "dir$i/a"))?
             assert !again.output.contains("nested")
             assert run.context.prefix == frozen
             assert run.context.tools == schemas

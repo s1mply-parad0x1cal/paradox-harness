@@ -1,0 +1,179 @@
+namespace pdxh
+
+/// Validated read-only Git inspection subcommand (`status`, `diff`, `log`, `show`, or `blame`).
+@derive(Copy, Eq, Hash)
+pub enum GitOp { Status, Diff, Log, Show, Blame }
+
+pub fn GitOp.from_name(name: str) -> GitOp fails { Problem } {
+    if name == "status" { return .Status }
+    if name == "diff" { return .Diff }
+    if name == "log" { return .Log }
+    if name == "show" { return .Show }
+    if name == "blame" { return .Blame }
+    fail .Invalid
+}
+
+pub fn GitOp.name(op: GitOp) -> str {
+    match op {
+        .Status => "status",
+        .Diff => "diff",
+        .Log => "log",
+        .Show => "show",
+        .Blame => "blame",
+    }
+}
+
+/// Validated `harness_ctl` control operation (`load_skill`, `prune_subtask`, `undo_turn`, or `verify_subagent`).
+@derive(Copy, Eq, Hash)
+pub enum ControlAction { LoadSkill, PruneSubtask, UndoTurn, VerifySubagent }
+
+pub fn ControlAction.from_name(name: str) -> ControlAction fails { Problem } {
+    if name == "load_skill" { return .LoadSkill }
+    if name == "prune_subtask" { return .PruneSubtask }
+    if name == "undo_turn" { return .UndoTurn }
+    if name == "verify_subagent" { return .VerifySubagent }
+    fail .Invalid
+}
+
+pub fn ControlAction.name(action: ControlAction) -> str {
+    match action {
+        .LoadSkill => "load_skill",
+        .PruneSubtask => "prune_subtask",
+        .UndoTurn => "undo_turn",
+        .VerifySubagent => "verify_subagent",
+    }
+}
+
+/// Algebraic tool call payload eliminating sparse cross-tool fields and background shell execution.
+pub enum CallPayload {
+    FsRead { path: str, first: u64 = 1, last: u64 = 0 },
+    FsEdit { path: str, tag: str, old: str, content: str, fuzzy: bool = false },
+    FsWrite { path: str, content: str },
+    CodeSearch { pattern: str, path: str = "", glob: str = "", max_results: u64 = 0, files_only: bool = false },
+    GitInspect { op: GitOp, path: str = "", rev: str = "", staged: bool = false, limit: u64 = 10, first: u64 = 0, last: u64 = 0 },
+    ShellExec { command: str, timeout_ms: u64 = 0 },
+    HarnessCtl { action: ControlAction, name: str = "" },
+    Invalid { tool: str },
+}
+
+/// Typed tool invocation pairing a validated call identifier with its tagged `CallPayload`.
+pub struct Call {
+    pub id: str,
+    pub payload: CallPayload,
+}
+
+pub fn Call.tool_name(call: Call) -> str {
+    match call.payload {
+        .FsRead { .. } => "fs_read",
+        .FsEdit { .. } => "fs_edit",
+        .FsWrite { .. } => "fs_write",
+        .CodeSearch { .. } => "code_search",
+        .GitInspect { .. } => "git_inspect",
+        .ShellExec { .. } => "shell_exec",
+        .HarnessCtl { .. } => "harness_ctl",
+        .Invalid { tool } => tool.clone(),
+    }
+}
+
+pub fn Call.file_path(call: Call) -> Option<str> {
+    match call.payload {
+        .FsRead { path, .. } => .Some(path.clone()),
+        .FsEdit { path, .. } => .Some(path.clone()),
+        .FsWrite { path, .. } => .Some(path.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Call.mutation_path(call: Call) -> Option<str> {
+    match call.payload {
+        .FsEdit { path, .. } => .Some(path.clone()),
+        .FsWrite { path, .. } => .Some(path.clone()),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct CallClassification {
+    pub effective_action: gate.Action,
+    pub preflight_action: gate.Action,
+    pub scratch_log: bool = false,
+}
+
+/// Computes effective gate policy action, preflight action, and session scratch-log status from one pure rule table shared by `tool_gate_label` and `plan`.
+pub fn classify_call(run: Run, call: Call) -> CallClassification {
+    match call.payload {
+        .Invalid { .. } => CallClassification { effective_action: .Outside, preflight_action: .Outside },
+        .FsRead { path, .. } => {
+            let log = scratch(path) && path.starts_with(scratch_prefix(run.session))
+            if (!log && !relative(path)) || (run.smoke && path != "value.txt") {
+                return CallClassification { effective_action: .Outside, preflight_action: .Outside, scratch_log: log }
+            }
+            CallClassification { effective_action: .Read, preflight_action: .Read, scratch_log: log }
+        },
+        .FsEdit { path, .. } => {
+            if !relative(path) || (run.smoke && path != "value.txt") {
+                return CallClassification { effective_action: .Outside, preflight_action: .Outside }
+            }
+            let effective = if run.tier == .Tier0_PureSim || run.dry { gate.Action.Simulate } else { gate.Action.Write }
+            CallClassification { effective_action: effective, preflight_action: .Simulate }
+        },
+        .FsWrite { path, .. } => {
+            if !relative(path) || run.smoke {
+                return CallClassification { effective_action: .Outside, preflight_action: .Outside }
+            }
+            let effective = if run.tier == .Tier0_PureSim || run.dry { gate.Action.Simulate } else { gate.Action.Write }
+            CallClassification { effective_action: effective, preflight_action: .Simulate }
+        },
+        .CodeSearch { path, .. } => {
+            let sp = normalize_search_path(path)
+            if (!sp.is_empty() && !relative(sp)) || run.smoke {
+                return CallClassification { effective_action: .Outside, preflight_action: .Outside }
+            }
+            CallClassification { effective_action: .Read, preflight_action: .Read }
+        },
+        .GitInspect { path, .. } => {
+            if (!path.is_empty() && !relative(path)) || run.tier == .Tier0_PureSim || run.smoke {
+                return CallClassification { effective_action: .Outside, preflight_action: .Outside }
+            }
+            CallClassification { effective_action: .Read, preflight_action: .Read }
+        },
+        .ShellExec { command, .. } => {
+            if run.dry || (run.smoke && command != "grep -qx green value.txt") {
+                return CallClassification { effective_action: .Outside, preflight_action: .Outside }
+            }
+            CallClassification { effective_action: .Shell, preflight_action: .Shell }
+        },
+        .HarnessCtl { action, .. } => {
+            if run.smoke || (action == .UndoTurn && run.dry) {
+                return CallClassification { effective_action: .Outside, preflight_action: .Outside }
+            }
+            let act = if action == .UndoTurn || action == .VerifySubagent { gate.Action.Destructive } else { gate.Action.Read }
+            CallClassification { effective_action: act, preflight_action: act }
+        },
+    }
+}
+
+priv fn call_scope(run: Run, call: Call, r: gate.ToolReceipt) -> str {
+    match call.payload {
+        .Invalid { .. } => "invalid tool call",
+        .ShellExec { command, timeout_ms } => "shell_exec $command timeout_ms=$timeout_ms background=false",
+        .HarnessCtl { action: .UndoTurn, .. } => "undo session ${run.session} turn ${run.turn}",
+        .HarnessCtl { .. } => "harness_ctl ${r.target}",
+        .GitInspect { .. } => "git_inspect ${r.target}",
+        .FsRead { path, .. } => "fs_read $path",
+        .FsEdit { path, .. } => "fs_edit $path",
+        .FsWrite { path, .. } => "fs_write $path",
+        .CodeSearch { path, .. } => "code_search $path",
+    }
+}
+
+/// Pre-classifies a decoded tool call as `"allow"`, `"ask"`, or `"deny"` under the active run tier, dry-run flag, and relative workspace path boundary.
+pub fn tool_gate_label(run: Run, call: Call) -> str {
+    let c = classify_call(run, call)
+    if c.effective_action == .Outside { return "deny" }
+    match gate.classify(run.tier, c.effective_action) {
+        .Allow => "allow",
+        .Ask => "ask",
+        .Deny => "deny",
+    }
+}

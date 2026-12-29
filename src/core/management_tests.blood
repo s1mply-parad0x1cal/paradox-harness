@@ -5,7 +5,7 @@ test "rename updates both title copies and checksum without consuming recovery n
         ledger.init()?
         let run = saved_run("a")
         run.interrupted = true
-        run.fs.changed.push(receipt(run, Call { tool: "fs_write", id: "staged" }))
+        run.fs.changed.push(receipt(run, Call.fs_write("staged", "", "")))
         ledger.checkpoint(run, Model { id: "local", port: 8123 }, true)?
         for bad in ["  ", "x\ny", "\x1b[31mred"] {
             let result: Option<str> = try ledger.rename_chat("a", bad)
@@ -31,8 +31,8 @@ test "fork preserves prefix and prompts but isolates evidence and delete preserv
         run.prompts.push(0)
         let model = Model { id: "local", port: 8123 }
         ledger.checkpoint(run, model, true)?
-        let r = execute(mut run, Call { id: "create", tool: "fs_write", path: "first", content: "published" })?
-        assert r.status == 0
+        let r = execute(mut run, Call.fs_write("create", "first", "published"))?
+        assert r.status == gate.STATUS_COMMITTED
         run.turn = 2
         run.tier = .Tier1_ReadOnly
         ledger.checkpoint(run, model, true)?
@@ -59,7 +59,7 @@ test "delete holds during pending WAL reconciliation" {
         ledger.init()?
         let run = saved_run("a")
         ledger.checkpoint(run, Model { id: "local", port: 8123 }, true)?
-        ledger.record(receipt(run, Call { id: "one", tool: "fs_edit", path: "file" }))?
+        ledger.record(receipt(run, Call.fs_edit("one", "file", "", "", "")))?
         ledger.journal("a", 1, ledger.Image { call_id: "one", path: "file", existed: true,
             original: [65], expected: [66] }, false)?
         let denied: Option<()> = try ledger.delete_chat("a")
@@ -142,7 +142,7 @@ test "wire serialization coalesces consecutive user turns and fork drops ephemer
         ledger.init()?
         let run = saved_run("dryparent")
         run.dry = true
-        run.fs.changed.push(receipt(run, Call { tool: "fs_write", id: "staged" }))
+        run.fs.changed.push(receipt(run, Call.fs_write("staged", "", "")))
         ledger.checkpoint(run, Model { id: "local", port: 8123 }, true)?
         let verified_parent = ledger.verified("dryparent")?
         let child = ledger.fork_chat(verified_parent, "clean", run)?
