@@ -1,0 +1,87 @@
+namespace pdxh
+
+test "golden malformed SSE fixtures use real framing and parsing" {
+    provide { std.sys.Host, engine.Silent } {
+        let good = std.sys.Fs.read_text("fixtures/malformed_sse/complete.sse")?
+        let bad = std.sys.Fs.read_text("fixtures/malformed_sse/bad_json.sse")?
+        let truncated = std.sys.Fs.read_text("fixtures/malformed_sse/truncated.sse")?
+        let response = engine.replay(good)?
+        assert response.done && response.answer == "visible" && response.thinking_text == "hidden"
+        let bad_result: Option<engine.Response> = try engine.replay(bad)
+        let truncated_result: Option<engine.Response> = try engine.replay(truncated)
+        assert bad_result.is_none() && truncated_result.is_none()
+        for i in 0..good.len() {
+            let partial: Option<engine.Response> = try engine.replay(good[0..i])
+            assert partial.is_none()
+        }
+    }
+}
+
+test "golden compaction retains rules stamp and complete tool pairs" {
+    provide { std.sys.Host } {
+        let rules = std.sys.Fs.read_text("fixtures/compaction/rules.txt")?
+        provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
+            ledger.init()?
+            let run = fixture_run()
+            let tag = stamp("original")
+            add_exchange(mut run, "fs_read", "file", "stamp: $tag\nlong file body to omit", 0)?
+            add_exchange(mut run, "fs_read", "rules", rules, 0)?
+            reduce_fixture(mut run)?
+            let after = projected(run.context)
+            assert valid_projection(run.context) && after.len() == 8
+            assert after[1] == run.context.messages[1] && tool_id(after[2]) == "file"
+            assert after[2].contains("[pruned]") && after[2].contains(tag)
+            assert after[5] == run.context.messages[5] && tool_id(after[6]) == "rules"
+            assert after[6] == run.context.messages[6] && after[6].contains("Always preserve this rule.")
+        }
+    }
+}
+
+test "golden NDJSON event serialization scrubs secrets and ANSI across exit sequences" {
+    provide { std.sys.Host } {
+        let golden = std.sys.Fs.read_text("fixtures/ndjson/exits.jsonl")?
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, JsonEventSink(false) } {
+            EventSink.session_start("session", "headless", "Tier0_PureSim", "model", 0, "digest", "")
+            EventSink.turn_start(1, 12, 1024)
+            EventSink.turn_end(1, "\x1b[31mDone\x1b[0m\nAPI_KEY=supersecret999", 5, 2, 1, 0, 0)
+            EventSink.run_exit(0, exit_reason(0))
+            EventSink.tool_call(1, "call", "fs_write", "ask")
+            EventSink.tool_receipt(1, "call", "fs_write", 1, "", 0)
+            EventSink.run_exit(2, exit_reason(2))
+            EventSink.verifier_result(1, "model", 0, "Hold", 0)
+            EventSink.run_exit(3, exit_reason(3))
+            EventSink.run_exit(4, exit_reason(4))
+            let output = std.sys.Stdio.Capture.stdout_text()?
+            assert output == golden
+            assert !output.contains("supersecret999") && !output.contains("\x1b")
+            for line in output.lines() { let _ = std.json.Cursor.new(line).raw()? }
+        }
+    }
+}
+
+test "golden NDJSON offline replay emits ordered success and limit events" {
+    provide { std.sys.Host } {
+        let tape = std.sys.Fs.read_text("fixtures/inspect.sse")?
+        let success = std.sys.Fs.read_text("fixtures/ndjson/replay-success.events")?
+        let limit = std.sys.Fs.read_text("fixtures/ndjson/replay-limit.events")?
+        provide { sql.sqlite.Memory, std.sys.Stdio.Capture, std.sys.Clock.Fixed, JsonEventSink(false) } {
+            assert execute_replay_json(tape, false, 64, EffectiveConfig {}) == 0
+            let output = std.sys.Stdio.Capture.stdout_text()?
+            assert golden_event_names(output)? == success
+            assert !output.contains("hidden")
+        }
+        provide { sql.sqlite.Memory, std.sys.Stdio.Capture, std.sys.Clock.Fixed, JsonEventSink(false) } {
+            assert execute_replay_json(tape, false, 1, EffectiveConfig {}) == 4
+            assert golden_event_names(std.sys.Stdio.Capture.stdout_text()?)? == limit
+        }
+    }
+}
+
+priv fn golden_event_names(output: str) -> str fails { std.json.Bad } {
+    let names = ""
+    for line in output.lines() {
+        let event = std.json.Cursor.new(line).str_or("event", "")?
+        names.push("$event\n")
+    }
+    move names
+}
