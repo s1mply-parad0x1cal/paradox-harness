@@ -50,6 +50,7 @@ full-screen TUI. No inference request is sent until you submit a prompt.
 | `--require-check` | `COMMAND` | Require an exact successful `shell_exec` command for automatic verification |
 | `--require-read` | `PATH` | Require a successful read of the specified path for automatic verification |
 | `--require-edit` | `PATH` | Require a committed edit or write to the specified path for automatic verification |
+| `--require-output` | `SPEC` | Check the complete final answer against one [output contract](#final-answer-validation) |
 | `--verbose-thinking` | *(flag)* | Include scrubbed reasoning text in `--json` `thinking_summary` events |
 | `--model` | `<model-id>` | Default or override model ID (alternative to positional `<model>`) |
 | `--engine-port`, `--port` | `1..65535` | Pin primary `127.0.0.1` inference worker port |
@@ -92,6 +93,7 @@ Headless and `--json` runs enforce deterministic process exit codes:
 - `3`: Verifier returned `Hold`
 - `4`: Context budget exhausted or `--max-turns` reached before completion
 - `5`: Engine transport, HTTP or stream error, including a tool call on an answer-only retry
+- `6`: Final answer failed the requested output contract
 
 With the default thinking policy, a completed stream containing only reasoning and no
 tool calls can use one remaining round to request a visible answer with thinking off.
@@ -136,6 +138,48 @@ and `harness_ctl(verify_subagent)` are advisory model verdicts and cannot supply
 attestation evidence. The verifier receives the task and scrubbed receipts. It has
 no tools or conversation history. Review the actual checks before relying on a
 model verdict.
+
+### Final answer validation
+
+Use `--require-output SPEC` once in `read`, `run`, `headless`, `socket` or `host`.
+It also works with `--worktree` where the mode is supported. This CLI-only check
+is independent of `--verify`. The model receives the prompt, so describe the
+desired format there too.
+
+```sh
+./pdxh read --json --verify --require-read proof.txt --require-output hex:12 \
+  local-coder 'Read proof.txt and return only the 12 hex digits after marker=.'
+```
+
+| Contract | Accepted final answer |
+| --- | --- |
+| `hex:N` | Exactly N ASCII hexadecimal digits, either case. N is 1–65536 in decimal without leading zeros. |
+| `integer` | One or more ASCII digits with an optional leading minus. Leading zeros are allowed. No numeric range check. |
+| `json-object` | One complete JSON object. Arrays, prose and extra documents fail. Apply schema and duplicate-key checks separately. |
+| `exact:VALUE` | The literal value, case-sensitive. Quote the argument in your shell if it contains spaces. |
+| `enum:A,B` | One of 2–16 distinct case-sensitive literals separated by commas. Commas cannot occur within a choice. |
+
+The specification is limited to 2,048 bytes. Use nonempty, single-line literals
+without surrounding whitespace, terminal controls or sensitive values. Never put
+secrets in arguments, which may appear in process listings. Malformed or repeated
+contracts fail with exit 1 before a request.
+
+The check covers the whole visible answer up to 65,536 bytes, before plain output
+adds its line ending. No trimming, extraction or automatic repair occurs. JSON
+allows its own whitespace. Answers that would change during output scrubbing or
+terminal sanitization fail. A mismatch exits 6 with the fixed reason
+`final answer does not match required output`. The rejected answer is withheld,
+the automated verifier is skipped, and any already committed tool changes remain
+in the ledger. Missing or truncated streams retain their engine errors. The
+existing default-thinking recovery for reasoning-only replies remains answer-only.
+
+With a contract, intermediate tool rounds and rejected answers have empty
+`turn_end.assistant_text`. Buffer the final answer until both `run_exit.code`
+and the process exit are 0. If using `--verify`, also require a non-advisory
+`verifier_result` of `Pass`. A valid answer may precede a verifier Hold.
+Format checks alone cannot establish factual correctness or successful tool use.
+A required read proves access to the file. Use a trusted expected value or a
+separate behavioral check to establish that the reported value is correct.
 
 ### Release qualification guidance
 

@@ -11,7 +11,7 @@ pub fn live(model: str, prompt: str, mode: str)
     }
 }
 
-/// Runs non-TUI execution modes (`chat --plain`, `read`, `dry`, `run`, `socket`, `headless`, `host`, `smoke`) and returns deterministic exit codes `0..5`.
+/// Runs non-TUI execution modes (`chat --plain`, `read`, `dry`, `run`, `socket`, `headless`, `host`, `smoke`) and returns deterministic exit codes `0..6`.
 pub fn live_with(model: str, prompt: str, mode: str, config: EffectiveConfig, max_turns: u64, run_verify: bool) -> i32
     needs { Changes, engine.Transport, gate.ApprovalGate, std.sys.Fs, sql.Db, Shell, Verifier, std.sys.Stdio, std.sys.Clock, std.sys.Env,
         std.sys.Random, std.os.Libc, SandboxSys, EventSink, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll }

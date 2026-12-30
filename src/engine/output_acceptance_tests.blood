@@ -1,0 +1,70 @@
+namespace pdxh
+
+test "output contract checks only the final answer and cannot substitute for fresh receipts" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.write_text("$root/a", "0123abcdef89")?
+        let srv = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move srv)
+        let vsrv = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move vsrv)
+        let port = std.sys.Net.local_port(srv)?
+        let vport = std.sys.Net.local_port(vsrv)?
+        let cmd = std.sys.command(std.sys.Fs.resolve("pdxh")?)
+        cmd.cwd = root.clone()
+        cmd.env = .Some(["HOME=$root", "PDXH_ENGINE_PORT=$port", "PDXH_VERIFIER_PORT=$vport", "PDXH_VERIFIER_MODEL=judge"])
+        cmd.args = ["read", "--verify", "--require-read=a", "--json", "--require-output=hex:12", "fixture", "read a"]
+        let read = recovery_read().replace("\"delta\":{", "\"delta\":{\"content\":\"round-prose\",")
+        let good = output_tape("0123abcdef89")
+        let bad = output_tape("The value of marker in proof.txt is 0123abcdef89.")
+        let sent: Vec<str> = []
+        let (code, events, _) = serve_and_drain(cmd, srv, [read.clone(), bad], mut sent)?
+        assert code == 6 && sent.len() == 2 && !events.contains("round-prose") && !events.contains("0123abcdef89")
+        let lines = parse_ndjson_lines(events)?
+        assert (find_event(lines, "tool_receipt") ?? "").contains("\"exit_code\":0")
+        assert find_event(lines, "verifier_result").is_none()
+        let (missing, hold, _) = serve_and_drain(cmd, srv, [good.clone()], mut sent)?
+        assert missing == 3 && hold.contains("\"verdict\":\"Hold\"") && hold.contains("\"port\":0")
+        let (ok, stream, _) = serve_and_verify_drain(cmd, srv, [read.clone(), good.clone()], vsrv, output_tape("Pass"))?
+        assert ok == 0 && stream.contains("\"assistant_text\":\"0123abcdef89\"") && !stream.contains("round-prose")
+        let result = find_event(parse_ndjson_lines(stream)?, "verifier_result") ?? ""
+        assert result.contains("\"advisory\":false") && result.contains("\"verdict\":\"Pass\"")
+        let (failed, verdict, _) = serve_and_verify_drain(cmd, srv, [read, good], vsrv, output_tape("Pass."))?
+        assert failed == 3 && verdict.contains("\"reason\":\"invalid verifier response\"")
+    }
+}
+
+test "output contract preserves recovery tool veto, truncation errors and round budget" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let srv = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move srv)
+        let port = std.sys.Net.local_port(srv)?
+        let cmd = std.sys.command(std.sys.Fs.resolve("pdxh")?)
+        cmd.cwd = root.clone()
+        cmd.env = .Some(["HOME=$root", "PDXH_ENGINE_PORT=$port"])
+        cmd.args = ["headless", "--json", "--require-output=integer", "fixture", "answer"]
+        let sent: Vec<str> = []
+        let (veto, events, _) = serve_and_drain(cmd, srv, [RECOVERY_THOUGHT, write_event("forbidden", "private-argument")], mut sent)?
+        assert veto == 5 && sent.len() == 2 && events.contains(RECOVERY_TOOL_REASON)
+        assert !events.contains("tool_receipt") && !events.contains("private-argument") && !std.sys.Fs.exists("$root/fixture.txt")?
+        let (invalid, stream, _) = serve_and_drain(cmd, srv, [RECOVERY_THOUGHT, output_tape("value = 8")], mut sent)?
+        assert invalid == 6 && sent.len() == 4 && !stream.contains("value =")
+        let (ok, out, _) = serve_and_drain(cmd, srv, [RECOVERY_THOUGHT, output_tape("8")], mut sent)?
+        assert ok == 0 && sent.len() == 6 && out.contains("\"assistant_text\":\"8\"")
+        for tape in [output_tape(""), output_tape("42").replace("\"stop\"", "\"length\""),
+                     "data: {\"choices\":[{\"delta\":{\"content\":\"42\"}}]}\n\n"] {
+            let (fault, log, _) = serve_and_drain(cmd, srv, [tape.clone()], mut sent)?
+            assert fault == 5 && !log.contains("\"assistant_text\":\"42\"")
+        }
+        let (denied, _, _) = serve_and_drain(cmd, srv, [write_event("unapproved", "private-argument")], mut sent)?
+        assert denied == 2 && !std.sys.Fs.exists("$root/fixture.txt")?
+        cmd.args.push("--max-turns=1")
+        let (exhausted, _, _) = serve_and_drain(cmd, srv, [RECOVERY_THOUGHT], mut sent)?
+        assert exhausted == 4
+    }
+}

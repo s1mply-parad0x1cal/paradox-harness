@@ -48,12 +48,12 @@ test "verifier diagnostics distinguish failure reasons without revealing content
     provide { engine.Silent } {
         let length_incomplete = try { let _ = engine.replay(length)?; false } catch {
             engine.Error.Incomplete => true,
-            engine.Error.Cancelled | engine.Error.Limit | engine.Error.Invalid | engine.Error.Transport | engine.Error.RecoveryToolCall => false,
+            engine.Error.Cancelled | engine.Error.Limit | engine.Error.Invalid | engine.Error.Transport | engine.Error.RecoveryToolCall | engine.Error.OutputMismatch => false,
             std.json.Bad { .. } => false,
         }
         let filtered_incomplete = try { let _ = engine.replay(filtered)?; false } catch {
             engine.Error.Incomplete => true,
-            engine.Error.Cancelled | engine.Error.Limit | engine.Error.Invalid | engine.Error.Transport | engine.Error.RecoveryToolCall => false,
+            engine.Error.Cancelled | engine.Error.Limit | engine.Error.Invalid | engine.Error.Transport | engine.Error.RecoveryToolCall | engine.Error.OutputMismatch => false,
             std.json.Bad { .. } => false,
         }
         assert length_incomplete && filtered_incomplete

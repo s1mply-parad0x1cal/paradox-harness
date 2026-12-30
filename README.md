@@ -24,7 +24,7 @@ never touches shell rc files, and runs `pdxh doctor`:
 
 ```sh
 ./scripts/install.sh                                       # Install or upgrade latest release
-./scripts/install.sh --version v1.1.0 --prefix ~/.local/bin
+./scripts/install.sh --version v1.1.1 --prefix ~/.local/bin
 ./scripts/install.sh --from-dist ./dist                    # Offline install from local tarball
 ./scripts/install.sh --uninstall
 ```
@@ -54,7 +54,7 @@ BLOOD_CPU=generic blood build -o ./pdxh
 ```
 
 To build a verified release tarball (`dist/pdxh-<version>-linux-x86_64.tar.gz` + `SHA256SUMS.txt`),
-run `./scripts/package-release.sh --version v1.1.0`.
+run `./scripts/package-release.sh --version v1.1.1`.
 
 > **Ubuntu 24.04+ / Hardened Debian:** If `pdxh doctor` reports `EPERM`/`EACCES` on `sandbox.userns`
 > (`kernel.apparmor_restrict_unprivileged_userns=1`), grant `userns,` via a local AppArmor profile
@@ -78,6 +78,15 @@ Run `./pdxh --help` (or `/help` inside TUI / `--plain` chat) for all modes, flag
 | Tier 1 | `read` | Read-only tools (`fs_read`, `code_search`, `git_inspect`); zero disk spill |
 | Tier 2 | `chat`, `run`, `dry`, `socket`, `headless` | Explicit TTY / `.pdxh/approve.sock` approval (or fail-closed `headless`) |
 | Tier 3 | `host` | Auto-approves workspace writes & sandboxed `shell_exec` (`__sandbox_init` active) |
+
+## Machine-readable answers
+
+For single-turn automation, `--require-output hex:12` accepts exactly 12 hex
+digits. Other [output contracts](docs/reference.md#final-answer-validation)
+cover integers, JSON objects, exact literals and enumerated choices. A mismatch
+withholds the answer and exits 6 without another model call. Combine the flag
+with `--verify` and explicit receipt requirements to check the work. Wait for
+final success before consuming the answer.
 
 ## Release qualification guidance
 
