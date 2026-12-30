@@ -1,7 +1,7 @@
 namespace pdxh
 
 test "invalid projection checksum prefix and offsets fail before indexing" {
-    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
+    provide { std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.Clock.Fixed } {
         ledger.init()?
         let run = fixture_run()
         add_exchange(mut run,"fs_read","id","a longer tool response",0)?
@@ -19,7 +19,7 @@ test "invalid projection checksum prefix and offsets fail before indexing" {
 }
 
 test "version one sessions migrate without replacing frozen bytes" {
-    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
+    provide { std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.Clock.Fixed } {
         ledger.init()?
         ledger.begin("old",1)?
         let entry = std.json.encode(message("user","hello"))
@@ -35,7 +35,7 @@ test "version one sessions migrate without replacing frozen bytes" {
 }
 
 test "anchored compaction handles high and low tokenizer density across multi-step reductions" {
-    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
+    provide { std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.Clock.Fixed } {
         ledger.init()?
         let dense = fixture_run()
         dense.context.limit = 32768
@@ -81,7 +81,7 @@ test "anchored compaction handles high and low tokenizer density across multi-st
 }
 
 test "version one restore re-enables pruned subtree rules and emits one idempotent notice" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.Clock.Fixed } {
         ledger.init()?
         std.sys.write_text("AGENTS.md", "root rule")?
         std.sys.Fs.make_dir_all("sub")?
@@ -115,7 +115,7 @@ test "version one restore re-enables pruned subtree rules and emits one idempote
 }
 
 test "active multi-step turns oversized nested rules and spoofed stamps respect boundaries" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
         ledger.init()?
         let active = fixture_run()
         active.turn = 1
@@ -183,7 +183,7 @@ test "v1.0.0 uncompacted and compacted snapshots preserve seven-tool Zone 0 thro
     assert current_tools.contains("\"action\":{\"type\":\"string\",\"enum\":[\"load_skill\",\"prune_subtask\",\"undo_turn\",\"verify_subagent\"]}")
 
     for compacted in [false, true] {
-        provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
+        provide { std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.Clock.Fixed } {
             ledger.init()?
             let model = Model { id: "local", port: 8123 }
             let prefix = "v1.0.0 frozen prefix\n"

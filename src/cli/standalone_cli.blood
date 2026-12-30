@@ -69,7 +69,7 @@ priv fn run_trust_cli(args: Vec<str>, json: bool) -> i32
     }
 }
 
-priv fn prepare_replay_cli(opts: CliOpts, args: Vec<str>, json: bool) -> Result<(str, bool, u64, EffectiveConfig), str>
+priv fn prepare_replay_cli(opts: CliOptions, args: Vec<str>, json: bool) -> Result<(str, bool, u64, EffectiveConfig), str>
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random, std.os.Libc } {
     if !(args.len() == 2 || (args.len() == 3 && args[2] == "--fault")) {
         std.sys.Stdio.eprintln("usage: pdxh replay [--json] [--max-turns N] <tape> [--fault]")

@@ -74,7 +74,7 @@ priv fn parse_attest_cli(args: Vec<str>) -> ParsedAttestCli fails { AttestError 
 // The SQLite layer opens a writer even for read-only queries. Snapshot the
 // database and its WAL under the workspace lock, leaving both untouched.
 priv fn attest_snapshot(options: AttestOptions) -> AttestationManifest
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, LinuxFs }
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.os.Libc, LinuxFs }
     fails { std.sys.IoError, sql.Error, AttestError } {
     let db = ".pdxh/ledger.db"
     if std.sys.Fs.exists("$db-journal")? { fail AttestError { detail: "ledger requires recovery" } }
@@ -96,7 +96,7 @@ priv fn attest_snapshot(options: AttestOptions) -> AttestationManifest
 }
 
 priv fn attest_command(parsed: ParsedAttestCli) -> i32
-    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, LinuxFs }
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.os.Libc, LinuxFs }
     fails { AttestError, sql.Error, std.sys.IoError } {
     let options = AttestOptions {
         binary: "/proc/self/exe", workspace: ".",
@@ -136,7 +136,7 @@ priv fn attest_command(parsed: ParsedAttestCli) -> i32
 }
 
 priv fn run_attest_cli(arguments: Vec<str>) -> i32
-    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, LinuxFs } {
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.os.Libc, LinuxFs } {
     if arguments.len() == 2 && (arguments[1] == "--help" || arguments[1] == "-h") {
         return write_stdout_line(attest_cli_usage())
     }

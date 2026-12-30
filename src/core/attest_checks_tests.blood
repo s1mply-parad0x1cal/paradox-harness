@@ -7,7 +7,7 @@ priv fn fixture_shell_check(call: str, target: str, raw: str, status: i64, outpu
 }
 
 test "strict attestation requires each exact current shell check and latest failures shadow successes" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges } {
         ledger.init()?
         ledger.begin("test", 1)?
         std.sys.write_text("file", "before")?

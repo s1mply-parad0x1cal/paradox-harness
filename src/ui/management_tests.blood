@@ -1,6 +1,6 @@
 namespace pdxh
 
-priv fn seed_chats(root: str) needs { std.sys.Fs, std.sys.Clock, LinuxFs, std.os.Libc } fails { std.sys.IoError, sql.Error } {
+priv fn seed_chats(root: str) needs { std.sys.Random, std.sys.Fs, std.sys.Clock, LinuxFs, std.os.Libc } fails { std.sys.IoError, sql.Error } {
     std.sys.Fs.create_dir_mode("$root/.pdxh", 448)?
     provide { WorkspaceFs(root), sql.sqlite.Open(".pdxh/ledger.db", .{}) } {
         ledger.init()?

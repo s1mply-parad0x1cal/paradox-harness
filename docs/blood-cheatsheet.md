@@ -1,11 +1,11 @@
-# Write Blood `0.0.26`, Not Rust (`pdxh` Cheatsheet)
+# Write Blood `0.0.28`, Not Rust (`pdxh` Cheatsheet)
 
 High-density delta guide for agents editing `.blood` sources in `paradox-harness`. Consult
 `.toolchain/share/skill/SKILL.md` or `blood guide <topic>` before guessing unfamiliar syntax.
 
 ## Syntax & Ownership Delta Table
 
-| Concept | Write in Blood `0.0.26` | Never Write (Rust/Legacy Trap) |
+| Concept | Write in Blood `0.0.28` | Never Write (Rust/Legacy Trap) |
 | --- | --- | --- |
 | Local bindings | `let n = 0u64` then `n += 1` | `let mut n = 0` (`let mut` rejected) |
 | Closures | `xs.filter { x => x.ok }`, `sql.tx_write({ mut tx => ... })?` | `\|x\| x.ok`, `\|mut tx: sql.Tx\| -> ()` |
@@ -25,11 +25,12 @@ High-density delta guide for agents editing `.blood` sources in `paradox-harness
 - **Root wiring (`provide`):** Keep parsing, policy (`src/gate/policy.blood`), and budgeting pure;
   declare ambient effects in `needs { ... }` and bind layers at `main` or `test` roots:
   ```blood
-  provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier } {
+  provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier } {
       ledger.init()?
       ...
   }
   ```
+- **SQLite providers** — Supply `std.sys.Random.Fixed` for deterministic in-memory fixtures. File-backed production connections use the host randomness provider. Include `source: .Blood` on root grants.
 - **Virtual time vs. `sleep_in_test`:** `blood lint` enforces `sleep_in_test` against wall-clock
   `std.sys.Clock.sleep` in tests. Use `std.sys.Clock.Fixed`, `std.sys.Clock.Test`
   (`Clock.Test.advance(...)`), or `std.sim.SimClock` to intercept virtual time in simulated tests;

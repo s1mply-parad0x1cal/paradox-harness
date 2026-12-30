@@ -53,7 +53,7 @@ priv fn requirement_option(args: Vec<str>, mut i: u64, mut checks: Vec<Requireme
     fail cfg_err("unknown CLI requirement")
 }
 
-priv fn validate_automatic(opts: CliOpts) fails { ConfigError } {
+priv fn validate_automatic(opts: CliOptions) fails { ConfigError } {
     if !opts.verify && opts.requirements.is_empty() { return }
     if !opts.verify || opts.requirements.is_empty() {
         fail cfg_err("CLI --verify requires --require-check, --require-read or --require-edit and vice versa")

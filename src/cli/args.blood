@@ -9,7 +9,7 @@ pub fn engine_port(value: Option<str>) -> u16 fails { Problem } {
     port.to_u16()
 }
 
-priv struct CliOpts {
+priv struct CliOptions {
     plain: bool = false,
     json: bool = false,
     verbose_thinking: bool = false,
@@ -29,7 +29,7 @@ priv fn parse_cli_u64(flag: str, raw: str, min_v: u64, max_v: u64) -> u64 fails 
     n
 }
 
-priv fn worktree_forward_flags(opts: CliOpts) -> Vec<str> {
+priv fn worktree_forward_flags(opts: CliOptions) -> Vec<str> {
     let out: Vec<str> = []
     if opts.plain { out.push("--plain") }
     if opts.json { out.push("--json") }
@@ -86,8 +86,8 @@ priv fn worktree_forward_flags(opts: CliOpts) -> Vec<str> {
     move out
 }
 
-priv fn parse_cli_opts(raw_args: Vec<str>) -> CliOpts fails { ConfigError } {
-    let opts = CliOpts {}
+priv fn parse_cli_opts(raw_args: Vec<str>) -> CliOptions fails { ConfigError } {
+    let opts = CliOptions {}
     let i = 0u64
     let stop_flags = false
     while i < raw_args.len() {

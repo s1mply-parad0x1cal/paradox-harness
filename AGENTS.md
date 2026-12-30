@@ -3,17 +3,17 @@
 Ask the user for approval before starting any live inference run (including local smoke tests and
 verifier calls). Keep automated tests strictly offline and CPU-only.
 
-Read [docs/blood-cheatsheet.md](docs/blood-cheatsheet.md) first for Blood `0.0.26` syntax/effect
+Read [docs/blood-cheatsheet.md](docs/blood-cheatsheet.md) first for Blood `0.0.28` syntax/effect
 deltas, `provide { ... }` / `SimClock` test patterns, and `blood show --sig --docs` discovery.
 
 ## Project & Toolchain
 
-- Single Blood `0.0.26` package (`package.blood`) with modules under `src/` and unit/spec tests in
+- Single Blood `0.0.28` package (`package.blood`) with modules under `src/` and unit/spec tests in
   sibling `*_tests.blood` / `*_spec.blood` files or `tests/`.
 - Bootstrap the pinned compiler via `./scripts/bootstrap-toolchain.sh` (into `.toolchain/`).
   Consult `.toolchain/share/skill/SKILL.md`, `blood guide list`, `blood guide packages`, and
   `blood show --sig <symbol>` before relying on pre-alpha Blood syntax or package APIs.
-- Use Blood `0.0.26`'s out-of-checkout cache (default user cache or external `BLOOD_CACHE_DIR`);
+- Use Blood `0.0.28`'s out-of-checkout cache (default user cache or external `BLOOD_CACHE_DIR`);
   unset any legacy checkout-local `XDG_CACHE_HOME` override.
 - Compile with `BLOOD_CPU=generic`. The single `./pdxh` binary must link dynamically **only**
   against `libc.so.6` and `libm.so.6`.

@@ -7,7 +7,7 @@ priv fn saved_run(id: str) -> Run needs { std.sys.Fs } {
 }
 
 test "checkpoints keep frozen context, skills and compacted tools without runtime authority" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         ledger.init()?
         std.sys.write_text("AGENTS.md", "before")?
         std.sys.Fs.make_dir_all("skills/dev")?
@@ -42,7 +42,7 @@ test "checkpoints keep frozen context, skills and compacted tools without runtim
 }
 
 test "history skips legacy receipts and rejects missing corrupt or conflicting snapshots" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         ledger.init()?
         ledger.begin("legacy", 1)?
         ledger.init()?
@@ -68,7 +68,7 @@ test "history skips legacy receipts and rejects missing corrupt or conflicting s
 }
 
 test "resuming a dry session drops staged bytes and never applies them to disk" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
         ledger.init()?
         let run = saved_run("dry")
         let target = Model { id: "local", port: 8123 }
@@ -90,7 +90,7 @@ data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"create","function":{"
 data: [DONE]
 
 """
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell,
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, NoShell,
         DisabledVerifier, Accept, engine.Silent, engine.Tape("$tape\n\n") } {
         ledger.init()?
         assert engine.Transport.chat("{}")?.calls.len() == 2
@@ -112,7 +112,7 @@ data: [DONE]
 }
 
 test "light turn start avoids rewriting snapshot until turn end and recovers cleanly if interrupted" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
         ledger.init()?
         let run = saved_run("light")
         run.prompts.push(0)
@@ -167,7 +167,7 @@ test "light turn start avoids rewriting snapshot until turn end and recovers cle
 }
 
 test "secret-like filenames are scrubbed in code_search and fs_write/fs_edit diff headers" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
         ledger.init()?
         ledger.begin("secpath", 1)?
         let run = Run { session: "secpath", turn: 1, fs: overlay(), context: freeze() }

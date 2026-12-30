@@ -13,7 +13,7 @@ test "Escape deadline survives frequent SSE ticks and Ctrl C stops a request" {
 }
 
 test "interactive review rejects edits without consent and dry commit retains original turn" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
         ledger.init()?
         ledger.begin("t", 1)?
         std.sys.write_text("a", "base")?
@@ -117,7 +117,7 @@ test "sessions is empty without initialization and does not need an active write
 
 test "line mode sanitizes engine content and verbose reasoning on both descriptors" {
     let tape = "data: {\"choices\":[{\"delta\":{\"content\":\"<think>\\u001b[31mtrace</think>\\u001b[2Janswer\"}}]}\n\ndata: [DONE]\n\n"
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Stdio.Capture, LiveMonitor(true, false),
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.Stdio.Capture, LiveMonitor(true, false),
         engine.Tape(tape), SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
         ledger.init()?
         ledger.begin("s", 1)?
