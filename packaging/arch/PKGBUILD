@@ -1,6 +1,6 @@
 # Maintainer: paradox-harness contributors
 pkgname=pdxh
-pkgver=1.0.0
+pkgver=1.1.0
 pkgrel=1
 pkgdesc="Local-first, kernel-sandboxed coding agent harness written in Blood"
 arch=('x86_64')

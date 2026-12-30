@@ -32,18 +32,26 @@ pub fn split(mut state: Splitter, data: str) -> Chunk {
 pub struct Delta {
     pub id: str = "", pub name: str = "", pub args: str = "",
 }
+@derive(Copy, Eq)
+pub enum VerifierFinish { Normal, Exhausted, Filtered }
+
 pub struct Response {
     pub metrics: Metrics = Metrics {},
     pub state: Splitter = Splitter {}, pub answer: str = "",
-    pub calls: Vec<Delta> = [], pub done: bool = false,
+    pub calls: Vec<Delta> = [], pub done: bool = false, pub verifier_finish: VerifierFinish = .Normal,
     pub thinking_chars: u64 = 0, pub thinking_start_ns: u64 = 0,
     pub thinking_end_ns: u64 = 0, pub thinking_text: str = "",
 }
 
 @derive(Copy)
-pub enum Error { Cancelled, Incomplete, Limit, Invalid, Transport }
+pub enum Error { Cancelled, Incomplete, Limit, Invalid, Transport, RecoveryToolCall }
 
 pub fn event(mut response: Response, data: str) -> str fails { Error, std.json.Bad } {
+    event_with_diagnostics(mut response, data, false)?
+}
+
+/// Parses an SSE event, optionally retaining verifier-only finish diagnostics.
+pub fn event_with_diagnostics(mut response: Response, data: str, diagnostic: bool) -> str fails { Error, std.json.Bad } {
     if response.done { fail .Invalid }
     if data == "[DONE]" {
         if response.state.depth > 0 { fail .Incomplete }
@@ -60,7 +68,14 @@ pub fn event(mut response: Response, data: str) -> str fails { Error, std.json.B
     }
     let .Ok(choice) = try choices.index(0) else { return "" }
     let reason = choice.str_or("finish_reason", "")?
-    if reason == "length" || reason == "content_filter" { fail .Incomplete }
+    if reason == "length" {
+        if diagnostic { response.verifier_finish = .Exhausted; response.done = true; return "" }
+        fail .Incomplete
+    }
+    if reason == "content_filter" {
+        if diagnostic { response.verifier_finish = .Filtered; response.done = true; return "" }
+        fail .Incomplete
+    }
     let .Some(delta) = choice.opt_field("delta")? else { return "" }
     let part = split(mut response.state, delta.str_or("content", "")?)
     response.answer.push(part.answer)

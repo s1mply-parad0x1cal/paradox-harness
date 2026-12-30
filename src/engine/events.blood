@@ -10,7 +10,7 @@ pub service EventSink default SilentEvents {
     fn tool_call(turn: i64, call_id: str, tool: str, gate_label: str)
     fn tool_receipt(turn: i64, call_id: str, tool: str, exit_code: i64, stamp_val: str, elapsed_ms: u64)
     fn compaction(turn: i64, tokens_before: u64, tokens_after: u64, reduction_blake3: str)
-    fn verifier_result(turn: i64, model: str, port: u16, verdict: str, elapsed_ms: u64)
+    fn verifier_result(turn: i64, model: str, port: u16, verdict: Verdict, elapsed_ms: u64, advisory: bool)
     fn turn_end(turn: i64, assistant_text: str, prompt_tokens: u64, cached_tokens: u64, completion_tokens: u64, ttft_ms: u64, total_ms: u64)
     fn run_exit(code: i32, reason: str)
 }
@@ -37,8 +37,8 @@ pub layer SilentEvents: EventSink {
     fn compaction(turn: i64, tokens_before: u64, tokens_after: u64, reduction_blake3: str) {
         let _ = turn; let _ = tokens_before; let _ = tokens_after; let _ = reduction_blake3
     }
-    fn verifier_result(turn: i64, model: str, port: u16, verdict: str, elapsed_ms: u64) {
-        let _ = turn; let _ = model; let _ = port; let _ = verdict; let _ = elapsed_ms
+    fn verifier_result(turn: i64, model: str, port: u16, verdict: Verdict, elapsed_ms: u64, advisory: bool) {
+        let _ = turn; let _ = model; let _ = port; let _ = verdict; let _ = elapsed_ms; let _ = advisory
     }
     fn turn_end(turn: i64, assistant_text: str, prompt_tokens: u64, cached_tokens: u64, completion_tokens: u64, ttft_ms: u64, total_ms: u64) {
         let _ = turn; let _ = assistant_text; let _ = prompt_tokens; let _ = cached_tokens; let _ = completion_tokens; let _ = ttft_ms; let _ = total_ms
@@ -124,8 +124,13 @@ pub layer JsonEventSink(verbose_thinking: bool): EventSink needs { std.sys.Stdio
         emit_ndjson("{\"event\":\"compaction\",\"turn\":$turn,\"tokens_before\":$tokens_before,\"tokens_after\":$tokens_after,\"reduction_blake3\":${std.json.encode(json_clean_line(reduction_blake3))}}")
     }
 
-    fn verifier_result(turn: i64, model: str, port: u16, verdict: str, elapsed_ms: u64) {
-        emit_ndjson("{\"event\":\"verifier_result\",\"turn\":$turn,\"model\":${std.json.encode(json_clean_line(model))},\"port\":$port,\"verdict\":${std.json.encode(json_clean_line(verdict))},\"elapsed_ms\":$elapsed_ms}")
+    fn verifier_result(turn: i64, model: str, port: u16, verdict: Verdict, elapsed_ms: u64, advisory: bool) {
+        let (label, reason) = match verdict {
+            .Pass => ("Pass", ""),
+            .Hold(why) => ("Hold", json_clean_line(why)),
+        }
+        let source = if advisory { "true" } else { "false" }
+        emit_ndjson("{\"event\":\"verifier_result\",\"turn\":$turn,\"model\":${std.json.encode(json_clean_line(model))},\"port\":$port,\"verdict\":${std.json.encode(label)},\"elapsed_ms\":$elapsed_ms,\"advisory\":$source,\"reason\":${std.json.encode(reason)}}")
     }
 
     fn turn_end(turn: i64, assistant_text: str, prompt_tokens: u64, cached_tokens: u64, completion_tokens: u64, ttft_ms: u64, total_ms: u64) {

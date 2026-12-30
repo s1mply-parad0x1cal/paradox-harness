@@ -2,6 +2,49 @@
 
 All notable changes to `paradox-harness` (`pdxh`) are documented in this file.
 
+## [v1.1.0]
+
+### Added
+- `pdxh attest-pr` generates and verifies offline change manifests from Git, committed
+  workspace edits and a fresh successful check. See the [CLI reference](docs/reference.md#offline-change-attestation)
+  for privacy limits and the [contribution guide](CONTRIBUTING.md#self-hosted-commits)
+  for the single-commit workflow and post-squash checks.
+- Configuration and trust model checks now run alongside filesystem tests and offline
+  fixtures for streaming, compaction and structured events.
+
+### Changed
+- Attestations now use `pdxh.attest.v2` and require operator-selected exact
+  successful shell checks after the final mutation. Historical v1 manifests
+  remain available for integrity review and cannot satisfy the provenance gate.
+- Automatic verification requires typed receipt expectations. Interactive model
+  verdicts remain advisory and cannot satisfy attestation requirements.
+- Tool calls use typed arguments and shared authorization rules. Restoring or forking
+  an existing v1.0 session preserves its original tool schemas.
+- Blood modules use one namespace per file. Native tests synchronize on events.
+- PR builds check contributor eligibility before checkout. CI verifies provenance
+  on the PR and again on the resulting commits on `main`.
+
+### Fixed
+- Reasoning-only streams no longer complete with an empty answer. In default mode,
+  the harness can use one remaining round for an answer without executing more tools.
+- A tool request on an answer-only retry now reports
+  `tool call rejected during answer-only recovery`. Headless and JSON runs
+  retain exit 5. The harness rejects the call before dispatch.
+- Automatic receipt verification checks the current operator task. Ambiguous tasks
+  after steering require an explicit verification request.
+
+### Qualification guidance
+- Documented [model pairing recommendations](docs/reference.md#release-qualification-guidance)
+  for general use, supervised work with explicit checks and profiles withheld
+  from qualification. The policy reflects limited live samples on the prior
+  candidate. It leaves model selection and approval gates unchanged.
+
+### Upgrade notes
+- Existing ledgers remain usable. Run a new successful check after the last edit before
+  attesting older work. Earlier receipts lack the required mutation sequence.
+- Use a standalone Git checkout for Git-backed attestation. Absolute export paths
+  require a caller-owned directory with mode `0700`.
+
 ## [v1.0.0] — 2026-12-29 (Public 1.0 Stabilization Release — Blood 0.0.26)
 
 ### Added

@@ -31,8 +31,8 @@ full-screen TUI. No inference request is sent until you submit a prompt.
 ./pdxh trust [status|inspect|approve|revoke]     # Inspect, BLAKE3-approve, or revoke repo config/prompts
 ./pdxh sessions                                  # List saved sessions, fork lineage, tokens & titles
 ./pdxh export [SESSION] --format md|jsonl|json [--out PATH]  # Atomic 0600 session export
-./pdxh attest-pr --base REV [--head REV] [--session ID] [--events NDJSON] [--out PATH]
-./pdxh attest-pr --verify MANIFEST.json [--base REV --head REV]
+./pdxh attest-pr --base REV --require-check COMMAND [--require-check COMMAND ...] [--head REV] [--session ID] [--events NDJSON] [--out PATH]
+./pdxh attest-pr --verify MANIFEST.json [--require-check COMMAND ...] [--base REV --head REV]
 ./pdxh /undo SESSION_ID [TURN]                   # Verify committed bytes & roll back a turn from CLI
 ./pdxh cache [status|clean]                      # Inspect or clean .pdxh/build-cache/ under lock
 ./pdxh doctor [--json] [--require-engine]        # Run local kernel, sandbox, ledger & endpoint checks
@@ -46,7 +46,10 @@ full-screen TUI. No inference request is sent until you submit a prompt.
 | `--plain` | *(flag)* | Line-oriented console mode without full-screen TUI (`chat`, `-c`, `-r`, `--worktree`) |
 | `--json` | *(flag)* | Emit scrubbed single-line NDJSON on `stdout` (`run`, `read`, `headless`, `dry`, `replay`, `doctor`) |
 | `--max-turns` | `1..64` (default `12`, `64` in `replay`) | Maximum streaming model rounds per turn |
-| `--verify` | *(flag)* | Run isolated tool-free receipt verification before exiting the turn |
+| `--verify` | *(flag)* | Require the declared receipt expectations before a separate tool-free task check |
+| `--require-check` | `COMMAND` | Require an exact successful `shell_exec` command for automatic verification |
+| `--require-read` | `PATH` | Require a successful read of the specified path for automatic verification |
+| `--require-edit` | `PATH` | Require a committed edit or write to the specified path for automatic verification |
 | `--verbose-thinking` | *(flag)* | Include scrubbed reasoning text in `--json` `thinking_summary` events |
 | `--model` | `<model-id>` | Default or override model ID (alternative to positional `<model>`) |
 | `--engine-port`, `--port` | `1..65535` | Pin primary `127.0.0.1` inference worker port |
@@ -88,7 +91,85 @@ Headless and `--json` runs enforce deterministic process exit codes:
 - `2`: Permission / approval gate rejected
 - `3`: Verifier returned `Hold`
 - `4`: Context budget exhausted or `--max-turns` reached before completion
-- `5`: Engine transport / HTTP / stream error
+- `5`: Engine transport, HTTP or stream error, including a tool call on an answer-only retry
+
+With the default thinking policy, a completed stream containing only reasoning and no
+tool calls can use one remaining round to request a visible answer with thinking off.
+The retry keeps the original tool schemas. If the parsed reply contains a tool call,
+the harness rejects it before dispatch. No empty assistant message is committed.
+Headless and JSON runs retain exit 5. The `run_exit.reason` field reports
+`tool call rejected during answer-only recovery`. Plain output sends this reason
+to stderr and the interactive UI displays it in the session. Earlier parsing and
+budget failures keep their own diagnostics. Only the default policy (including
+its `auto` alias) uses this retry.
+
+Automatic `--verify` is available in `run`, `socket`, `host`, `headless` and
+`read`, including `--worktree` where supported. It is unavailable in `dry`,
+`chat` and `replay`. Supply at least one typed expectation with `--verify`.
+Repeat or combine `--require-check COMMAND`, `--require-read PATH` and
+`--require-edit PATH` up to 16 distinct expectations. Targets must be trimmed,
+single-line, at most 2,048 bytes, and free of sensitive or redacted values and
+unsafe or flag-like targets. Paths must be workspace-relative.
+
+Every expectation must match a successful receipt before the model verifier runs.
+A command must match exactly and succeed after the last workspace mutation.
+A required read must follow the latest edit of that path. A required edit needs
+a matching committed WAL entry and a net change from the start of the turn.
+When only path expectations are supplied,
+every edited path must have a corresponding edit expectation. The flags never
+execute commands or invoke tools.
+
+For example, `./pdxh run --verify --require-check 'bash scripts/check-pins-and-provenance.sh --pins' MODEL 'Run bash scripts/check-pins-and-provenance.sh --pins'`
+requires the agent to run that command successfully. Choose expectations that cover
+the task and use an execution mode that permits the required tools.
+
+The `verifier_result` event includes `advisory` and `reason`. Model-requested
+checks are advisory. For automated acceptance require a non-advisory `Pass`
+and final exit 0. A Pass has an empty reason. Local rejections use an empty model name and port 0.
+A Hold reports a fixed reason, including missing evidence, invalid replies,
+transport failure, incomplete input, token exhaustion or cancellation.
+Raw verifier responses are never used as error messages.
+
+A bare `/verify` uses the scrubbed prompt from the current turn. After steering,
+give an explicit `/verify TASK` to clarify the revised claim. Interactive `/verify`
+and `harness_ctl(verify_subagent)` are advisory model verdicts and cannot supply
+attestation evidence. The verifier receives the task and scrubbed receipts. It has
+no tools or conversation history. Review the actual checks before relying on a
+model verdict.
+
+### Release qualification guidance
+
+This support policy draws on a small live sample from candidate `3fb8714`.
+It does not certify later builds, restrict model selection or change tool
+permissions. The Qwen models below are Qwen3.5. Thinking refers to `--think`.
+
+| Primary | Verifier | Thinking | Recommended use |
+| --- | --- | --- | --- |
+| Qwen 9B | Qwen 9B | `off` | General purpose |
+| Qwen 9B | Qwen 2B | `off` | Structured, supervised tasks only |
+| Qwen 27B | Qwen 2B | `off` | Structured, supervised tasks only |
+| Gemma 4 12B IT | Qwen 2B | `off` | Structured, supervised tasks only |
+| Qwen 9B | Qwen 2B | `default` | Withheld after an answer-only retry stopped maintenance before the edit |
+| Qwen 9B | Qwen 2B | `verifier` | Withheld after token exhaustion blocked valid checks |
+
+For supervised changes, use `run` or `socket` with explicit approval. The `host`
+mode auto-approves writes and shell commands. Choose a task-specific test before
+starting and require the exact command with `--verify --require-check COMMAND`.
+Add `--require-edit PATH` for each required edit. Require a non-advisory `Pass`
+and final exit 0, then independently review the diff, test coverage and CI.
+Self-hosted changes also require a v2 attestation and independent verification
+of the pins check and change-specific commands. An advisory verdict cannot
+authorize acceptance.
+
+All 66 negative automation trials stopped locally before verifier inference.
+Each thinking-off pairing completed one supervised maintenance task. The
+advisory comparison held the primary at 9B. With thinking off, the 9B verifier
+judged 12 of 12 cases correctly but shares the primary's model and may share
+its mistakes. With thinking off, the 2B verifier gave six false approvals in
+12 calls, accepting an unrelated command and a wrong-file read three times
+each. With verifier thinking enabled, five of 12 calls exhausted the token
+budget. A matched receipt establishes that the required action succeeded.
+Reviewers still decide whether the check proves the requested behaviour.
 
 ### Offline change attestation
 
@@ -107,11 +188,14 @@ database. Neither generation nor verification calls a model.
   and its verified ancestors. Otherwise the latest contributing session supplies the check.
   Provide `--events FILE` with matching NDJSON `session_start` records when a session lacks a
   saved chat checkpoint. The historical Zone 0 digest must agree with any saved checkpoint.
-- The selected session needs a successful `shell_exec` or passing verifier receipt recorded
-  after the last committed workspace mutation, including reversals and dry-run publication.
-  This build adds `verification_stamps` during normal ledger initialization. Older receipts
-  lack the sequence information needed to establish freshness. Run a fresh check before
-  attesting. Reviewers still need to assess whether the check covers the change.
+- Supply one or more `--require-check COMMAND` values when generating and verifying
+  a manifest. Each exact command needs a successful `shell_exec` receipt after the
+  last committed workspace mutation, including reversals and dry-run publication.
+  Run the checks in the selected session after the final edit. Model verdicts cannot
+  replace command receipts. A new additive ledger table, `command_bindings`,
+  binds each eligible command to the original tool argument. Older receipts need
+  a fresh check after upgrade. The reviewer chooses the required commands independently
+  and must assess whether they cover the change.
 - By default JSON goes to stdout and the `Attestation-Digest` trailer to stderr. With
   `--out`, a new mode-0600 file receives the JSON and stdout carries the trailer. Existing
   files are never replaced. Use a new name under `.pdxh/exports/` to keep evidence private.
@@ -119,13 +203,20 @@ database. Neither generation nor verification calls a model.
   caller. The harness stages there for atomic publication even on another filesystem.
   Manifest and event inputs are limited to 4 MiB each.
 
-`--verify FILE` checks canonical `pdxh.attest.v1` JSON, field consistency and the BLAKE3
-digest over the payload without its digest field. Add both `--base` and `--head` to compare
+For a `pdxh.attest.v2` manifest, `--verify FILE` requires at least one
+reviewer-supplied `--require-check COMMAND`. Each supplied command must match a
+manifest receipt exactly. Additional manifest checks are permitted. Verification
+also checks canonical JSON, field consistency and the BLAKE3 digest over the
+payload without its digest field. Historical v1 manifests can be checked for
+integrity without a required command. A warning on stderr identifies this mode.
+They cannot satisfy the v2 provenance policy. Add both `--base` and `--head` to compare
 the paths, modes and blob contents with Git. A `WORKTREE` manifest binds the proposed change
 without a circular dependency on its future commit ID. A commit-based manifest also pins the
 head ID. Verification needs no ledger. It checks integrity, while authorship and the provenance
 of the underlying ledger still rely on the trusted operator. The provenance script checks
-the DCO sign-off. Verify commit signatures separately.
+the DCO sign-off. For pdxh-authored changes, the repository requires the exact
+command `bash scripts/check-pins-and-provenance.sh --pins`; add tailored
+checks for the change. Verify commit signatures separately.
 
 The manifest exposes session IDs, file paths, versions, commit IDs, turn numbers and check
 types. File contents, call IDs, targets, scrubbed summaries and any supplied event stream

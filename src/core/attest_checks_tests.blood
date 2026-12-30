@@ -1,0 +1,73 @@
+namespace pdxh
+
+priv fn fixture_shell_check(call: str, target: str, raw: str, status: i64, output: str)
+    needs { sql.Db } fails { sql.Error } {
+    ledger.record_shell(gate.ToolReceipt { session: "test", turn: 1, call_id: call.clone(), tool: "shell_exec",
+        target: target.clone(), status, output: output.clone() }, raw)?
+}
+
+test "strict attestation requires each exact current shell check and latest failures shadow successes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges } {
+        ledger.init()?
+        ledger.begin("test", 1)?
+        std.sys.write_text("file", "before")?
+        stage_and_commit_wal("test", 1, "edit", "fs_edit", "file", true, "before", "after")?
+        let events = start_event("test", receipt_digest("zone"))
+        let first = ATTEST_FIXTURE_CHECK
+        let second = "blood check"
+        let chosen: Vec<str> = [first.clone(), second.clone()]
+        let empty: Option<AttestationManifest> = try seal_attestation(example_range(), .None, events, [])
+        assert empty.is_none()
+
+        fixture_shell_check("near", first, "$first ", 0, "exit: 0\n")?
+        fixture_shell_check("other", "true", "true", 0, "exit: 0\n")?
+        assert_unattested(.None, events)?
+        fixture_shell_check("first", first, first, 0, "exit: 0\n")?
+        let missing: Option<AttestationManifest> = try seal_attestation(example_range(), .None, events, chosen)
+        assert missing.is_none()
+        fixture_shell_check("second", second, second, 0, "exit: 0\n")?
+
+        let all = seal_attestation(example_range(), .None, events, chosen)?
+        assert all.receipts.len() == 2
+        assert (try verify_attestation_checks(all, [])).is_err()
+        verify_attestation_checks(all, [first.clone()])?
+        verify_attestation_checks(all, [second.clone(), first.clone()])?
+        assert (try verify_attestation_checks(all, ["true"])).is_err()
+        assert (try verify_attestation_checks(all, [first.clone(), first.clone()])).is_err()
+        assert !std.json.encode(all).contains(first) && !std.json.encode(all).contains(second)
+
+        fixture_shell_check("failed", first, first, 1, "exit: 1\n")?
+        assert_unattested(.None, events)?
+        fixture_shell_check("fresh", first, first, 0, "exit: 0\n")?
+        assert seal_attestation(example_range(), .None, events, chosen)?.receipts.len() == 2
+        let _ = sql.exec("UPDATE verification_stamps SET committed_seq=0 WHERE call_id='fresh'", [])?
+        assert_unattested(.None, events)?
+        fixture_shell_check("retargeted", first, first, 0, "exit: 0\n")?
+        let _ = sql.exec("UPDATE tool_receipts SET target='true' WHERE call_id='retargeted'", [])?
+        assert_unattested(.None, events)?
+    }
+}
+
+test "offline attestation verification retains v1 support but applies required checks only to v2" {
+    let file = example_range().files[0].clone()
+    file.intent_count = 1
+    let zone = receipt_digest("zone")
+    let receipt = AttestedReceipt { session: "test", turn: 1, call_id: receipt_digest("shell"),
+        tool: "shell_exec", target: receipt_digest(ATTEST_FIXTURE_CHECK), summary_blake3: receipt_digest("ok") }
+    let manifest = AttestationManifest {
+        schema: "pdxh.attest.v1", pdxh_version: VERSION, base_commit: example_range().base.clone(),
+        head_commit: "WORKTREE", zone0_blake3: zone.clone(), sessions: [AttestedSession { session: "test", zone0_blake3: zone }],
+        files: [move file], receipts: [receipt.clone()], attestation_blake3: "",
+    }
+    manifest.attestation_blake3 = compute_attestation_digest(manifest)
+    let historical = verify_attestation_json(std.json.encode(manifest))?
+    verify_attestation_checks(historical, [])?
+    assert (try verify_attestation_checks(historical, [ATTEST_FIXTURE_CHECK])).is_err()
+
+    manifest.schema = "pdxh.attest.v2"
+    manifest.receipts.push(receipt.clone())
+    manifest.receipts[1].turn = 2
+    manifest.receipts[1].call_id = receipt_digest("second")
+    manifest.attestation_blake3 = compute_attestation_digest(manifest)
+    assert (try verify_attestation_json(std.json.encode(manifest))).is_err()
+}

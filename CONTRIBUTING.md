@@ -59,14 +59,17 @@ one `Attestation-Digest` trailer and one matching first-party manifest. Consolid
 intermediate commits before generating evidence. Remove superseded manifests from the
 proposed change and leave existing history under `attestations/` intact. Build
 `./pdxh` before checking provenance. In a standalone checkout, finish the edits and record a
-successful check after the final mutation. Close the session, then generate the manifest
+successful `bash scripts/check-pins-and-provenance.sh --pins` shell check after
+the final mutation. Run any additional checks appropriate to the change. Close
+the session, then generate the manifest
 **before** adding its file to the commit.
 
 ```sh
 proof=.pdxh/exports/change.json
-trailer=$(./pdxh attest-pr --base HEAD --out "$proof") || exit 1
+required='bash scripts/check-pins-and-provenance.sh --pins'
+trailer=$(./pdxh attest-pr --base HEAD --require-check "$required" --out "$proof") || exit 1
 digest=${trailer#Attestation-Digest: }
-./pdxh attest-pr --verify "$proof" || exit 1
+./pdxh attest-pr --verify "$proof" --require-check "$required" || exit 1
 printf '%s\n' "$trailer"
 mkdir -p attestations
 cp -n "$proof" "attestations/$digest.json"
@@ -76,6 +79,15 @@ git add -- "attestations/$digest.json"
 Review the manifest for sensitive paths and session identifiers. Stage the exact attested
 changes alongside it and include the printed trailer with the five above in the signed-off
 commit. CI reads the manifest from that commit and compares the parent and commit in Git.
+The provenance gate independently requires the exact command
+`bash scripts/check-pins-and-provenance.sh --pins` in the v2 manifest and a
+successful receipt after the final mutation. Include additional `--require-check`
+arguments during generation and verification for relevant checks. Reviewers
+must supply at least one independently selected command for v2 verification.
+The manifest may contain additional checks. Reviewers should assess coverage. Interactive model verdicts
+cannot satisfy this requirement. Historical v1 manifests are for integrity review
+only and cannot satisfy the gate.
+
 The only excluded path is that newly added regular, non-executable, byte-exact manifest.
 Generate the pre-commit `WORKTREE` manifest as shown above so a squash can change the commit
 ID. Regenerate after any change to the base or files. Never submit the ledger or raw events.
@@ -89,7 +101,8 @@ building. Maintainers must confirm the post-merge check passed before releasing.
 For a detached local check of a single commit, pass `--attestation FILE` to
 `scripts/check-pins-and-provenance.sh --provenance --base HEAD^ --head HEAD`. CI still
 requires the committed file for self-hosted changes. Other harnesses retain the five-trailer
-policy. Optional digest trailers are syntax checked. See [the CLI reference](docs/reference.md#offline-change-attestation)
+policy. Optional digest trailers are syntax checked. A detached manifest from
+another harness must satisfy the same v2 pins requirement. See [the CLI reference](docs/reference.md#offline-change-attestation)
 for session selection, historical NDJSON, receipt freshness and the limits of offline verification.
 
 ### C. Approved Multi-Harness Roster

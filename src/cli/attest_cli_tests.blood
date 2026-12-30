@@ -1,13 +1,22 @@
 namespace pdxh
 
 test "attest-pr requires unambiguous option pairs and rejects injection" {
-    let parsed = parse_attest_cli(["attest-pr", "--base=HEAD", "--session", "s", "--out", "proof.json"])?
+    let parsed = parse_attest_cli(["attest-pr", "--base=HEAD", "--session", "s", "--out", "proof.json", "--require-check", "bash -n sample", "--require-check=blood check"])?
+    assert parsed.required_checks == ["bash -n sample", "blood check"]
     assert parsed.base_revision == "HEAD" && parsed.session_filter == .Some("s") && parsed.out_path == "proof.json"
     assert parse_attest_cli(["attest-pr", "--verify", "././proof.json"])?.verify_path == "proof.json"
     assert (try parse_attest_cli(["attest-pr", "--verify", ".//proof.json"])).is_err()
     let checked = parse_attest_cli(["attest-pr", "--verify=proof.json", "--head", "HEAD", "--base", "v1.0.0"])?
     assert checked.head_revision == .Some("HEAD") && checked.verify_path == "proof.json"
+    let too_many: Vec<str> = ["attest-pr", "--verify", "file"]
+    for i in 0..17 { too_many.push("--require-check=bash -n check$i.sh") }
+    assert (try parse_attest_cli(too_many)).is_err()
     let cases: Vec<Vec<str>> = [
+        ["attest-pr", "--base", "HEAD"],
+        ["attest-pr", "--verify", "file", "--require-check", "bash -n sample", "--require-check=bash -n sample"],
+        ["attest-pr", "--verify", "file", "--require-check= bash -n sample"],
+        ["attest-pr", "--verify", "file", "--require-check=printf [redacted]"],
+        ["attest-pr", "--verify", "file", "--require-check=--help"],
         ["attest-pr"], ["attest-pr", "--base=--help"], ["attest-pr", "--base", "HEAD", "--base", "HEAD"],
         ["attest-pr", "--verify", "file", "--head", "HEAD"], ["attest-pr", "--verify", "file", "--out", "path"],
         ["attest-pr", "--verify", "file", "--session", "s"], ["attest-pr", "--base", "HEAD", "--events", ""],
@@ -47,7 +56,7 @@ priv fn run_provenance_fixture(root: str, base: str, detached: str) -> bool
     out.status == .Code(0)
 }
 
-priv fn check_manifest_commit(root: str, base: str, manifest_path: str, digest: str)
+priv fn check_manifest_commit(root: str, base: str, manifest_path: str, digest: str, other_path: str, other_digest: str)
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let msg = """
 Attested test change
@@ -59,6 +68,13 @@ Verification-Receipt: offline test
 Attestation-Digest: $digest
 Signed-off-by: Test <test@example.invalid>
 """
+    let _ = attest_test_git(root, ["commit", "--amend", "-q", "-m", msg.replace(digest, other_digest)])?
+    assert !run_provenance_fixture(root, base, other_path)?
+    let foreign_attested = msg.replace("pdxh/1.0.0", "codex-cli")
+    let _ = attest_test_git(root, ["commit", "--amend", "-q", "-m", foreign_attested.replace(digest, other_digest)])?
+    assert !run_provenance_fixture(root, base, other_path)?
+    let _ = attest_test_git(root, ["commit", "--amend", "-q", "-m", foreign_attested])?
+    assert run_provenance_fixture(root, base, manifest_path)?
     let _ = attest_test_git(root, ["commit", "--amend", "-q", "-m", msg.clone()])?
     assert !run_provenance_fixture(root, base, "")?
     assert run_provenance_fixture(root, base, manifest_path)?

@@ -87,15 +87,9 @@ jobs:
 
       - name: Smoke-test release packaging and installer
         run: |
-          ./scripts/package-release.sh --skip-checks --version ci-smoke
-          ./scripts/install.sh --from-dist dist --prefix /tmp/pdxh-ci/prefix/bin
+          ./scripts/check-release-package.sh /tmp/pdxh-ci/prefix
           /tmp/pdxh-ci/prefix/bin/pdxh --version
           /tmp/pdxh-ci/prefix/bin/pdxh doctor
-          test -f /tmp/pdxh-ci/prefix/share/pdxh/docs/architecture.md
-          test -f /tmp/pdxh-ci/prefix/share/pdxh/docs/reference.md
-          test -f /tmp/pdxh-ci/prefix/share/pdxh/templates/prompts/review.md
-          test -f /tmp/pdxh-ci/prefix/share/pdxh/templates/prompts/commit-msg.md
-          test -f /tmp/pdxh-ci/prefix/share/pdxh/templates/prompts/audit.md
           mkdir -p /tmp/pdxh-ci/clean-home /tmp/pdxh-ci/clean-ws /tmp/pdxh-ci/sys-bin /tmp/pdxh-ci/sys-usr/share/pdxh
           PROMPTS_PREFIX="$(cd /tmp/pdxh-ci/clean-ws && printf '/prompts\n/quit\n' | env -i PATH="/usr/bin:/bin" HOME="/tmp/pdxh-ci/clean-home" /tmp/pdxh-ci/prefix/bin/pdxh --plain chat local-offline)"
           grep -Fq '/review [system]' <<<"$PROMPTS_PREFIX"
@@ -108,4 +102,4 @@ jobs:
           grep -Fq '/review [system]' <<<"$PROMPTS_SYS"
           grep -Fq '/commit-msg [system]' <<<"$PROMPTS_SYS"
           grep -Fq '/audit [system]' <<<"$PROMPTS_SYS"
-          rm -rf dist /tmp/pdxh-ci
+          rm -rf /tmp/pdxh-ci

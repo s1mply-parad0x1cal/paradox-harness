@@ -24,7 +24,7 @@ never touches shell rc files, and runs `pdxh doctor`:
 
 ```sh
 ./scripts/install.sh                                       # Install or upgrade latest release
-./scripts/install.sh --version v1.0.0 --prefix ~/.local/bin
+./scripts/install.sh --version v1.1.0 --prefix ~/.local/bin
 ./scripts/install.sh --from-dist ./dist                    # Offline install from local tarball
 ./scripts/install.sh --uninstall
 ```
@@ -54,7 +54,7 @@ BLOOD_CPU=generic blood build -o ./pdxh
 ```
 
 To build a verified release tarball (`dist/pdxh-<version>-linux-x86_64.tar.gz` + `SHA256SUMS.txt`),
-run `./scripts/package-release.sh --version v1.0.0`.
+run `./scripts/package-release.sh --version v1.1.0`.
 
 > **Ubuntu 24.04+ / Hardened Debian:** If `pdxh doctor` reports `EPERM`/`EACCES` on `sandbox.userns`
 > (`kernel.apparmor_restrict_unprivileged_userns=1`), grant `userns,` via a local AppArmor profile
@@ -79,6 +79,18 @@ Run `./pdxh --help` (or `/help` inside TUI / `--plain` chat) for all modes, flag
 | Tier 2 | `chat`, `run`, `dry`, `socket`, `headless` | Explicit TTY / `.pdxh/approve.sock` approval (or fail-closed `headless`) |
 | Tier 3 | `host` | Auto-approves workspace writes & sandboxed `shell_exec` (`__sandbox_init` active) |
 
+## Release qualification guidance
+
+For general use, choose Qwen3.5 9B for both roles with `--think off`. For
+supervised tasks with explicit checks, the 2B verifier can be paired with
+Qwen3.5 9B, Qwen3.5 27B or Gemma 4 12B IT with thinking off. Keep the
+9B → 2B default and verifier-only thinking profiles out of release decisions.
+
+These recommendations cover a limited sample on the prior candidate. Model
+selection and tool permissions remain independent. See the
+[qualification guidance](docs/reference.md#release-qualification-guidance)
+for evidence, review requirements and limits.
+
 ## Architecture Overview
 
 <p align="center">
@@ -95,7 +107,8 @@ Run `./pdxh --help` (or `/help` inside TUI / `--plain` chat) for all modes, flag
 - **Zero-Dependency Kernel Sandbox & Split Verifier:** Runs `shell_exec` and `!cmd` inside private
   `user`/`mount`/`pid`/`net`/`ipc`/`uts` namespaces with secret masks and x86-64 `seccomp`-BPF,
   isolates `git_inspect` inside read-only `__git_sandbox`, and routes tool-free receipt verification
-  to `PDXH_VERIFIER_PORT` / `PDXH_VERIFIER_MODEL`.
+  to `PDXH_VERIFIER_PORT` / `PDXH_VERIFIER_MODEL`. Offline change attestations
+  require fresh, operator-selected shell check receipts.
 
 ## Documentation & Governance
 

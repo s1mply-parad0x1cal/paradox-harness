@@ -24,12 +24,17 @@ priv fn wire_messages(entries: Vec<str>) -> str {
 
 /// Serializes the OpenAI-compatible streaming chat payload from frozen Zone 0 (`prefix` + `tools`), projected Zone 1 history, and `output_budget`; returns `""` when budget is exhausted.
 pub fn request(c: Context, model: str) -> str {
+    round_request(c, model, false)
+}
+
+priv fn round_request(c: Context, model: str, final_only: bool) -> str {
     let output = output_budget(c, estimate(c))
     if output == 0 { return "" }
     let history = wire_messages(projected(c))
     let system = std.json.encode(c.prefix)
     let name = std.json.encode(model)
-    let profile = if c.thinking == "on" { "\"enable_thinking\":true," }
+    let profile = if final_only { "\"enable_thinking\":false," }
+        else if c.thinking == "on" { "\"enable_thinking\":true," }
         else if c.thinking != "default" { "\"enable_thinking\":false," } else { "" }
     "{${profile}\"model\":$name,\"stream\":true,\"temperature\":0,\"stream_options\":{\"include_usage\":true},\"max_tokens\":$output,\"messages\":[{\"role\":\"system\",\"content\":$system}$history],\"tools\":${c.tools}}"
 }
@@ -74,8 +79,19 @@ pub fn decode_call(d: engine.Delta) -> Call fails { std.json.Bad, Problem } {
 pub fn exchange_ev(mut run: Run, model: str) -> Option<str>
     needs { Changes, engine.Transport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db, EventSink }
     fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
+    let final_only = false
+    exchange_round(mut run, model, mut final_only, false)?
+}
+
+priv const RECOVERY_TOOL_REASON: str = "tool call rejected during answer-only recovery"
+
+// Only the live loops may spend a remaining round recovering a missing final answer.
+// Keep the tool schema frozen and reject every call on that answer-only round.
+priv fn exchange_round(mut run: Run, model: str, mut final_only: bool, can_retry: bool) -> Option<str>
+    needs { Changes, engine.Transport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db, EventSink }
+    fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
     let ev_t = if run.event_turn > 0 { run.event_turn } else { run.turn }
-    let body = request(run.context, model)
+    let body = if final_only { round_request(run.context, model, true) } else { request(run.context, model) }
     if body.is_empty() { fail engine.Error.Limit }
     let reply = engine.Transport.chat(body)?
     let prev_verifier = run.context.metrics.verifier.clone()
@@ -95,7 +111,18 @@ pub fn exchange_ev(mut run: Run, model: str) -> Option<str>
     let comp_tok = if reply.metrics.usage is .Some(u) { u.generated } else { 0u64 }
     let ttft_ms = reply.metrics.first_ns / 1000000
     let total_ms = reply.metrics.elapsed_ns / 1000000
+    if final_only && !reply.calls.is_empty() { fail engine.Error.RecoveryToolCall }
     if reply.calls.is_empty() {
+        if reply.answer.trim().is_empty() {
+            if !can_retry || final_only || reply.thinking_chars == 0 || run.context.thinking != "default" {
+                fail engine.Error.Incomplete
+            }
+            EventSink.turn_end(ev_t, "", prompt_tok, cached_tok, comp_tok, ttft_ms, total_ms)
+            // The smoke driver supplies its own next-step hint until the check succeeds.
+            if run.smoke && run.phase < 3 { return .Some("") }
+            final_only = true
+            return .None
+        }
         run.context.messages.push(message("assistant", reply.answer))
         sync_token_cache(mut run.context)
         EventSink.turn_end(ev_t, reply.answer, prompt_tok, cached_tok, comp_tok, ttft_ms, total_ms)
@@ -153,7 +180,7 @@ pub fn exchange_ev(mut run: Run, model: str) -> Option<str>
     .None
 }
 
-pub fn exchange(mut run: Run, model: str) -> Option<str>
+priv fn exchange(mut run: Run, model: str) -> Option<str>
     needs { Changes, engine.Transport, std.sys.Fs, gate.ApprovalGate, Shell, Verifier, sql.Db }
     fails { engine.Error, std.json.Bad, Problem, std.sys.IoError, sql.Error } {
     provide { SilentEvents } { exchange_ev(mut run, model)? }

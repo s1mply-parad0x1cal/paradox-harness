@@ -17,6 +17,7 @@ priv fn run_live_guarded(model: str, prompt: str, mode: str, eff: EffectiveConfi
     try { live_with(model, prompt, mode, eff, max_turns, run_verify)? } catch {
         Problem.Denied => { reason = "permission or approval gate rejected"; 2i32 },
         engine.Error.Limit => { reason = "context budget exhausted or max_turns reached"; 4i32 },
+        engine.Error.RecoveryToolCall => { reason = RECOVERY_TOOL_REASON; 5i32 },
         engine.Error.Transport | engine.Error.Incomplete | engine.Error.Invalid | engine.Error.Cancelled => { reason = "engine transport or stream error"; 5i32 },
         std.json.Bad { .. } => { reason = "invalid engine JSON"; 5i32 },
         Problem.Outside | Problem.TooLarge | Problem.Stale | Problem.Ambiguous | Problem.Invalid | Problem.Missing | Problem.Conflict => { reason = "workspace or request error"; 1i32 },
@@ -101,7 +102,7 @@ priv fn execute_replay_json(tape: str, fault: bool, turns: u64, eff: EffectiveCo
     let reason = "completed"
     let exit_code = try { let _ = simulate_with(tape, fault, turns, eff)?; 0i32 } catch {
         engine.Error.Limit => { reason = "context budget exhausted or max_turns reached"; 4i32 },
-        engine.Error.Transport | engine.Error.Incomplete | engine.Error.Invalid | engine.Error.Cancelled => { reason = "engine stream error"; 5i32 },
+        engine.Error.Transport | engine.Error.Incomplete | engine.Error.Invalid | engine.Error.Cancelled | engine.Error.RecoveryToolCall => { reason = "engine stream error"; 5i32 },
         std.json.Bad { .. } => { reason = "invalid JSON in stream"; 5i32 },
         Problem.Denied => { reason = "permission gate rejected"; 2i32 },
         Problem.Outside | Problem.TooLarge | Problem.Stale | Problem.Ambiguous | Problem.Invalid | Problem.Missing | Problem.Conflict => { reason = "replay request error"; 1i32 },

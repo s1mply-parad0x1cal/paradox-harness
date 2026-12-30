@@ -1,0 +1,81 @@
+namespace pdxh
+
+// A post-edit check is usable only if the execution path recorded the actual
+// command atomically with a stamp covering the latest workspace publication.
+priv fn fresh_command(r: gate.ToolReceipt) -> bool needs { sql.Db } fails { sql.Error } {
+    if !valid_check_command(r.target) || !r.output.starts_with("exit: 0\n") { return false }
+    let digest = ledger.digest(std.bytes.of_str(r.target))
+    sql.scalar<i64>("""
+SELECT count(*) FROM verification_stamps v
+JOIN command_bindings b USING(session,turn,call_id)
+WHERE v.session=? AND v.turn=? AND v.call_id=? AND b.command_digest=?
+AND v.committed_seq=(SELECT COALESCE(MAX(seq),0) FROM mutation_intents WHERE state='COMMITTED')
+""", [sql.text(r.session), sql.int(r.turn), sql.text(r.call_id), sql.text(digest)])? == 1
+}
+
+priv fn current_read(r: gate.ToolReceipt) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("""
+SELECT count(*) FROM verification_stamps
+WHERE session=? AND turn=? AND call_id=? AND committed_seq >=
+ (SELECT COALESCE(MAX(seq),0) FROM mutation_intents WHERE target_path=? AND state='COMMITTED')
+""", [sql.text(r.session), sql.int(r.turn), sql.text(r.call_id), sql.text(r.target)])? == 1
+}
+
+priv fn published_edit(r: gate.ToolReceipt) -> bool needs { sql.Db } fails { sql.Error } {
+    let before = sql.scalar<str>("""
+SELECT COALESCE((SELECT expected_blake3 FROM mutation_intents
+WHERE session=? AND turn=? AND target_path=? AND state='COMMITTED' ORDER BY seq LIMIT 1),'')
+""", [sql.text(r.session), sql.int(r.turn), sql.text(r.target)])?
+    if before.is_empty() { return false }
+    sql.scalar<i64>("""
+SELECT count(*) FROM mutation_intents
+WHERE session=? AND turn=? AND call_id=? AND undo=0 AND seq=
+ (SELECT MAX(seq) FROM mutation_intents WHERE target_path=? AND state='COMMITTED')
+AND expected_blake3!=new_blake3 AND new_blake3!=?
+""", [sql.text(r.session), sql.int(r.turn), sql.text(r.call_id), sql.text(r.target), sql.text(before)])? == 1
+}
+
+// Rows are current-turn receipts, newest first. Never use an earlier read
+// to prove the contents of a path that was subsequently edited.
+priv fn requirement_met(item: Requirement, rows: Vec<gate.ToolReceipt>) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    for r in rows {
+        if r.target != item.target { continue }
+        let changed = r.tool == "fs_write" || r.tool == "fs_edit"
+        match item.action {
+            .Check => { if r.tool == "shell_exec" { return fresh_command(r)? } },
+            .Read => {
+                if changed { return false }
+                if r.tool == "fs_read" { return current_read(r)? }
+            },
+            .Edit => { if changed { return published_edit(r)? } },
+        }
+    }
+    false
+}
+
+priv fn unmet_requirement(checks: Vec<Requirement>, rows: Vec<gate.ToolReceipt>) -> Option<str>
+    needs { sql.Db } fails { sql.Error } {
+    if ledger.unresolved()?.is_some() { return .Some("pending workspace mutation") }
+    let has_command = false
+    for item in checks {
+        if !requirement_met(item, rows)? {
+            return .Some(match item.action {
+                .Check => "missing exact successful check after the final mutation",
+                .Read => "missing current read of required path",
+                .Edit => "missing committed edit of required path",
+            })
+        }
+        if item.action == .Check { has_command = true }
+    }
+    // A read-only expectation cannot certify unrelated workspace changes.
+    if !has_command {
+        for r in rows {
+            if (r.tool == "fs_write" || r.tool == "fs_edit") &&
+                !checks.contains(Requirement { action: .Edit, target: r.target.clone() }) {
+                return .Some("edit outside required paths")
+            }
+        }
+    }
+    .None
+}

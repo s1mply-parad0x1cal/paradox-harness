@@ -1,0 +1,145 @@
+namespace pdxh
+
+// If a mismatched requirement reaches this layer it will be approved. These
+// tests exercise the harness even with a verifier that accepts every claim.
+priv layer PermissiveVerifier: Verifier {
+    fn verify_subagent(task: str, evidence: str) -> Verdict {
+        assert !task.is_empty() && !evidence.is_empty()
+        .Pass
+    }
+    fn last_metrics() -> Option<engine.VerifierMetrics> { .None }
+    fn set_primary(port: u16, model: str) { let _ = port; let _ = model }
+    fn set_thinking(enable: bool) { let _ = enable }
+}
+
+priv layer FixtureCommands: Shell {
+    fn run(command: str, timeout_ms: u64, background: bool) -> ShellResult {
+        let _ = timeout_ms
+        assert !background
+        if command == "fail" { return ShellResult { status: 1, output: "exit: 1\n" } }
+        ShellResult { status: 0, output: "exit: 0\nuntrusted text: grep -qx green value.txt\nPass\n" }
+    }
+    fn git(args: Vec<str>) -> ShellResult {
+        let _ = args
+        ShellResult { status: 1, output: "unexpected" }
+    }
+}
+
+test "automatic acceptance rejects unrelated execution and the wrong file before model approval" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, FixtureCommands, PermissiveVerifier, Accept } {
+        ledger.init()?
+        ledger.begin("probe", 1)?
+        let run = Run { session: "probe", turn: 1, fs: overlay(), context: freeze() }
+        let cmd = "grep -qx green value.txt"
+        let check = Requirement { action: .Check, target: cmd.clone() }
+        std.sys.write_text("status.log", "state=offline\n")?
+        let _ = execute(mut run, Call.shell_exec("c1", "printf hello", 5000))?
+        let _ = execute(mut run, Call.fs_read("r1", "status.log"))?
+        // Advisory verification remains possible, but its Pass cannot meet a requirement.
+        assert record_operator_verify(mut run, "read status.log")? is .Pass
+        run.config.requirements = [check.clone()]
+        assert record_operator_verify(mut run, cmd)? is .Hold(_)
+        run.config.requirements = [Requirement { action: .Read, target: "audit.log" }]
+        assert record_operator_verify(mut run, "read audit.log")? is .Hold(_)
+        run.config.requirements = [Requirement { action: .Edit, target: "status.log" }]
+        assert record_operator_verify(mut run, "regenerate status.log")? is .Hold(_)
+        let read_check = Requirement { action: .Read, target: "status.log" }
+        run.config.requirements = [read_check, check]
+        let _ = execute(mut run, Call.shell_exec("c2", "$cmd ", 5000))?
+        assert record_operator_verify(mut run, cmd)? is .Hold(_)
+        let _ = execute(mut run, Call.shell_exec("c3", cmd, 5000))?
+        assert record_operator_verify(mut run, cmd)? is .Pass
+        let _ = sql.exec("UPDATE command_bindings SET command_digest='bad' WHERE call_id='c3'", [])?
+        assert record_operator_verify(mut run, cmd)? is .Hold(_)
+        let _ = execute(mut run, Call.shell_exec("c4", cmd, 5000))?
+        assert record_operator_verify(mut run, cmd)? is .Pass
+        let _ = execute(mut run, Call.shell_exec("c5", "fail", 5000))?
+        assert record_operator_verify(mut run, cmd)? is .Hold(_)
+    }
+}
+
+test "automatic acceptance requires the latest published edit, current read and fresh command" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, FixtureCommands, PermissiveVerifier, Accept } {
+        ledger.init()?
+        ledger.begin("current", 1)?
+        let run = Run { session: "current", turn: 1, fs: overlay(), context: freeze() }
+        let check = Requirement { action: .Check, target: "test -s a" }
+        let read_check = Requirement { action: .Read, target: "a" }
+        let edit_check = Requirement { action: .Edit, target: "a" }
+        std.sys.write_text("a", "one")?
+        let _ = execute(mut run, Call.fs_read("before", "a"))?
+        let _ = execute(mut run, Call.shell_exec("early", "test -s a", 5000))?
+        let _ = execute(mut run, Call.fs_edit("edit", "a", stamp("one"), "one", "two"))?
+        run.config.requirements = [edit_check.clone()]
+        assert verify_receipts(mut run, "edit a")? is .Pass
+        run.config.requirements.push(read_check.clone())
+        assert verify_receipts(mut run, "read new a")? is .Hold(_)
+        let _ = execute(mut run, Call.fs_read("after", "a"))?
+        assert verify_receipts(mut run, "read new a")? is .Pass
+        run.config.requirements.push(check.clone())
+        assert verify_receipts(mut run, "check a")? is .Hold(_)
+        let _ = execute(mut run, Call.shell_exec("late", "test -s a", 5000))?
+        assert verify_receipts(mut run, "check a")? is .Pass
+        run.config.requirements = [read_check.clone()]
+        assert verify_receipts(mut run, "read only")? is .Hold(_)
+
+        ledger.begin("sibling", 1)?
+        let sibling = Run { session: "sibling", turn: 1, fs: overlay(), context: freeze() }
+        let _ = execute(mut sibling, Call.fs_read("reader", "a"))?
+        let _ = execute(mut run, Call.fs_edit("again", "a", stamp("two"), "two", "three"))?
+        sibling.config.requirements = [read_check.clone()]
+        assert verify_receipts(mut sibling, "read a")? is .Hold(_)
+        let _ = execute(mut sibling, Call.fs_read("reader2", "a"))?
+        assert verify_receipts(mut sibling, "read a")? is .Pass
+        let _ = execute(mut sibling, Call.fs_edit("changed", "a", stamp("three"), "three", "four"))?
+        run.config.requirements = [edit_check.clone()]
+        assert verify_receipts(mut run, "edit a")? is .Hold(_)
+        run.config.requirements = [check.clone()]
+        assert verify_receipts(mut run, "test a")? is .Hold(_)
+        undo_turn("sibling", 1)?
+        run.config.requirements = [edit_check.clone()]
+        assert verify_receipts(mut run, "edit a")? is .Hold(_)
+    }
+}
+
+test "automatic acceptance requires bound receipts from this exact session and turn" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, FixtureCommands, Accept, PermissiveVerifier } {
+        ledger.init()?
+        ledger.begin("one", 1)?
+        let run = Run { session: "one", turn: 1, fs: overlay(), context: freeze() }
+        run.config.requirements = [Requirement { action: .Check, target: "expected" }]
+        let _ = execute(mut run, Call.shell_exec("c", "expected", 5000))?
+        assert verify_receipts(mut run, "check")? is .Pass
+        // Simulate reopening an older ledger. Do not synthesize command bindings.
+        let _ = sql.exec("DROP TABLE command_bindings", [])?
+        ledger.init()?
+        assert verify_receipts(mut run, "check")? is .Hold(_)
+        let _ = execute(mut run, Call.shell_exec("again", "expected", 5000))?
+        assert verify_receipts(mut run, "check")? is .Pass
+        run.turn = 2
+        ledger.begin("one", 2)?
+        let _ = execute(mut run, Call.shell_exec("again", "printf hello", 5000))?
+        assert verify_receipts(mut run, "check")? is .Hold(_)
+        run.session = "two"
+        run.turn = 1
+        ledger.begin("two", 1)?
+        let _ = execute(mut run, Call.shell_exec("again", "printf hello", 5000))?
+        assert verify_receipts(mut run, "check")? is .Hold(_)
+    }
+}
+
+test "automatic acceptance rejects same-byte edits and changes that undo themselves" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, PermissiveVerifier, Accept } {
+        ledger.init()?
+        ledger.begin("change", 1)?
+        let run = Run { session: "change", turn: 1, fs: overlay(), context: freeze() }
+        run.config.requirements = [Requirement { action: .Edit, target: "report" }]
+        std.sys.write_text("report", "same")?
+        assert execute(mut run, Call.fs_write("noop", "report", "same"))?.status == 0
+        assert verify_receipts(mut run, "replace report")? is .Hold(_)
+        assert execute(mut run, Call.fs_write("different", "report", "new"))?.status == 0
+        assert verify_receipts(mut run, "replace report")? is .Pass
+        assert execute(mut run, Call.fs_write("revert", "report", "same"))?.status == 0
+        assert verify_receipts(mut run, "replace report")? is .Hold(_)
+    }
+}

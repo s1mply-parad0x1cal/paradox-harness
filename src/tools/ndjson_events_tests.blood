@@ -185,7 +185,7 @@ test "json NDJSON stream scrubs secrets and ANSI omits raw thinking by default e
         let c3 = std.sys.command(bin)
         c3.cwd = root.clone()
         c3.env = .Some(v_env)
-        c3.args = ["headless", "--json", "--verify", "mock-m", "read and verify"]
+        c3.args = ["headless", "--json", "--verify", "--require-read", "a.txt", "mock-m", "read and verify"]
         let hold_ev = "data: {\"choices\":[{\"delta\":{\"content\":\"Hold: incomplete evidence\"}}]}\n\ndata: [DONE]\n\n"
         let (st3, out3, _) = serve_and_verify_drain(c3, srv, [ev0a.clone(), fixture_answer()], vsrv, hold_ev)?
         assert st3 == 3
@@ -193,6 +193,7 @@ test "json NDJSON stream scrubs secrets and ANSI omits raw thinking by default e
         let lines3 = parse_ndjson_lines(out3)?
         let vr3 = find_event(lines3, "verifier_result") ?? ""
         assert vr3.contains("\"verdict\":\"Hold\"") && vr3.contains("\"model\":\"ver-m\"") && vr3.contains("\"port\":$vport")
+        assert vr3.contains("\"advisory\":false") && vr3.contains("invalid verifier response") && !vr3.contains("incomplete evidence")
         assert (find_event(lines3, "run_exit") ?? "").contains("\"code\":3")
 
         // 6. Exit 4: run --json --max-turns 1 stops cleanly with code 4 before completion.
@@ -222,6 +223,7 @@ test "json NDJSON stream scrubs secrets and ANSI omits raw thinking by default e
         let out5 = std.sys.run_bytes(c5, 16384)?
         assert out5.status == .Code(5)
         let lines5 = parse_ndjson_lines(std.text.from_utf8_slice(out5.stdout)?)?
-        assert (find_event(lines5, "run_exit") ?? "").contains("\"code\":5")
+        let last = find_event(lines5, "run_exit") ?? ""
+        assert last.contains("\"code\":5") && last.contains("engine transport or stream error")
     }
 }

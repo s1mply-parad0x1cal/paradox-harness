@@ -203,21 +203,14 @@ run_ci_body() {
 
     if [[ "$skip_pkg" -eq 0 ]]; then
         echo "==> Smoke-testing release packaging, installer, and clean-account /prompts discovery"
-        local dist_dir="$work/dist"
         local prefix_dir="$work/install-prefix"
         local clean_home="$work/clean-home"
         local clean_ws="$work/clean-ws"
         local sys_bin="$work/sys-bin"
         local sys_share="$work/sys-usr/share"
-        ./scripts/package-release.sh --skip-checks --version ci-smoke --out-dir "$dist_dir"
-        ./scripts/install.sh --from-dist "$dist_dir" --prefix "$prefix_dir/bin"
+        ./scripts/check-release-package.sh "$prefix_dir"
         "$prefix_dir/bin/pdxh" --version
         "$prefix_dir/bin/pdxh" doctor
-        test -f "$prefix_dir/share/pdxh/docs/architecture.md"
-        test -f "$prefix_dir/share/pdxh/docs/reference.md"
-        test -f "$prefix_dir/share/pdxh/templates/prompts/review.md"
-        test -f "$prefix_dir/share/pdxh/templates/prompts/commit-msg.md"
-        test -f "$prefix_dir/share/pdxh/templates/prompts/audit.md"
 
         mkdir -p "$clean_home" "$clean_ws" "$sys_bin" "$sys_share/pdxh"
         local prompts_prefix
@@ -333,15 +326,9 @@ else
 
             if [[ "$SKIP_PACKAGE" -eq 0 ]]; then
                 echo "==> Smoke-testing release packaging, installer, and clean-account /prompts discovery"
-                ./scripts/package-release.sh --skip-checks --version ci-smoke --out-dir /work/dist
-                ./scripts/install.sh --from-dist /work/dist --prefix /work/install-prefix/bin
+                ./scripts/check-release-package.sh /work/install-prefix
                 /work/install-prefix/bin/pdxh --version
                 /work/install-prefix/bin/pdxh doctor
-                test -f /work/install-prefix/share/pdxh/docs/architecture.md
-                test -f /work/install-prefix/share/pdxh/docs/reference.md
-                test -f /work/install-prefix/share/pdxh/templates/prompts/review.md
-                test -f /work/install-prefix/share/pdxh/templates/prompts/commit-msg.md
-                test -f /work/install-prefix/share/pdxh/templates/prompts/audit.md
 
                 mkdir -p /work/clean-home /work/clean-ws /work/sys-bin /work/sys-usr/share/pdxh
                 prompts_prefix="$(cd /work/clean-ws && printf "/prompts\n/quit\n" | env -i PATH="/usr/bin:/bin" HOME="/work/clean-home" /work/install-prefix/bin/pdxh --plain chat local-offline)"

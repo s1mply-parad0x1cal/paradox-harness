@@ -1,6 +1,6 @@
 namespace pdxh
 
-/// Session identity and frozen Zone-0 prefix digest bound into a `pdxh.attest.v1` manifest.
+/// Session identity and frozen Zone-0 prefix digest bound into a pdxh attestation manifest.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct AttestedSession {
@@ -20,7 +20,7 @@ pub struct AttestedFile {
     pub intent_count: u64,
 }
 
-/// Scrubbed, ANSI-free status-`0` verification receipt summary bound into a `pdxh.attest.v1` manifest.
+/// Scrubbed, ANSI-free status-`0` verification receipt summary bound into a pdxh attestation manifest.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct AttestedReceipt {
@@ -47,7 +47,7 @@ priv struct AttestationPayload {
     receipts: Vec<AttestedReceipt>,
 }
 
-/// Deterministic `pdxh.attest.v1` first-party WAL attestation manifest.
+/// Deterministic first-party WAL attestation manifest.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct AttestationManifest {
@@ -72,6 +72,7 @@ pub struct AttestOptions {
     pub head_revision: Option<str>,
     pub session_filter: Option<str>,
     pub events: str = "",
+    pub required_checks: Vec<str> = [],
 }
 
 /// Fail-closed diagnostic raised when WAL chain verification, receipt checks, or manifest validation fails.
@@ -112,7 +113,7 @@ priv fn compute_top_zone0(sessions: Vec<AttestedSession>) -> str {
     "b3-${ledger.digest(std.bytes.of_str(std.text.join(joined, "\n")))}"
 }
 
-/// Computes the canonical `b3-<64-hex>` BLAKE3 digest over the deterministic `pdxh.attest.v1` manifest payload.
+/// Computes the canonical BLAKE3 digest of the versioned manifest payload.
 pub fn compute_attestation_digest(manifest: AttestationManifest) -> str {
     let payload = AttestationPayload {
         schema: manifest.schema.clone(), pdxh_version: manifest.pdxh_version.clone(),
@@ -154,6 +155,37 @@ priv fn attest_version(value: str) -> bool {
     true
 }
 
+priv const ATTEST_CHECK_LIMIT: u64 = 16
+
+priv fn validate_attest_checks(commands: Vec<str>) fails { AttestError } {
+    if commands.len() > ATTEST_CHECK_LIMIT { fail AttestError { detail: "too many --require-check commands (maximum 16)" } }
+    let seen: Vec<str> = []
+    for command in commands {
+        if !valid_check_command(command) { fail AttestError { detail: "invalid --require-check command" } }
+        if seen.contains(command) { fail AttestError { detail: "duplicate --require-check command" } }
+        seen.push(command.clone())
+    }
+}
+
+// A historical manifest carries no proof of an exact operator-selected check.
+priv fn verify_attestation_checks(manifest: AttestationManifest, commands: Vec<str>) fails { AttestError } {
+    validate_attest_checks(commands)?
+    if manifest.schema == "pdxh.attest.v1" && commands.is_empty() { return }
+    if manifest.schema != "pdxh.attest.v2" {
+        fail AttestError { detail: "required checks need a pdxh.attest.v2 manifest" }
+    }
+    if commands.is_empty() {
+        fail AttestError { detail: "pdxh.attest.v2 verification requires --require-check" }
+    }
+    for command in commands {
+        let target = receipt_digest(command)
+        let matched = for receipt in manifest.receipts {
+            if receipt.tool == "shell_exec" && receipt.target == target { break true }
+        } else { false }
+        if !matched { fail AttestError { detail: "manifest lacks a required shell check" } }
+    }
+}
+
 /// Checks canonical JSON, structural invariants and the payload digest without opening Git or SQLite.
 pub fn verify_attestation_json(raw_json: str) -> AttestationManifest fails { AttestError } {
     if raw_json.len() > 4194304 { fail AttestError { detail: "attestation exceeds 4 MiB" } }
@@ -164,7 +196,8 @@ pub fn verify_attestation_json(raw_json: str) -> AttestationManifest fails { Att
     if raw_json != canonical && raw_json != "$canonical\n" {
         fail AttestError { detail: "noncanonical attestation manifest JSON" }
     }
-    if m.schema != "pdxh.attest.v1" || !attest_version(m.pdxh_version) {
+    let strict = m.schema == "pdxh.attest.v2"
+    if (!strict && m.schema != "pdxh.attest.v1") || !attest_version(m.pdxh_version) {
         fail AttestError { detail: "unsupported attestation schema or invalid pdxh_version" }
     }
     if !m.events_blake3.is_empty() && !is_b3_digest(m.events_blake3) {
@@ -175,7 +208,7 @@ pub fn verify_attestation_json(raw_json: str) -> AttestationManifest fails { Att
         fail AttestError { detail: "invalid base_commit or head_commit" }
     }
     if m.sessions.is_empty() || m.sessions.len() > 256 || m.files.is_empty() || m.files.len() > 4096 ||
-        m.receipts.is_empty() || m.receipts.len() > 4096 {
+        m.receipts.is_empty() || m.receipts.len() > (if strict { ATTEST_CHECK_LIMIT } else { 4096u64 }) {
         fail AttestError { detail: "missing or excessive sessions, files or status-0 verification receipts" }
     }
     let ids: Vec<str> = []
@@ -199,13 +232,18 @@ pub fn verify_attestation_json(raw_json: str) -> AttestationManifest fails { Att
     let verifier_target = receipt_digest("verifier")
     let pass_fields: Vec<str> = ["verifier", "verifier", "Pass"]
     let verifier_summary = receipt_digest(std.json.encode(pass_fields))
+    let targets: Vec<str> = []
     for i in 0..m.receipts.len() {
         let r = m.receipts[i]
         if !ids.contains(r.session) || r.session != m.receipts[0].session || r.turn <= 0 || !is_b3_digest(r.call_id) ||
-            (r.tool == "verifier" && (r.target != verifier_target || r.summary_blake3 != verifier_summary)) ||
+            (r.tool == "verifier" && (strict || r.target != verifier_target || r.summary_blake3 != verifier_summary)) ||
             (r.tool != "shell_exec" && r.tool != "verifier") || !is_b3_digest(r.target) ||
             !is_b3_digest(r.summary_blake3) || (i > 0 && receipt_order(m.receipts[i-1], r) != .Less) {
             fail AttestError { detail: "invalid or unsorted verification receipts" }
+        }
+        if strict {
+            if targets.contains(r.target) { fail AttestError { detail: "duplicate verification receipt target" } }
+            targets.push(r.target.clone())
         }
     }
     if !is_b3_digest(m.attestation_blake3) || m.attestation_blake3 != compute_attestation_digest(m) {

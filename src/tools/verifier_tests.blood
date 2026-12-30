@@ -59,7 +59,7 @@ test "split verifier routes /verify to PDXH_VERIFIER_PORT preserves primary u.pr
         let vfd = fixture_request(verifier, mut v_req, v_ev)?
         defer std.sys.Net.close_quiet(move vfd)
         assert v_req.contains("\"model\":\"qwen-verifier-2b\"")
-        let _ = until(mut p, "Pass")?
+        let _ = until(mut p, "Advisory · Pass")?
 
         p.write_all("/stats\r")?
         let stats_view = until(mut p, "Last verifier")?

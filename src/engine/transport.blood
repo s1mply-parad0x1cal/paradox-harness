@@ -16,6 +16,11 @@ pub layer Silent: Monitor {
 }
 
 pub fn replay(tape: str) -> Response needs { Monitor } fails { Error, std.json.Bad } {
+    replay_with_diagnostics(tape, false)?
+}
+
+/// Replays SSE without network access, retaining verifier-only finish diagnostics when requested.
+pub fn replay_with_diagnostics(tape: str, diagnostic: bool) -> Response needs { Monitor } fails { Error, std.json.Bad } {
     let parser = http.SseParser.new()
     let pos = 0u64
     let response = Response {}
@@ -24,7 +29,8 @@ pub fn replay(tape: str) -> Response needs { Monitor } fails { Error, std.json.B
         let .Ok(next) = try parser.step(tape, mut pos) else { fail .Invalid }
         let .Some(msg) = next else { break }
         if msg.event != "message" { fail .Invalid }
-        let trace = event(mut response, msg.data)?
+        let trace = if diagnostic { event_with_diagnostics(mut response, msg.data, true)? }
+            else { event(mut response, msg.data)? }
         if !trace.is_empty() { Monitor.trace(trace) }
         if response.done { return move response }
     }
@@ -51,38 +57,54 @@ pub layer Loopback(port: u16): Transport needs {
     Monitor, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock
 } {
     fn chat(body: str) -> Response fails { Error, std.json.Bad } {
-        let max_attempts = 4u64
-        for attempt in 0..max_attempts {
-            if Monitor.cancelled() { fail .Cancelled }
-            let start = std.sys.Clock.now()
-            let base = http.ClientRequest.post("http://127.0.0.1:$port/v1/chat/completions").with_json_body(body)
-            let req = try { base.with_header("X-Paradox-Client", "pdxh")? } catch { _ => fail Error.Transport }
-            req.timeout = http.ClientTimeout { headers_ms: 120000, total_ms: 300000, idle_ms: 60000 }
-            let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(8388608) }
-            let stream = try { http.HttpStream.open(req, config)? } catch { _ => fail Error.Transport }
-            let status = stream.status()
-            if (status == 429 || status == 503) && attempt + 1 < max_attempts {
-                let wait_ms = retry_delay_ms(attempt, stream.header("retry-after"))
-                http.HttpStream.close(move stream)
-                if Monitor.cancelled() { fail .Cancelled }
-                std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
-                continue
-            }
-            defer http.HttpStream.close(move stream)
-            if !stream.is_ok() { fail .Transport }
-            let parser = http.SseParser.new()
-            let response = Response {}
-            while !response.done {
-                if Monitor.cancelled() { fail .Cancelled }
-                let .Ok(next) = try stream.next_sse(mut parser) else { fail .Transport }
-                let .Some(msg) = next else { fail .Incomplete }
-                if msg.event != "message" { fail .Invalid }
-                let trace = event(mut response, msg.data)?
-                mark_time(mut response, start, std.sys.Clock.now(), trace)
-                if !trace.is_empty() { Monitor.trace(trace) }
-            }
-            return move response
-        }
-        fail .Transport
+        loopback_chat(port, body, false)?
     }
+}
+
+/// Loopback transport preserving verifier-only finish diagnostics.
+pub layer VerifierLoopback(port: u16): Transport needs {
+    Monitor, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock
+} {
+    fn chat(body: str) -> Response fails { Error, std.json.Bad } {
+        loopback_chat(port, body, true)?
+    }
+}
+
+priv fn loopback_chat(port: u16, body: str, diagnostic: bool) -> Response
+    needs { Monitor, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error, std.json.Bad } {
+    let max_attempts = 4u64
+    for attempt in 0..max_attempts {
+        if Monitor.cancelled() { fail .Cancelled }
+        let start = std.sys.Clock.now()
+        let base = http.ClientRequest.post("http://127.0.0.1:$port/v1/chat/completions").with_json_body(body)
+        let req = try { base.with_header("X-Paradox-Client", "pdxh")? } catch { _ => fail Error.Transport }
+        req.timeout = http.ClientTimeout { headers_ms: 120000, total_ms: 300000, idle_ms: 60000 }
+        let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(8388608) }
+        let stream = try { http.HttpStream.open(req, config)? } catch { _ => fail Error.Transport }
+        let status = stream.status()
+        if (status == 429 || status == 503) && attempt + 1 < max_attempts {
+            let wait_ms = retry_delay_ms(attempt, stream.header("retry-after"))
+            http.HttpStream.close(move stream)
+            if Monitor.cancelled() { fail .Cancelled }
+            std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+            continue
+        }
+        defer http.HttpStream.close(move stream)
+        if !stream.is_ok() { fail .Transport }
+        let parser = http.SseParser.new()
+        let response = Response {}
+        while !response.done {
+            if Monitor.cancelled() { fail .Cancelled }
+            let .Ok(next) = try stream.next_sse(mut parser) else { fail .Transport }
+            let .Some(msg) = next else { fail .Incomplete }
+            if msg.event != "message" { fail .Invalid }
+            let trace = if diagnostic { event_with_diagnostics(mut response, msg.data, true)? }
+                else { event(mut response, msg.data)? }
+            mark_time(mut response, start, std.sys.Clock.now(), trace)
+            if !trace.is_empty() { Monitor.trace(trace) }
+        }
+        return move response
+    }
+    fail .Transport
 }

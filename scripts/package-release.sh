@@ -17,7 +17,7 @@ blood check, native tests, blood lint, and dynamic linkage verification
   <out-dir>/SHA256SUMS.txt
 
 Options:
-  --version VERSION  Release version tag (default: git exact tag or v1.0.0)
+  --version VERSION  Release version tag (default: git exact tag or v1.1.0)
   --out-dir DIR      Output directory (default: <repo>/dist)
   --skip-checks      Skip re-running blood test and blood lint when CI already
                      validated them (still builds/verifies ./pdxh, --version,
@@ -57,7 +57,7 @@ done
 cd "$ROOT_DIR"
 
 if [[ -z "$VERSION" ]]; then
-    VERSION="$(git describe --tags --exact-match 2>/dev/null || printf 'v1.0.0')"
+    VERSION="$(git describe --tags --exact-match 2>/dev/null || printf 'v1.1.0')"
 fi
 if [[ ! "$VERSION" =~ ^(v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._]+)?|ci-[A-Za-z0-9._-]+)$ ]]; then
     echo "error: invalid release version '$VERSION'" >&2
@@ -156,6 +156,7 @@ trap cleanup EXIT
 
 BUNDLE_DIR="${STAGE_TMP}/${PKG_STEM}"
 mkdir -p "${BUNDLE_DIR}" "${BUNDLE_DIR}/docs"
+chmod 0755 "${BUNDLE_DIR}" "${BUNDLE_DIR}/docs"
 install -m 0755 "${ROOT_DIR}/pdxh" "${BUNDLE_DIR}/pdxh"
 install -m 0644 "${ROOT_DIR}/LICENSE" "${BUNDLE_DIR}/LICENSE"
 install -m 0644 "${ROOT_DIR}/THIRD-PARTY-NOTICES.md" "${BUNDLE_DIR}/THIRD-PARTY-NOTICES.md"
