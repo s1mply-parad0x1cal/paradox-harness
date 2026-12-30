@@ -145,16 +145,12 @@ priv fn press(mut p: Panel, code: u32, mods: u8) {
 
 priv fn decode_input(mut p: Panel, now: u64) {
     loop {
-        let start = p.decoder.cursor.at
         let ev = terminal.decode(mut p.decoder, p.pending.view_of(), now)
         match ev {
             .None => break,
             .Key { code, mods, kind, .. } => {
                 if kind == terminal.KEY_RELEASE { continue }
-                // The legacy decoder maps CR and LF to Enter. Preserve raw Ctrl+J.
-                if code == terminal.KEY_ENTER && start < p.pending.len() && p.pending.view_of()[start] == 10 {
-                    press(mut p, 'j', terminal.MOD_CTRL)
-                } else { press(mut p, code, mods) }
+                press(mut p, code, mods)
             },
             .Paste { span } => {
                 if p.note && p.armed {

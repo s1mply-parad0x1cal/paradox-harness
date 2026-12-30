@@ -9,12 +9,13 @@ pub fn engine_port(value: Option<str>) -> u16 fails { Problem } {
     port.to_u16()
 }
 
-priv struct CliOpts {
+priv struct CliOptions {
     plain: bool = false,
     json: bool = false,
     verbose_thinking: bool = false,
     verify: bool = false,
     requirements: Vec<Requirement> = [],
+    output_contract: Option<OutputContract> = .None,
     max_turns: u64 = 12,
     max_turns_set: bool = false,
     cli_cfg: ConfigLayer = ConfigLayer {},
@@ -29,12 +30,16 @@ priv fn parse_cli_u64(flag: str, raw: str, min_v: u64, max_v: u64) -> u64 fails 
     n
 }
 
-priv fn worktree_forward_flags(opts: CliOpts) -> Vec<str> {
+priv fn worktree_forward_flags(opts: CliOptions) -> Vec<str> {
     let out: Vec<str> = []
     if opts.plain { out.push("--plain") }
     if opts.json { out.push("--json") }
     if opts.verbose_thinking { out.push("--verbose-thinking") }
     if opts.verify { out.push("--verify") }
+    if opts.output_contract is .Some(rule) {
+        out.push("--require-output")
+        out.push(output_spec(rule))
+    }
     for item in opts.requirements {
         out.push(requirement_flag(item.action))
         out.push(item.target.clone())
@@ -44,8 +49,7 @@ priv fn worktree_forward_flags(opts: CliOpts) -> Vec<str> {
         out.push("${opts.max_turns}")
     }
     if opts.cli_cfg.default_model is .Some(v) {
-        out.push("--model")
-        out.push(v.clone())
+        out.push("--model=$v")
     }
     if opts.cli_cfg.engine_port is .Some(v) {
         out.push("--engine-port")
@@ -56,8 +60,7 @@ priv fn worktree_forward_flags(opts: CliOpts) -> Vec<str> {
         out.push("$v")
     }
     if opts.cli_cfg.verifier_model is .Some(v) {
-        out.push("--verifier-model")
-        out.push(v.clone())
+        out.push("--verifier-model=$v")
     }
     if opts.cli_cfg.sandbox_profile is .Some(v) {
         out.push("--sandbox-profile")
@@ -86,8 +89,12 @@ priv fn worktree_forward_flags(opts: CliOpts) -> Vec<str> {
     move out
 }
 
-priv fn parse_cli_opts(raw_args: Vec<str>) -> CliOpts fails { ConfigError } {
-    let opts = CliOpts {}
+priv fn is_output_flag(arg: str) -> bool {
+    arg == "--require-output" || arg.starts_with("--require-output=")
+}
+
+priv fn parse_cli_opts(raw_args: Vec<str>) -> CliOptions fails { ConfigError } {
+    let opts = CliOptions {}
     let i = 0u64
     let stop_flags = false
     while i < raw_args.len() {
@@ -114,6 +121,15 @@ priv fn parse_cli_opts(raw_args: Vec<str>) -> CliOpts fails { ConfigError } {
         } else if a == "--verify" {
             opts.verify = true
             i += 1
+        } else if is_output_flag(a) {
+            if opts.output_contract.is_some() { fail cfg_err("CLI --require-output may be supplied once") }
+            let spec = if a == "--require-output" {
+                i += 1
+                if i == raw_args.len() { fail cfg_err("CLI --require-output requires a contract") }
+                raw_args[i].clone()
+            } else { a[17..a.len()].clone() }
+            opts.output_contract = .Some(parse_output_contract(spec)?)
+            i += 1
         } else if a.starts_with("--require-") && a != "--require-engine" {
             requirement_option(raw_args, mut i, mut opts.requirements)?
         } else if a == "--max-turns" || a.starts_with("--max-turns=") {
@@ -126,7 +142,9 @@ priv fn parse_cli_opts(raw_args: Vec<str>) -> CliOpts fails { ConfigError } {
             opts.max_turns_set = true
         } else if a == "--model" || a.starts_with("--model=") {
             let val = if a == "--model" {
-                if i + 1 >= raw_args.len() { fail ConfigError { detail: "CLI --model requires a value" } }
+                if i + 1 >= raw_args.len() || is_output_flag(raw_args[i+1]) {
+                    fail cfg_err("CLI --model requires a value")
+                }
                 i += 2
                 raw_args[i - 1].clone()
             } else { i += 1; a[8..a.len()].clone() }
@@ -149,7 +167,9 @@ priv fn parse_cli_opts(raw_args: Vec<str>) -> CliOpts fails { ConfigError } {
             opts.cli_cfg.verifier_port = .Some(parse_cli_u64("--verifier-port", val, 1, 65535)?.to_u16())
         } else if a == "--verifier-model" || a.starts_with("--verifier-model=") {
             let val = if a == "--verifier-model" {
-                if i + 1 >= raw_args.len() { fail ConfigError { detail: "CLI --verifier-model requires a value" } }
+                if i + 1 >= raw_args.len() || is_output_flag(raw_args[i+1]) {
+                    fail cfg_err("CLI --verifier-model requires a value")
+                }
                 i += 2
                 raw_args[i - 1].clone()
             } else { i += 1; a[17..a.len()].clone() }
@@ -219,6 +239,7 @@ priv fn exit_reason(code: i32) -> str {
     else if code == 3 { "verifier returned Hold" }
     else if code == 4 { "context budget exhausted or max_turns reached" }
     else if code == 5 { "engine transport or stream error" }
+    else if code == 6 { OUTPUT_MISMATCH }
     else { "usage, config, or workspace error" }
 }
 
@@ -258,6 +279,7 @@ Flags:
   --require-check <COMMAND>   Exact successful shell command after the last change
   --require-read <PATH>       Successful file read at the specified path
   --require-edit <PATH>       Committed file edit or write at the specified path
+  --require-output <SPEC>     Final answer must match hex:N, integer, json-object, exact:VALUE or enum:A,B
   --verbose-thinking          Include thinking text in --json summaries
   --model <ID>                Default/override model ID
   --engine-port, --port <N>   Primary 127.0.0.1 worker port (1..65535)

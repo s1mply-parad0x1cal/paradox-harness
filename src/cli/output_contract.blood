@@ -1,0 +1,74 @@
+namespace pdxh
+
+// Operator-only policy. No prompt injection, schema changes or repair rounds.
+@derive(Eq)
+pub enum OutputContract {
+    Hex { width: u64 },
+    Integer,
+    JsonObject,
+    Exact { value: str },
+    OneOf { values: Vec<str> },
+}
+
+priv const OUTPUT_LIMIT: u64 = 65536
+priv const OUTPUT_MISMATCH: str = "final answer does not match required output"
+
+priv fn parse_output_contract(spec: str) -> OutputContract fails { ConfigError } {
+    let invalid = cfg_err("CLI --require-output expects hex:N, integer, json-object, exact:VALUE or enum:A,B")
+    if spec.len() > 2048 { fail invalid }
+    if spec == "integer" { return .Integer }
+    if spec == "json-object" { return .JsonObject }
+    if spec.starts_with("hex:") {
+        let width = parse_cli_u64("--require-output hex width", spec[4..spec.len()], 1, OUTPUT_LIMIT)?
+        return .Hex { width }
+    }
+    if spec.starts_with("exact:") {
+        let value = spec[6..spec.len()]
+        if !valid_requirement_text(value) { fail invalid }
+        return .Exact { value: value.clone() }
+    }
+    if spec.starts_with("enum:") {
+        let values: Vec<str> = []
+        let choices = spec[5..spec.len()].clone()
+        for item in choices.split(",") {
+            if values.len() == 16 || !valid_requirement_text(item) || values.contains(item) { fail invalid }
+            values.push(item.clone())
+        }
+        if values.len() < 2 { fail invalid }
+        return .OneOf { values: move values }
+    }
+    fail invalid
+}
+
+priv fn output_spec(rule: OutputContract) -> str {
+    match rule {
+        .Hex { width } => "hex:$width",
+        .Integer => "integer",
+        .JsonObject => "json-object",
+        .Exact { value } => "exact:$value",
+        .OneOf { values } => "enum:${std.text.join(values, ",")}",
+    }
+}
+
+// Validate the whole visible answer. Reject any value that would change during
+// scrubbing or terminal sanitization, including in the plain output path.
+priv fn matches_output(rule: OutputContract, answer: str) -> bool {
+    if answer.is_empty() || answer.len() > OUTPUT_LIMIT { return false }
+    let valid = match rule {
+        .Hex { width } => {
+            if answer.len() != width { return false }
+            for i in 0..width {
+                if std.enc.hex_nibble(answer.byte(i)).is_none() { return false }
+            }
+            true
+        },
+        .Integer => is_pure_digits(if answer.starts_with("-") { answer[1..answer.len()] } else { answer }),
+        .JsonObject => {
+            let .Ok(value) = try std.json.decode<std.json.Value>(answer) else { return false }
+            value is .Object { .. }
+        },
+        .Exact { value } => answer == value,
+        .OneOf { values } => values.contains(answer),
+    }
+    valid && json_clean_text(answer) == answer
+}

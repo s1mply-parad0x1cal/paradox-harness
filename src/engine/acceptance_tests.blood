@@ -26,7 +26,7 @@ priv layer FixtureCommands: Shell {
 }
 
 test "automatic acceptance rejects unrelated execution and the wrong file before model approval" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, FixtureCommands, PermissiveVerifier, Accept } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, FixtureCommands, PermissiveVerifier, Accept } {
         ledger.init()?
         ledger.begin("probe", 1)?
         let run = Run { session: "probe", turn: 1, fs: overlay(), context: freeze() }
@@ -59,7 +59,7 @@ test "automatic acceptance rejects unrelated execution and the wrong file before
 }
 
 test "automatic acceptance requires the latest published edit, current read and fresh command" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, FixtureCommands, PermissiveVerifier, Accept } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, FixtureCommands, PermissiveVerifier, Accept } {
         ledger.init()?
         ledger.begin("current", 1)?
         let run = Run { session: "current", turn: 1, fs: overlay(), context: freeze() }
@@ -103,7 +103,7 @@ test "automatic acceptance requires the latest published edit, current read and 
 }
 
 test "automatic acceptance requires bound receipts from this exact session and turn" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, FixtureCommands, Accept, PermissiveVerifier } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, FixtureCommands, Accept, PermissiveVerifier } {
         ledger.init()?
         ledger.begin("one", 1)?
         let run = Run { session: "one", turn: 1, fs: overlay(), context: freeze() }
@@ -129,7 +129,7 @@ test "automatic acceptance requires bound receipts from this exact session and t
 }
 
 test "automatic acceptance rejects same-byte edits and changes that undo themselves" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, PermissiveVerifier, Accept } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, NoShell, PermissiveVerifier, Accept } {
         ledger.init()?
         ledger.begin("change", 1)?
         let run = Run { session: "change", turn: 1, fs: overlay(), context: freeze() }

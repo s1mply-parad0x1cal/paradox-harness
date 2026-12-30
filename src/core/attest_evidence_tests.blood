@@ -33,7 +33,7 @@ priv fn check_receipt(id: str, turn: i64, call: str, tool: str, output: str) nee
 }
 
 test "attest evidence rejects early operator sibling bogus Pass and unrelated NDJSON receipts" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges } {
         ledger.init()?
         ledger.begin("session1", 1)?
         ledger.begin("session2", 1)?
@@ -65,7 +65,7 @@ test "attest evidence rejects early operator sibling bogus Pass and unrelated ND
 }
 
 test "attest evidence verifies mutation status receipt and actual WAL and undo bytes" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges } {
         ledger.init()?
         ledger.begin("test", 1)?
         std.sys.write_text("file", "before")?
@@ -90,7 +90,7 @@ test "attest evidence verifies mutation status receipt and actual WAL and undo b
 }
 
 test "attest evidence validates a real rewind child and rejects surviving parent edits beyond cutoff" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
         ledger.init()?
         std.sys.write_text("file", "before")?
         let run = Run { session: "parent", turn: 1, fs: overlay(), context: freeze() }
@@ -154,7 +154,7 @@ test "attest evidence fails closed on damaged mutation receipts or intents" {
         "UPDATE mutation_intents SET state='PENDING'",
     ]
     for statement in statements {
-        provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges } {
             ledger.init()?
             ledger.begin("test", 1)?
             std.sys.write_text("file", "before")?
@@ -206,7 +206,7 @@ test "attest evidence checks exact Git modes and paths even for WORKTREE manifes
 }
 
 test "attest evidence pairs an undo of a file created before the Git base" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges } {
         ledger.init()?
         ledger.begin("test", 1)?
         stage_and_commit_wal("test", 1, "create", "fs_write", "file", false, "", "before")?
@@ -227,7 +227,7 @@ test "attest evidence pairs an undo of a file created before the Git base" {
 test "attest evidence rejects checks before undo on the same path or a reverted temporary path" {
     for path in ["file", "temporary"] {
         for turn in [2i64, 3i64] {
-            provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges } {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges } {
                 ledger.init()?
                 ledger.begin("test", 1)?
                 std.sys.write_text("file", "before")?
@@ -249,7 +249,7 @@ test "attest evidence rejects checks before undo on the same path or a reverted 
 }
 
 test "attest evidence requires fresh stamps after additive migration and rolls back checks during pending changes" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges } {
         ledger.init()?
         ledger.begin("test", 1)?
         std.sys.write_text("file", "before")?
@@ -276,7 +276,7 @@ test "attest evidence requires fresh stamps after additive migration and rolls b
 }
 
 test "attest evidence validates staged creation and editing only after publication and a fresh check" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, Accept } {
         ledger.init()?
         ledger.begin("dry", 1)?
         let run = Run { session: "dry", turn: 1, dry: true, fs: overlay(), context: freeze() }

@@ -104,7 +104,7 @@ test "decode_call maps all typed payloads and rejects background shell unknown t
 }
 
 test "classify_call keeps tool_gate_label and execution preflight synchronized without prompting on denied calls" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, PanicOnAskGate } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, PanicOnAskGate } {
         ledger.init()?
         std.sys.write_text("value.txt", "red\n")?
         let calls: Vec<Call> = [
@@ -165,7 +165,7 @@ data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"first","function":{"n
 data: [DONE]
 
 """
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier,
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier,
         PanicOnAskGate, engine.Silent, engine.Tape("$tape\n\n") } {
         ledger.init()?
         ledger.begin("mixed", 1)?

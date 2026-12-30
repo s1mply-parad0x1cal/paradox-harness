@@ -17,7 +17,7 @@ blood check, native tests, blood lint, and dynamic linkage verification
   <out-dir>/SHA256SUMS.txt
 
 Options:
-  --version VERSION  Release version tag (default: git exact tag or v1.1.0)
+  --version VERSION  Release version tag (default: git exact tag or v1.1.1)
   --out-dir DIR      Output directory (default: <repo>/dist)
   --skip-checks      Skip re-running blood test and blood lint when CI already
                      validated them (still builds/verifies ./pdxh, --version,
@@ -57,7 +57,7 @@ done
 cd "$ROOT_DIR"
 
 if [[ -z "$VERSION" ]]; then
-    VERSION="$(git describe --tags --exact-match 2>/dev/null || printf 'v1.1.0')"
+    VERSION="$(git describe --tags --exact-match 2>/dev/null || printf 'v1.1.1')"
 fi
 if [[ ! "$VERSION" =~ ^(v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._]+)?|ci-[A-Za-z0-9._-]+)$ ]]; then
     echo "error: invalid release version '$VERSION'" >&2

@@ -3,7 +3,7 @@ namespace pdxh
 test "reasoning-only default reply can recover once without history or tool changes" {
     let thought = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"trace-canary-83e7\"}}]}\n\ndata: [DONE]\n\n"
     let final = "data: {\"choices\":[{\"delta\":{\"content\":\"1973\"}}]}\n\ndata: [DONE]\n\n"
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell,
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, NoShell,
         DisabledVerifier, Accept, engine.Silent, SilentEvents } {
         let run = Run { session: "recover", turn: 1, fs: overlay(), context: freeze() }
         run.context.messages.push(message("user", "answer"))
@@ -29,7 +29,7 @@ test "reasoning-only default reply can recover once without history or tool chan
 
 test "missing answers fail closed on explicit policy, replay and repeated empty output" {
     let thought = "data: {\"choices\":[{\"delta\":{\"reasoning\":\"private\"}}]}\n\ndata: [DONE]\n\n"
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell,
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, NoShell,
         DisabledVerifier, Accept, engine.Silent, SilentEvents, engine.Tape(thought) } {
         let run = Run { session: "empty", turn: 1, fs: overlay(), context: freeze() }
         for policy in ["on", "off", "verifier", "default"] {
@@ -51,7 +51,7 @@ data: {"choices":[{"delta":{"tool_calls":[{"id":"one","function":{"name":"fs_wri
 
 data: [DONE]
 """
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell,
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, NoShell,
         DisabledVerifier, Accept, engine.Silent, SilentEvents, engine.Tape("$tape\n\n") } {
         let run = Run { session: "rejected", turn: 1, fs: overlay(), context: freeze() }
         let retry = true
@@ -75,10 +75,10 @@ data: {"choices":[{"delta":{"content":"done"}}]}
 
 data: [DONE]
 """
-    let first = provide { sql.sqlite.Memory, std.sys.Clock.Fixed } { simulate(tape, false)? }
-    let second = provide { sql.sqlite.Memory, std.sys.Clock.Fixed } { simulate(tape, false)? }
+    let first = provide { std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.Clock.Fixed } { simulate(tape, false)? }
+    let second = provide { std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.Clock.Fixed } { simulate(tape, false)? }
     assert first == "replay: 6 messages\ndone\n" && first == second
-    let failed: Option<str> = provide { sql.sqlite.Memory, std.sys.Clock.Fixed } { try simulate(tape, true) }
+    let failed: Option<str> = provide { std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.Clock.Fixed } { try simulate(tape, true) }
     assert failed.is_none()
 }
 
@@ -103,7 +103,7 @@ test "automatic verifier uses only the current operator task and fails closed on
 }
 
 test "read tier rejects writes and has no scratch spill" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, gate.HeadlessFailClosedGate, SimChanges, NoShell, DisabledVerifier } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, gate.HeadlessFailClosedGate, SimChanges, NoShell, DisabledVerifier } {
         ledger.init()?
         ledger.begin("read", 1)?
         let run = Run { session: "read", turn: 1, tier: .Tier1_ReadOnly, fs: overlay(), context: freeze() }

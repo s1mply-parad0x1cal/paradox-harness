@@ -1,7 +1,7 @@
 namespace pdxh
 
 test "restoring v0.6.0 version two snapshots upgrades uncompacted schemas and clears stale prompt anchors" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.Clock.Fixed } {
         ledger.init()?
         let v060_tools = """
 [

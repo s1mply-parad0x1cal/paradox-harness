@@ -1,6 +1,6 @@
 namespace pdxh
 
-pub const VERSION: str = "1.1.0"
+pub const VERSION: str = "1.1.1"
 
 pub fn banner() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("pdxh (paradox-harness)\n")?
@@ -12,7 +12,7 @@ priv fn run_cli(raw_args: Vec<str>) -> i32
         terminal.HostSys, std.os.ExitCleanup }
     fails { sql.Error } {
     if raw_args.len() == 1 && (raw_args[0] == "--version" || raw_args[0] == "-V") {
-        return write_stdout_line("pdxh $VERSION (Blood 0.0.26)\n")
+        return write_stdout_line("pdxh $VERSION (Blood 0.0.28)\n")
     }
     if raw_args.len() == 1 && (raw_args[0] == "--help" || raw_args[0] == "-h") {
         let h = cli_usage()
@@ -55,11 +55,11 @@ priv fn run_cli(raw_args: Vec<str>) -> i32
             },
             .Ok((tape, fault, turns, eff)) => {
                 if json {
-                    return provide { sql.sqlite.Memory, std.sys.Clock.Fixed, JsonEventSink(verbose_thinking) } {
+                    return provide { std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.Clock.Fixed, JsonEventSink(verbose_thinking) } {
                         execute_replay_json(tape, fault, turns, eff)
                     }
                 }
-                let sim_out: Option<str> = provide { sql.sqlite.Memory, std.sys.Clock.Fixed, SilentEvents } {
+                let sim_out: Option<str> = provide { std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.Clock.Fixed, SilentEvents } {
                     if !opts.max_turns_set && eff.context_cap == 0 { try simulate(tape, fault) }
                     else { try simulate_with(tape, fault, turns, eff) }
                 }
@@ -181,6 +181,7 @@ priv fn run_cli(raw_args: Vec<str>) -> i32
             }
 
             eff.requirements = opts.requirements.clone()
+            eff.output_contract = opts.output_contract.clone()
             let resolved = match resolve_live_mode(opts, mut args, eff, is_tty, json) {
                 .Ok(r) => move r,
                 .Err(msg) => {

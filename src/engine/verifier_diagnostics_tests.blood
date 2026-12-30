@@ -48,12 +48,12 @@ test "verifier diagnostics distinguish failure reasons without revealing content
     provide { engine.Silent } {
         let length_incomplete = try { let _ = engine.replay(length)?; false } catch {
             engine.Error.Incomplete => true,
-            engine.Error.Cancelled | engine.Error.Limit | engine.Error.Invalid | engine.Error.Transport | engine.Error.RecoveryToolCall => false,
+            engine.Error.Cancelled | engine.Error.Limit | engine.Error.Invalid | engine.Error.Transport | engine.Error.RecoveryToolCall | engine.Error.OutputMismatch => false,
             std.json.Bad { .. } => false,
         }
         let filtered_incomplete = try { let _ = engine.replay(filtered)?; false } catch {
             engine.Error.Incomplete => true,
-            engine.Error.Cancelled | engine.Error.Limit | engine.Error.Invalid | engine.Error.Transport | engine.Error.RecoveryToolCall => false,
+            engine.Error.Cancelled | engine.Error.Limit | engine.Error.Invalid | engine.Error.Transport | engine.Error.RecoveryToolCall | engine.Error.OutputMismatch => false,
             std.json.Bad { .. } => false,
         }
         assert length_incomplete && filtered_incomplete
@@ -62,7 +62,7 @@ test "verifier diagnostics distinguish failure reasons without revealing content
 
 test "verifier diagnostics receipt records fixed reason instead of model text" {
     let tape = "data: {\"choices\":[{\"delta\":{\"content\":\"private-value\"}}]}\n\ndata: [DONE]\n\n"
-    provide { sql.sqlite.Memory, std.sys.Clock.Fixed, engine.Silent, DiagnosticTape(tape), ReadOnlyVerifier("fixture") } {
+    provide { std.sys.Random.Fixed, sql.sqlite.Memory, std.sys.Clock.Fixed, engine.Silent, DiagnosticTape(tape), ReadOnlyVerifier("fixture") } {
         ledger.init()?
         ledger.begin("v", 1)?
         ledger.record(gate.ToolReceipt { session: "v", turn: 1, call_id: "read", tool: "fs_read", target: "a", status: 0, output: "evidence" })?

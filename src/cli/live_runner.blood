@@ -61,7 +61,7 @@ priv fn load_resumed_session(prefix: str, eff: EffectiveConfig) -> (str, ChatSna
     (move exact_id, move saved)
 }
 
-priv fn resolve_live_mode(opts: CliOpts, mut args: Vec<str>, eff: EffectiveConfig, is_tty: bool, json: bool) -> Result<ResolvedLiveMode, str>
+priv fn resolve_live_mode(opts: CliOptions, mut args: Vec<str>, eff: EffectiveConfig, is_tty: bool, json: bool) -> Result<ResolvedLiveMode, str>
     needs { std.sys.Stdio, std.sys.Fs } {
     let resume: Option<str> = .None
     if args[0] == "resume" && args.len() <= 2 {

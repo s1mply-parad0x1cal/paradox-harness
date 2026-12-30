@@ -1,7 +1,7 @@
 namespace pdxh
 
 test "rename updates both title copies and checksum without consuming recovery notes" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         ledger.init()?
         let run = saved_run("a")
         run.interrupted = true
@@ -24,7 +24,7 @@ test "rename updates both title copies and checksum without consuming recovery n
 }
 
 test "fork preserves prefix and prompts but isolates evidence and delete preserves rollback" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, SimChanges, NoShell,
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, NoShell,
         DisabledVerifier, Accept } {
         ledger.init()?
         let run = saved_run("parent")
@@ -55,7 +55,7 @@ test "fork preserves prefix and prompts but isolates evidence and delete preserv
 }
 
 test "delete holds during pending WAL reconciliation" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         ledger.init()?
         let run = saved_run("a")
         ledger.checkpoint(run, Model { id: "local", port: 8123 }, true)?
@@ -68,7 +68,7 @@ test "delete holds during pending WAL reconciliation" {
 }
 
 test "exports omit prefix, arguments and credentials and quote untrusted Markdown" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         ledger.init()?
         let run = saved_run("a")
         run.context.prefix = "private-prefix"
@@ -115,7 +115,7 @@ test "exports are private create-only files under the pinned workspace" {
 }
 
 test "automatic and fork titles respect the UTF-8 byte limit" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         ledger.init()?
         let run = saved_run("parent")
         run.title = ""
@@ -138,7 +138,7 @@ test "wire serialization coalesces consecutive user turns and fork drops ephemer
     assert msgs.index(2)?.str_or("role", "")? == "assistant"
     assert msgs.index(3)?.str_or("content", "")? == "gamma"
 
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         ledger.init()?
         let run = saved_run("dryparent")
         run.dry = true

@@ -20,7 +20,7 @@ Enforces Blood toolchain / pdxh version synchronization and Hybrid AI-only
 commit provenance + test-delta invariants.
 
 Options:
-  --pins                 Verify Blood (0.0.26) and pdxh (1.1.0) version pins
+  --pins                 Verify Blood (0.0.28) and pdxh (1.1.1) version pins
                          across manifest, source, scripts, packaging, and CI
   --provenance           Validate Hybrid AI-only commit trailers and test-delta
                          rules for a PR or squash (pdxh requires one direct commit)
@@ -367,26 +367,26 @@ run_selftest() {
 Package {
     name: "pdxh"
     version: "1.0.0"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
 }
 EOF
     cat > "${p}/src/main.blood" <<'EOF'
 namespace pdxh
 pub const VERSION: str = "1.0.0"
-fn v() -> str { "pdxh $VERSION (Blood 0.0.26)\n" }
+fn v() -> str { "pdxh $VERSION (Blood 0.0.28)\n" }
 EOF
     cat > "${p}/src/main_tests.blood" <<'EOF'
 namespace pdxh
-fn t() -> str { "pdxh $VERSION (Blood 0.0.26)\n" }
+fn t() -> str { "pdxh $VERSION (Blood 0.0.28)\n" }
 EOF
     cat > "${p}/scripts/bootstrap-toolchain.sh" <<'EOF'
-BLOOD_VERSION="0.0.26"
-0.0.26:linux-x86_64) ;;
+BLOOD_VERSION="0.0.28"
+0.0.28:linux-x86_64) ;;
 EOF
-    printf 'env:\n  BLOOD_VERSION: "0.0.26"\n' > "${p}/.github/workflows/ci.yml"
-    printf 'env:\n  BLOOD_VERSION: "0.0.26"\n' > "${p}/.github/workflows/release.yml"
+    printf 'env:\n  BLOOD_VERSION: "0.0.28"\n' > "${p}/.github/workflows/ci.yml"
+    printf 'env:\n  BLOOD_VERSION: "0.0.28"\n' > "${p}/.github/workflows/release.yml"
     printf 'pkgver=1.0.0\n' > "${p}/packaging/arch/PKGBUILD"
-    printf '      placeholder: "pdxh 1.0.0 (Blood 0.0.26)"\n' > "${p}/.github/ISSUE_TEMPLATE/bug_report.yml"
+    printf '      placeholder: "pdxh 1.0.0 (Blood 0.0.28)"\n' > "${p}/.github/ISSUE_TEMPLATE/bug_report.yml"
 
     check_pins "$p" >/dev/null
     printf 'namespace pdxh\nnamespace pdxh.extra\n' > "${p}/src/multi.blood"

@@ -12,7 +12,11 @@ pub struct Requirement {
 }
 
 pub fn valid_check_command(command: str) -> bool {
-    if command.is_empty() || command.len() > 2048 || command.starts_with("-") ||
+    !command.starts_with("-") && valid_requirement_text(command)
+}
+
+priv fn valid_requirement_text(command: str) -> bool {
+    if command.is_empty() || command.len() > 2048 ||
         command.contains("[redacted]") || terminal.has_term_hazard(command) { return false }
     for i in 0..command.len() {
         if command.byte(i) < 32 || command.byte(i) == 127 { return false }
@@ -53,15 +57,17 @@ priv fn requirement_option(args: Vec<str>, mut i: u64, mut checks: Vec<Requireme
     fail cfg_err("unknown CLI requirement")
 }
 
-priv fn validate_automatic(opts: CliOpts) fails { ConfigError } {
-    if !opts.verify && opts.requirements.is_empty() { return }
-    if !opts.verify || opts.requirements.is_empty() {
+priv fn validate_automatic(opts: CliOptions) fails { ConfigError } {
+    let has_requirements = !opts.requirements.is_empty()
+    if !opts.verify && !has_requirements && opts.output_contract.is_none() { return }
+    if opts.verify != has_requirements {
         fail cfg_err("CLI --verify requires --require-check, --require-read or --require-edit and vice versa")
     }
     let args = opts.args
     let offset = if !args.is_empty() && args[0] == "--worktree" { 1u64 } else { 0u64 }
     let modes: Vec<str> = ["run", "read", "host", "socket", "headless"]
     if offset >= args.len() || !modes.contains(args[offset]) {
+        if opts.output_contract.is_some() { fail cfg_err("CLI --require-output requires read, run, host, socket or headless") }
         fail cfg_err("CLI --verify requires a single-turn mode")
     }
 }

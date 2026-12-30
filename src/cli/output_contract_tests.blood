@@ -1,0 +1,122 @@
+namespace pdxh
+
+test "output contract validates a whole bounded answer without stripping or extracting" {
+    let marker = parse_output_contract("hex:12")?
+    assert matches_output(marker, "0123aBcDeF89")
+    for bad in ["", " ", "0123abcdef8", "0123abcdef890", "0123abcdef8g", "0123abcdef89\n",
+                " 0123abcdef89", "The value is 0123abcdef89.", "0123abcdef8é", "0x1234567890",
+                "0123abcdef89\u{200b}", "0123abcdef89\x1b[0m"] {
+        assert !matches_output(marker, bad)
+    }
+    let integer = parse_output_contract("integer")?
+    for value in ["0", "-01", "18446744073709551616"] { assert matches_output(integer, value) }
+    for bad in ["", "-", "+4", "1.", "4e2", "０", "7\n", " 4", "1 2"] { assert !matches_output(integer, bad) }
+    let exact = parse_output_contract("exact:a=b,c")?
+    assert matches_output(exact, "a=b,c") && !matches_output(exact, "A=b,c")
+    let one = parse_output_contract("enum:APPROVE,REJECT")?
+    assert matches_output(one, "APPROVE") && matches_output(one, "REJECT")
+    for bad in ["approve", "APPROVE.", "APPROVE,REJECT", "REJECT\nAPPROVE"] { assert !matches_output(one, bad) }
+    let digits = "1"
+    for i in 0..16 { let prior = digits.clone(); digits.push(prior) }
+    assert matches_output(parse_output_contract("hex:65536")?, digits)
+    digits.push("0")
+    assert !matches_output(integer, digits)
+    assert (try parse_output_contract("exact:$digits")).is_err()
+}
+
+test "output contract json-object accepts one complete safe object and rejects suffixes" {
+    let rule = parse_output_contract("json-object")?
+    assert matches_output(rule, "{}")
+    assert matches_output(rule, " {\n \"a\": [1,true,null,{\"b\":\"λ\"}]\n} ")
+    for bad in ["", "null", "3", "\"{}\"", "[{}]", "{", "{}{}", "{}\n{}", "{} trailing",
+                "{\"a\":1,}", "{\"a\":NaN}", "{\"a\":\"\x01\"}", "prefix {}", "~~~\n{}\n~~~",
+                "{\"password\":\"private-value\"}"] {
+        assert !matches_output(rule, bad)
+    }
+}
+
+test "output contract CLI is operator-only, bounded and independent of receipt requirements" {
+    for spec in ["integer", "hex:16", "json-object", "exact:x y=z", "enum:A,B,C"] {
+        let parsed = parse_cli_opts(["--worktree", "run", "--require-output=$spec", "m", "p"])?
+        let child_args = worktree_forward_flags(parsed)
+        child_args.append_cloned(["--", "run", "m", "--require-output=integer"])
+        let child = parse_cli_opts(child_args)?
+        assert child.output_contract == .Some(parse_output_contract(spec)?)
+        assert !child.verify && child.requirements.is_empty() && child.args[2] == "--require-output=integer"
+    }
+    for mode in ["read", "run", "socket", "headless", "host"] {
+        let both = parse_cli_opts([mode.clone(), "--verify", "--require-read=a", "--require-output", "hex:2"])?
+        assert both.verify && both.requirements.len() == 1 && both.output_contract.is_some()
+    }
+    for spec in ["", "regex:.*", "integer:", "exact:", "exact: a", "exact:a ", "exact:a\nb", "exact:password=secret",
+                "exact:[redacted]", "enum:a", "enum:,b", "enum:a,b,", "enum:a,,b", "enum:a,a",
+                "enum:a, b", "enum:a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q", "hex:0", "hex:01", "hex:-1",
+                "hex:65537", "hex:18446744073709551616", "hex:1.5", "HEX:3"] {
+        assert (try parse_cli_opts(["read", "--require-output", spec.clone()])).is_err()
+    }
+    for flag in ["--model", "--verifier-model"] {
+        for arg in ["--require-output", "--require-output=exact:private-expectation"] {
+            assert (try parse_cli_opts(["read", flag.clone(), arg.clone(), "m", "p"])).is_err()
+        }
+    }
+    let inline = parse_cli_opts(["--model=--require-output", "--verifier-model=--require-output=integer", "--worktree", "run", "p"])?
+    let child = parse_cli_opts(worktree_forward_flags(inline))?
+    assert child.output_contract.is_none() && child.cli_cfg.default_model == .Some("--require-output")
+    assert child.cli_cfg.verifier_model == .Some("--require-output=integer")
+    let invalid: Vec<Vec<str>> = [["read", "--require-output"], ["read", "--require-output=", "m", "p"],
+                 ["read", "--require-output", "integer", "--require-output=hex:1"],
+                 ["read", "--require-output=integer", "--verify"], ["run", "--require-output=integer", "--require-read=x"],
+                 ["--require-output=integer"], ["--worktree", "chat", "--require-output=integer"]]
+    for args in invalid {
+        assert (try parse_cli_opts(args)).is_err()
+    }
+    for mode in ["dry", "chat", "replay", "attest-pr", "smoke", "doctor", "sessions", "--resume", "trust"] {
+        assert (try parse_cli_opts([mode.clone(), "--require-output=integer"])).is_err()
+    }
+}
+
+priv fn output_tape(text: str) -> str {
+    let content = std.json.encode(text)
+    "data: {\"choices\":[{\"delta\":{\"content\":$content},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+}
+
+test "output contract CLI rejects prose without a retry or an answer leak" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let srv = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move srv)
+        let port = std.sys.Net.local_port(srv)?
+        let cmd = std.sys.command(std.sys.Fs.resolve("pdxh")?)
+        cmd.cwd = root.clone()
+        cmd.env = .Some(["PATH=/usr/bin:/bin", "HOME=$root", "PDXH_ENGINE_PORT=$port"])
+        cmd.args = ["read", "--json", "--require-output=exact:password=secret", "fixture", "task"]
+        let usage = std.sys.run_bytes(cmd, 8192)?
+        assert usage.status == .Code(1)
+        assert !usage.stdout.to_str()?.contains("password=secret") && !usage.stderr.to_str()?.contains("password=secret")
+        let prose = "The value of marker in proof.txt is 0123abcdef89."
+        for json in [false, true] {
+            cmd.args = ["read", "--require-output=exact:private-expectation", "fixture", "task"]
+            if json { cmd.args.push("--json") }
+            let sent: Vec<str> = []
+            let (rc, out, err) = serve_and_drain(cmd, srv, [output_tape(prose)], mut sent)?
+            assert rc == 6 && sent.len() == 1 && !sent[0].contains("private-expectation")
+            assert !out.contains("0123abcdef89") && !err.contains("0123abcdef89")
+            assert !out.contains("private-expectation") && !err.contains("private-expectation")
+            if json {
+                let lines = parse_ndjson_lines(out)?
+                assert lines[lines.len()-1] == "{\"event\":\"run_exit\",\"code\":6,\"reason\":\"final answer does not match required output\"}"
+                assert (find_event(lines, "turn_end") ?? "").contains("\"assistant_text\":\"\"")
+                assert find_event(lines, "verifier_result").is_none()
+            } else { assert out.is_empty() && err.contains(OUTPUT_MISMATCH) }
+        }
+        cmd.args = ["read", "--json", "fixture", "task"]
+        let sent: Vec<str> = []
+        let (rc, out, _) = serve_and_drain(cmd, srv, [output_tape(prose)], mut sent)?
+        assert rc == 0 && out.contains(prose)
+        cmd.args = ["read", "--json", "--require-output", "hex:12", "fixture", "task"]
+        let (ok, stream, _) = serve_and_drain(cmd, srv, [output_tape("0123abcdef89")], mut sent)?
+        assert ok == 0 && stream.contains("\"assistant_text\":\"0123abcdef89\"")
+    }
+}

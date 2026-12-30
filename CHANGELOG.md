@@ -2,6 +2,21 @@
 
 All notable changes to `paradox-harness` (`pdxh`) are documented in this file.
 
+## [v1.1.1]
+
+### Added
+- Optional [final answer validation](docs/reference.md#final-answer-validation)
+  for single-turn automation. `--require-output` checks the full answer against a
+  bounded format or literal. On mismatch, the CLI withholds the answer and exits
+  6 without a repair request. Receipt checks and answer-only recovery still apply.
+
+### Changed
+- Source builds, packages and CI now use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28).
+  Bootstrap the pinned compiler and run `blood pkg fetch` to refresh dependencies.
+  Root grants identify their source. SQLite connections use the host randomness
+  provider, with deterministic seeds for simulated tests and offline replay.
+- The terminal package now distinguishes Ctrl+J from Enter directly.
+
 ## [v1.1.0]
 
 ### Added

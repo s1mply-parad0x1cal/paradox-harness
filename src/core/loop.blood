@@ -123,6 +123,10 @@ priv fn exchange_round(mut run: Run, model: str, mut final_only: bool, can_retry
             final_only = true
             return .None
         }
+        if run.config.output_contract is .Some(rule) && !matches_output(rule, reply.answer) {
+            EventSink.turn_end(ev_t, "", prompt_tok, cached_tok, comp_tok, ttft_ms, total_ms)
+            fail engine.Error.OutputMismatch
+        }
         run.context.messages.push(message("assistant", reply.answer))
         sync_token_cache(mut run.context)
         EventSink.turn_end(ev_t, reply.answer, prompt_tok, cached_tok, comp_tok, ttft_ms, total_ms)
@@ -176,7 +180,9 @@ priv fn exchange_round(mut run: Run, model: str, mut final_only: bool, can_retry
         if call.mutation_path().is_some() && r.status == gate.STATUS_COMMITTED &&
             ledger.check_claim(r)? != .Pass { fail .Conflict }
     }
-    EventSink.turn_end(ev_t, reply.answer, prompt_tok, cached_tok, comp_tok, ttft_ms, total_ms)
+    // Tool rounds carry no deliverable answer when a final output contract is active.
+    let visible = if run.config.output_contract.is_some() { "" } else { reply.answer.clone() }
+    EventSink.turn_end(ev_t, visible, prompt_tok, cached_tok, comp_tok, ttft_ms, total_ms)
     .None
 }
 
