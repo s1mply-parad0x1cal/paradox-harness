@@ -156,6 +156,7 @@ trap cleanup EXIT
 
 BUNDLE_DIR="${STAGE_TMP}/${PKG_STEM}"
 mkdir -p "${BUNDLE_DIR}" "${BUNDLE_DIR}/docs"
+chmod 0755 "${BUNDLE_DIR}" "${BUNDLE_DIR}/docs"
 install -m 0755 "${ROOT_DIR}/pdxh" "${BUNDLE_DIR}/pdxh"
 install -m 0644 "${ROOT_DIR}/LICENSE" "${BUNDLE_DIR}/LICENSE"
 install -m 0644 "${ROOT_DIR}/THIRD-PARTY-NOTICES.md" "${BUNDLE_DIR}/THIRD-PARTY-NOTICES.md"
