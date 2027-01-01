@@ -31,7 +31,8 @@ impl verify.Model<WindowState, u8> for WindowModel {
     }
     fn step(m: Self, s: WindowState, a: u8) -> Option<WindowState> {
         let _ = m
-        if a == 0 && !s.reduced && s.used >= 500 && eligible(s.complete, s.status, s.protected) {
+        if a == 0 && !s.reduced && s.used >= 500 &&
+            eligible(PruneEvidence { complete: s.complete, status: s.status, protected: s.protected }) {
             return .Some(WindowState { reduced: true, used: s.used-500, ..s })
         }
         if a == 1 {

@@ -28,18 +28,21 @@ priv fn scratch_path(r: gate.ToolReceipt) -> str {
     "${scratch_prefix(r.session)}${r.turn}-${r.call_id}.log"
 }
 
+@derive(Copy)
+priv struct OutputPolicy { already_scrubbed: bool, spill: bool }
+
 pub fn post_execute(mut r: gate.ToolReceipt, raw: str, estimate: u64, limit: u64, spill: bool, rules: str)
     needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError, Problem } {
-    post_execute_clean(mut r, raw, false, estimate, limit, spill, rules, "")?
+    post_execute_clean(mut r, raw, OutputPolicy { already_scrubbed: false, spill }, estimate, limit, rules, "")?
 }
 
-priv fn post_execute_clean(mut r: gate.ToolReceipt, raw: str, already_scrubbed: bool, estimate: u64, limit: u64, spill: bool, rules: str, command: str)
+priv fn post_execute_clean(mut r: gate.ToolReceipt, raw: str, policy: OutputPolicy, estimate: u64, limit: u64, rules: str, command: str)
     needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError, Problem } {
-    let clean = if already_scrubbed { raw.clone() } else { scrub(raw) }
+    let clean = if policy.already_scrubbed { raw.clone() } else { scrub(raw) }
     let budget = 8192 - rules.len()
     r.output = compact_to(clean, budget)
     r.output.push(rules)
-    if spill && (raw.len() > budget || clean.len() > budget) {
+    if policy.spill && (raw.len() > budget || clean.len() > budget) {
         if !valid_id(r.call_id) { fail .Invalid }
         for dir in [".pdxh", ".pdxh/stage", ".pdxh/scratch"] {
             if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 448)? }

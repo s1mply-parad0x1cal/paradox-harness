@@ -1,15 +1,18 @@
 namespace pdxh
 
-priv fn rootfs(mode: str, strict: bool, cache_on: bool, mask_tc: bool) -> (bool, bool, bool)
+@derive(Copy)
+priv struct SandboxFlags { strict: bool, cache_on: bool, mask_toolchain: bool }
+
+priv fn rootfs(mode: str, flags: SandboxFlags) -> (bool, bool, bool)
     needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs }
     fails { std.os.Errno, std.sys.IoError } {
     let source = root_dir(".")?
     defer std.os.DirFd.close_quiet(move source)
     let ws_dev = leaf_stat(source, ".")?.dev
-    let want_tc = !mask_tc && mode != "probe" && has_real_subdir(source, ".toolchain", ws_dev)
-    let want_cache = cache_on && mode != "probe"
-    let scratch_opts = if strict { "size=256m,mode=0700" } else { "size=512m,mode=0700" }
-    let tmp_opts = if strict { "size=64m,mode=1777" } else { "size=256m,mode=1777" }
+    let want_tc = !flags.mask_toolchain && mode != "probe" && has_real_subdir(source, ".toolchain", ws_dev)
+    let want_cache = flags.cache_on && mode != "probe"
+    let scratch_opts = if flags.strict { "size=256m,mode=0700" } else { "size=512m,mode=0700" }
+    let tmp_opts = if flags.strict { "size=64m,mode=1777" } else { "size=256m,mode=1777" }
     mount_fs("tmpfs", "/tmp", "tmpfs", 6, scratch_opts)?
     for name in ["root","empty","lower","upper","scratch"] { std.sys.Fs.create_dir("/tmp/$name")? }
     std.sys.write_text("/tmp/blank", "")?
@@ -63,7 +66,7 @@ priv fn rootfs(mode: str, strict: bool, cache_on: bool, mask_tc: bool) -> (bool,
     (overlay_mode, want_tc, has_clang)
 }
 
-priv fn sandbox_child(command: str, mode: str, strict: bool, cache_on: bool, mask_tc: bool, supervisor: i32)
+priv fn sandbox_child(command: str, mode: str, flags: SandboxFlags, supervisor: i32)
     needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs }
     fails { std.os.Errno, std.sys.IoError } {
     let _ = SandboxSys.control(1, 9, 0, 0, 0)? // PR_SET_PDEATHSIG
@@ -71,7 +74,8 @@ priv fn sandbox_child(command: str, mode: str, strict: bool, cache_on: bool, mas
     // The inherited pidfd detects a death before the signal was armed.
     let events: Vec<i32> = [supervisor, 1]
     if SandboxSys.poll(mut events, 1, 0)? != 0 { fail std.sys.io(.Denied, "supervisor") }
-    let (overlay_mode, tc_mounted, has_clang) = rootfs(mode, strict, cache_on, mask_tc)?
+    let (overlay_mode, tc_mounted, has_clang) = rootfs(mode, flags)?
+    let strict = flags.strict
     let _ = SandboxSys.close_range(3, std.u32.MAX, 0)?
     set_limit(4, 0)?
     if strict {
@@ -104,7 +108,7 @@ priv fn sandbox_child(command: str, mode: str, strict: bool, cache_on: bool, mas
         let env: Vec<u64> = [path_env.as_ptr(), c"LC_ALL=C".as_ptr(),
             c"HOME=/tmp".as_ptr(), c"TMPDIR=/tmp".as_ptr(), backend.as_ptr(), prof.as_ptr()]
         if tc_mounted && has_clang { env.push(c"BLOOD_CC=/usr/bin/clang".as_ptr()) }
-        if cache_on && mode != "probe" {
+        if flags.cache_on && mode != "probe" {
             env.push(c"XDG_CACHE_HOME=/cache/xdg".as_ptr())
             env.push(c"BLOOD_CACHE_DIR=/cache/xdg/blood".as_ptr())
             env.push(c"CARGO_TARGET_DIR=/cache/target".as_ptr())
@@ -143,7 +147,9 @@ pub fn sandbox_init(args: Vec<str>)
         let pid = SandboxSys.fork()?
         if pid == 0 {
             try {
-                sandbox_child(args[3], mode, prof_var == "strict", cache_var == "on" || cache_var == "true", mask_var == "1", supervisor)?
+                let flags = SandboxFlags { strict: prof_var == "strict", cache_on: cache_var == "on" || cache_var == "true",
+                    mask_toolchain: mask_var == "1" }
+                sandbox_child(args[3], mode, flags, supervisor)?
             } catch {
                 std.os.Errno { code: err } => std.sys.Stdio.eprintln("sandbox setup errno $err"),
                 std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("sandbox setup refused ${terminal.sanitize_visible(path)}"),

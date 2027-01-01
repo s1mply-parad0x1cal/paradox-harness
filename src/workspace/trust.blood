@@ -158,7 +158,8 @@ pub fn combined_trust_digest(files: Vec<TrustFile>) -> str {
     "b3-${ledger.digest(std.bytes.of_str(manifest))}"
 }
 
-pub fn canonical_workspace(base: str) -> str needs { std.os.Libc } fails { std.sys.IoError } {
+pub fn canonical_workspace(base: str) -> str needs { std.os.Libc } fails { std.sys.IoError }
+    ensures { path => !path.is_empty() } {
     host_resolve(base)?
 }
 

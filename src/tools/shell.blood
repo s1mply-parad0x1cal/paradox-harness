@@ -72,7 +72,8 @@ priv fn prepare_shell_cache(base: str, cfg: SandboxConfig) -> Option<ShellResult
 }
 
 pub fn shell_exec(command: str, timeout_ms: u64, background: bool) -> ShellResult
-    needs { std.sys.Process, std.sys.Env, std.os.Libc, LinuxFs } fails { std.sys.IoError } {
+    needs { std.sys.Process, std.sys.Env, std.os.Libc, LinuxFs } fails { std.sys.IoError }
+    ensures { result => !background || result.status != gate.STATUS_COMMITTED } {
     shell_exec_at("/proc/self/exe", ".", command, timeout_ms, background)?
 }
 
@@ -80,7 +81,7 @@ pub fn shell_exec_with(binary: str, cwd: str, command: str, timeout_ms: u64, bac
     needs { std.sys.Process, std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     let base = if cwd.is_empty() { "." } else { cwd.clone() }
     if prepare_shell_cache(base, config)? is .Some(quota_err) { return move quota_err }
-    launch_with(binary, cwd, command, timeout_ms, background, config.fs, config.profile, config.cache, config.mask_toolchain)?
+    launch_with(binary, cwd, command, timeout_ms, background, config)?
 }
 
 pub fn shell_exec_at(binary: str, cwd: str, command: str, timeout_ms: u64, background: bool) -> ShellResult
@@ -89,32 +90,32 @@ pub fn shell_exec_at(binary: str, cwd: str, command: str, timeout_ms: u64, backg
     shell_exec_with(binary, cwd, command, timeout_ms, background, cfg)?
 }
 
-priv fn sandbox_command(binary: str, cwd: str, command: str, timeout_ms: u64, mode: str,
-    profile: str, cache: bool, mask_tc: bool) -> std.sys.Command
+priv fn sandbox_command(binary: str, cwd: str, command: str, timeout_ms: u64, config: SandboxConfig) -> std.sys.Command
     fails { std.sys.IoError } {
     if timeout_ms == 0 || timeout_ms > 600000 || command.is_empty() || command.len() > 16384 ||
         command.contains("\0") { fail std.sys.io(.Invalid, "shell") }
-    if mode != "overlay" && mode != "memfd" { fail std.sys.io(.Invalid, "PDXH_SANDBOX_FS") }
-    if profile != "build" && profile != "strict" { fail std.sys.io(.Invalid, "PDXH_SANDBOX_PROFILE") }
+    if config.fs != "overlay" && config.fs != "memfd" { fail std.sys.io(.Invalid, "PDXH_SANDBOX_FS") }
+    if config.profile != "build" && config.profile != "strict" { fail std.sys.io(.Invalid, "PDXH_SANDBOX_PROFILE") }
     let cmd = std.sys.command(binary)
     if !cwd.is_empty() && cwd != "." { cmd.cwd = cwd.clone() }
-    let cache_flag = if cache { "on" } else { "off" }
-    let mask_flag = if mask_tc { "1" } else { "0" }
-    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "PDXH_SANDBOX_PROFILE=$profile",
+    let cache_flag = if config.cache { "on" } else { "off" }
+    let mask_flag = if config.mask_toolchain { "1" } else { "0" }
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "PDXH_SANDBOX_PROFILE=${config.profile}",
         "PDXH_BUILD_CACHE=$cache_flag", "PDXH_MASK_TOOLCHAIN=$mask_flag"])
-    cmd.args = ["__sandbox_init", "$timeout_ms", mode.clone(), command.clone()]
+    cmd.args = ["__sandbox_init", "$timeout_ms", config.fs.clone(), command.clone()]
     move cmd
 }
 
 priv fn launch(binary: str, command: str, timeout_ms: u64, background: bool, mode: str) -> ShellResult
     needs { std.sys.Process } fails { std.sys.IoError } {
-    launch_with(binary, ".", command, timeout_ms, background, mode, "build", false, false)?
+    let config = SandboxConfig { fs: mode.clone(), profile: "build", cache: false, max_mib: 2048, mask_toolchain: false }
+    launch_with(binary, ".", command, timeout_ms, background, config)?
 }
 
-priv fn launch_with(binary: str, cwd: str, command: str, timeout_ms: u64, background: bool,
-    mode: str, profile: str, cache: bool, mask_tc: bool) -> ShellResult
-    needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = sandbox_command(binary, cwd, command, timeout_ms, mode, profile, cache, mask_tc)?
+priv fn launch_with(binary: str, cwd: str, command: str, timeout_ms: u64, background: bool, config: SandboxConfig) -> ShellResult
+    needs { std.sys.Process } fails { std.sys.IoError }
+    ensures { result => !background || result.status != gate.STATUS_COMMITTED } {
+    let cmd = sandbox_command(binary, cwd, command, timeout_ms, config)?
     if background {
         let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null,
             own_group: false, reset_sigpipe: true, detached: true }
@@ -151,7 +152,7 @@ priv fn run_interactive_shell(command: str, timeout_ms: u64, background: bool, c
     needs { std.sys.Process, std.sys.Clock, Console, std.os.Libc, LinuxFs } fails { std.sys.IoError } {
     if background { return shell_exec_with("/proc/self/exe", ".", command, timeout_ms, true, cfg)? }
     if prepare_shell_cache(".", cfg)? is .Some(quota_err) { return move quota_err }
-    let cmd = sandbox_command("/proc/self/exe", ".", command, timeout_ms, cfg.fs, cfg.profile, cfg.cache, cfg.mask_toolchain)?
+    let cmd = sandbox_command("/proc/self/exe", ".", command, timeout_ms, cfg)?
     let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout,
         own_group: true, reset_sigpipe: true }
     let start = std.sys.Clock.now()

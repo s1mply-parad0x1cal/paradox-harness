@@ -1,7 +1,7 @@
 # `paradox-harness` (`pdxh`)
 
 `pdxh` is a local-first, kernel-sandboxed coding agent harness written in
-[Blood `0.0.28`](https://github.com/anomalyco/blood/releases/tag/v0.0.28) for `paradox-engine` and
+[Blood `0.0.29`](https://github.com/anomalyco/blood/releases/tag/v0.0.29) for `paradox-engine` and
 OpenAI-compatible `127.0.0.1` streaming inference servers (`llama-server`, `llama-swap`, `vLLM`,
 `SGLang`, `Ollama`).
 
@@ -41,7 +41,7 @@ Installs `/usr/bin/pdxh`, `/usr/share/pdxh/templates/...`, `/usr/share/doc/pdxh/
 cd packaging/arch && makepkg -si
 ```
 
-### Source Build (Pinned Blood `0.0.28`)
+### Source Build (Pinned Blood `0.0.29`)
 
 Requires Linux x86-64 (`kernel >= 5.9`), `clang`, `lld`, `readelf`, `curl`, `tar`, `sha256sum`, and `git`:
 

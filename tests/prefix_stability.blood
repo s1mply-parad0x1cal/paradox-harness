@@ -1,5 +1,14 @@
 namespace pdxh
 
+test "skill YAML accepts CRLF and rejects malformed front matter" {
+    let path = "skills/dev/SKILL.md"
+    let text = "---\r\nname: dev\r\ndescription: 'build: offline'\r\ntriggers: [check, test]\r\n---\r\nprivate body"
+    let .Some(info) = skill(text, path) else { assert false; return }
+    assert info.name == "dev" && info.summary.contains("build: offline")
+    assert info.summary.contains("[\"check\",\"test\"]") && !info.summary.contains("private body")
+    assert skill("---\nname: dev\ndescription: build\ntriggers: [broken\n---\nbody", path).is_none()
+}
+
 test "zone zero remains byte identical for ten turns with dynamic skills and nested rules" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, SimChanges, NoShell, DisabledVerifier, gate.HeadlessFailClosedGate } {
         ledger.init()?

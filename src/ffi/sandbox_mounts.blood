@@ -83,13 +83,17 @@ priv fn copy_sealed(root: std.os.DirFd, path: str, dest: str)
     std.os.fchmod(out.borrow().raw_fd(), if (info.mode & 73) == 0 { 420 } else { 493 })?
 }
 
-priv fn populate_dir(root: std.os.DirFd, dir: std.os.DirFd, root_dev: u64, prefix: str, depth: u64, overlay_mode: bool, keep_tc: bool)
+@derive(Copy)
+priv enum WorkspaceView { Overlay { keep_tc: bool }, Memfd }
+
+priv fn populate_dir(root: std.os.DirFd, dir: std.os.DirFd, root_dev: u64, prefix: str, depth: u64, workspace: WorkspaceView)
     needs { SandboxSys, LinuxFs, std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
     if depth > 100 { fail std.sys.io(.Denied, "workspace depth") }
+    let overlay_mode = workspace is .Overlay { .. }
     let entries = dir.list_dir()?
     for e in entries {
         let path = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
-        if depth == 0 && keep_tc && e.name == ".toolchain" && e.kind == .Dir { continue }
+        if depth == 0 && workspace is .Overlay { keep_tc } && keep_tc && e.name == ".toolchain" && e.kind == .Dir { continue }
         let dest = "/tmp/root/work/$path"
         let masked = !relative(path)
         if e.kind == .File {
@@ -128,7 +132,7 @@ priv fn populate_dir(root: std.os.DirFd, dir: std.os.DirFd, root_dev: u64, prefi
             defer std.os.DirFd.close_quiet(move sub)
             if std.sys.stat_dev(sub.borrow().fstat()?) != root_dev { fail std.sys.io(.Denied, path) }
             if !overlay_mode { std.sys.Fs.create_dir(dest)? }
-            populate_dir(root, sub, root_dev, path, depth + 1, overlay_mode, false)?
+            populate_dir(root, sub, root_dev, path, depth + 1, workspace)?
         }
     }
 }
@@ -156,11 +160,11 @@ priv fn mount_workspace(source: std.os.DirFd, mode: str, scratch_opts: str, keep
         let merged = root_dir("/tmp/root/work")?
         defer std.os.DirFd.close_quiet(move merged)
         let dev = std.sys.stat_dev(merged.borrow().fstat()?)
-        populate_dir(merged, merged, dev, "", 0, true, keep_tc)?
+        populate_dir(merged, merged, dev, "", 0, .Overlay { keep_tc })?
     } else {
         mount_fs("tmpfs", "/tmp/root/work", "tmpfs", 6, scratch_opts)?
         let dev = std.sys.stat_dev(source.borrow().fstat()?)
-        populate_dir(source, source, dev, "", 0, false, false)?
+        populate_dir(source, source, dev, "", 0, .Memfd)?
     }
     mounted
 }

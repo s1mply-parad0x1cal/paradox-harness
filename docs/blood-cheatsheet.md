@@ -1,11 +1,11 @@
-# Write Blood `0.0.28`, Not Rust (`pdxh` Cheatsheet)
+# Write Blood `0.0.29`, Not Rust (`pdxh` Cheatsheet)
 
 High-density delta guide for agents editing `.blood` sources in `paradox-harness`. Consult
 `.toolchain/share/skill/SKILL.md` or `blood guide <topic>` before guessing unfamiliar syntax.
 
 ## Syntax & Ownership Delta Table
 
-| Concept | Write in Blood `0.0.28` | Never Write (Rust/Legacy Trap) |
+| Concept | Write in Blood `0.0.29` | Never Write (Rust/Legacy Trap) |
 | --- | --- | --- |
 | Local bindings | `let n = 0u64` then `n += 1` | `let mut n = 0` (`let mut` rejected) |
 | Closures | `xs.filter { x => x.ok }`, `sql.tx_write({ mut tx => ... })?` | `\|x\| x.ok`, `\|mut tx: sql.Tx\| -> ()` |
@@ -18,6 +18,8 @@ High-density delta guide for agents editing `.blood` sources in `paradox-harness
 | Untrusted maps | `let m: std.SecureMap<str, T> = std.SecureMap.new()?` (needs `Random`) | Unseeded `Map`/`Set` on external/config/JSON keys |
 | Casts & strings | `n.to_u64()`, `"port $p (${p + 1})"`, `"$$VAR"` (literal `$`), `s.push(other)` | `n as u64`, `"$obj.field"`, unescaped `"$SHELL_VAR"`, `a + b` |
 | Value derives | `@derive(Copy, Eq, Hash)` / `@derive(std.Json)` / `@derive(sql.Row)` | `#[derive(...)]` or `copy struct` |
+| Implementations | Bare `impl` for public types and traits, unqualified methods and layer operations | `pub impl`, `priv impl` on all-public heads, visibility on operations |
+| Skill front matter | `yaml.Doc.parse(text)` | `yaml.parse(text)` |
 | Lexicon knobs | Full words on `pub` items: `config`, `options`, `context`, `engine.Transport` | `cfg`, `opts`, `ctx`, or stuttering `engine.EngineTransport` |
 
 ## Capability Wiring & Deterministic Test Patterns

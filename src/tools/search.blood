@@ -216,6 +216,7 @@ pub fn code_search_with(fs: OverlayFs, pattern: str, options: SearchOptions) -> 
 }
 
 pub fn code_search(fs: OverlayFs, pattern: str) -> str needs { std.sys.Fs }
-    fails { std.sys.IoError, Problem } {
+    fails { std.sys.IoError, Problem }
+    ensures { result => result.is_empty() || result.ends_with("\n") } {
     code_search_with(fs, pattern, SearchOptions {})?
 }

@@ -4,8 +4,11 @@ priv struct PruneCandidate {
     item: Omission, rank: u64, saving: u64,
 }
 
-priv fn eligible(completed: bool, status: i64, protected: bool) -> bool {
-    completed && status == gate.STATUS_COMMITTED && !protected
+@derive(Copy)
+priv struct PruneEvidence { complete: bool, status: i64, protected: bool }
+
+priv fn eligible(evidence: PruneEvidence) -> bool {
+    evidence.complete && evidence.status == gate.STATUS_COMMITTED && !evidence.protected
 }
 
 // A final assistant reply closes a turn. Never elide a live tool exchange or
@@ -53,7 +56,7 @@ priv fn candidates(run: Run, messages: Vec<str>, id: str) -> Vec<PruneCandidate>
             let protected = r.tool == "harness_ctl" || r.target == "AGENTS.md" ||
                 r.target.ends_with("/AGENTS.md") || r.output.contains("/AGENTS.md]\n") ||
                 r.output.contains("\n[AGENTS.md]\n")
-            if !eligible(complete, r.status, protected) { continue }
+            if !eligible(PruneEvidence { complete, status: r.status, protected }) { continue }
             let content = std.json.Cursor.new(messages[i]).str_or("content", "") ?? ""
             if content != r.output { continue }
             let rank = 4u64
