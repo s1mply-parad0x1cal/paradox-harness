@@ -46,7 +46,8 @@ pub struct Response {
 @derive(Copy)
 pub enum Error { Cancelled, Incomplete, Limit, Invalid, Transport, RecoveryToolCall, OutputMismatch }
 
-pub fn event(mut response: Response, data: str) -> str fails { Error, std.json.Bad } {
+pub fn event(mut response: Response, data: str) -> str fails { Error, std.json.Bad }
+    ensures { trace => data != "[DONE]" || trace.is_empty() } {
     event_with_diagnostics(mut response, data, false)?
 }
 

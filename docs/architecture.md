@@ -7,7 +7,7 @@
 `pdxh` mediates between an untrusted language model served on `127.0.0.1` and a local source
 checkout on Linux x86-64. Every capability boundary—prompt assembly, file publication, shell/Git
 execution, authorization, and post-turn verification—is enforced in a single statically structured
-Blood `0.0.28` binary linking dynamically only against `libc.so.6` and `libm.so.6`.
+Blood `0.0.29` binary linking dynamically only against `libc.so.6` and `libm.so.6`.
 
 ---
 
@@ -92,7 +92,7 @@ Blood `0.0.28` binary linking dynamically only against `libc.so.6` and `libm.so.
 ## 5. Loopback Transport & Residual POSIX Boundaries
 
 - Inference connects **only** to `http://127.0.0.1:<port>/v1/...` with `http.LiteralLookup`, no
-  redirects, and `http.TlsNone` (Blood `0.0.28`'s userspace `pkg/tls` and `std.crypto` are
+  redirects, and `http.TlsNone` (Blood `0.0.29`'s userspace `pkg/tls` and `std.crypto` are
   unaudited; terminate TLS externally if bridging a remote host).
 - Advisory `flock`/`F_SETLEASE` locks, OverlayFS lower layers, initial secret-mask scans, and
   heuristic credential scrubbing reduce accidental and model-driven hazards but do not defend

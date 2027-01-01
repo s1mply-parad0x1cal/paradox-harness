@@ -1,5 +1,20 @@
 namespace pdxh
 
+test "configured shell reports detached jobs without claiming foreground completion" {
+    provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
+        let bin = std.sys.Fs.resolve("pdxh")?
+        let config = SandboxConfig { fs: "overlay", profile: "build", cache: false, max_mib: 1, mask_toolchain: true }
+        let job = shell_exec_with(bin, ".", "true", 3000, true, config)?
+        assert job.status == 202 && job.output.starts_with("job: ")
+        let pid = std.num.parse_u64(job.output[5..job.output.len()]) ?? 0
+        assert pid > 1 && pid <= 2147483647
+        assert wait_pid_exit(pid.to_i32(), 5000)
+        let foreground = shell_exec_with(bin, ".", "true", 3000, false, config)?
+        assert foreground.status == gate.STATUS_COMMITTED
+        assert (try shell_exec_with(bin, ".", "true", 0, true, config)).is_err()
+    }
+}
+
 test "build cache persists across shell runs isolates .pdxh enforces quota and cleans under lock" {
     provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
         let bin = std.sys.Fs.resolve("pdxh")?
@@ -52,13 +67,14 @@ test "build cache persists across shell runs isolates .pdxh enforces quota and c
         assert std.text.from_utf8_slice(doc_out.stdout)?.contains("exceeds 1 MiB quota")
 
         // Pre-launch quota check refuses when > 1 MiB.
-        let over = prepare_shell_cache(root, SandboxConfig { fs: "overlay", profile: "build", cache: true, max_mib: 1, mask_toolchain: false })?
-        let .Some(quota_msg) = over else { assert false; return }
+        let quota_config = SandboxConfig { fs: "overlay", profile: "build", cache: true, max_mib: 1, mask_toolchain: false }
+        let quota_msg = shell_exec_with(bin, root, "true", 5000, true, quota_config)?
         assert quota_msg.status == 125 && quota_msg.output.contains("build cache quota exceeded") && quota_msg.output.contains("cache clean")
 
         // PDXH_BUILD_CACHE=off skips quota rejection and leaves /cache unmounted.
-        assert prepare_shell_cache(root, SandboxConfig { fs: "overlay", profile: "build", cache: false, max_mib: 1, mask_toolchain: false })?.is_none()
-        let uncached = launch_with(bin, root, "set -eu; test ! -d /cache", 5000, false, "overlay", "build", false, false)?
+        let config = SandboxConfig { fs: "overlay", profile: "build", cache: false, max_mib: 1, mask_toolchain: false }
+        assert prepare_shell_cache(root, config)?.is_none()
+        let uncached = launch_with(bin, root, "set -eu; test ! -d /cache", 5000, false, config)?
         assert uncached.status == 0
 
         let clean_cmd = std.sys.command(bin)
@@ -86,25 +102,28 @@ test "self-hosting sandbox runs read-only .toolchain/blood check blocks .toolcha
         }
         for p in workspace_paths(overlay())? { assert !p.starts_with(".toolchain") }
 
-        let masked = launch_with(bin, ".", "set -eu; test ! -e /work/.toolchain/blood", 5000, false, "overlay", "build", false, true)?
+        let config = SandboxConfig { fs: "overlay", profile: "build", cache: false, max_mib: 2048, mask_toolchain: true }
+        let masked = launch_with(bin, ".", "set -eu; test ! -e /work/.toolchain/blood", 5000, false, config)?
         assert masked.status == 0
 
         let probe_c = """
+#define _GNU_SOURCE
 #include <errno.h>
 #include <sched.h>
 #include <sys/socket.h>
 int main(void) {
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s != -1 || errno != EPERM) return 10;
-    if (unshare(0x10000000) != -1 || errno != EPERM) return 11;
+    if (unshare(CLONE_NEWUSER) != -1 || errno != EPERM) return 11;
+    if (socket(AF_UNIX, SOCK_STREAM, 0) != -1 || errno != EPERM) return 12;
     return 0;
 }
 """
         if std.sys.Fs.exists(".toolchain/blood")? {
             // Verify read-only .toolchain passthrough, seccomp enforcement, and real multi-file blood check in build profile.
             let self_host = launch_with(bin, ".",
-                "set -eu; test -x /work/.toolchain/blood; test ! -w /work/.toolchain; test ! -w /work/.toolchain/blood; if touch /work/.toolchain/tamper 2>/dev/null; then exit 1; fi; cat << 'EOF' > /tmp/sec.c\n$probe_c\nEOF\n\"$$BLOOD_CC\" /tmp/sec.c -o /tmp/sec && /tmp/sec; mkdir -p /tmp/pkg/src; printf 'Package {\\n  name: \"mini\"\\n  version: \"0.1.0\"\\n  entry: \"mini.main\"\\n  toolchain: \"0.0.28\"\\n  src: \".\"\\n}\\n' > /tmp/pkg/package.blood; printf 'namespace mini\\npub fn add(a: i64, b: i64) -> i64 { a + b }\\n' > /tmp/pkg/src/lib.blood; printf 'namespace mini\\npub fn main() { assert add(2, 3) == 5 }\\n' > /tmp/pkg/src/main.blood; cd /tmp/pkg && blood check && blood check",
-                45000, false, "overlay", "build", false, false)?
+                "set -eu; test -x /work/.toolchain/blood; test ! -w /work/.toolchain; test ! -w /work/.toolchain/blood; if touch /work/.toolchain/tamper 2>/dev/null; then exit 1; fi; cat << 'EOF' > /tmp/sec.c\n$probe_c\nEOF\n\"$$BLOOD_CC\" /tmp/sec.c -o /tmp/sec; /tmp/sec; mkdir -p /tmp/pkg/src; printf 'Package {\\n  name: \"mini\"\\n  version: \"0.1.0\"\\n  entry: \"mini.main\"\\n  toolchain: \"0.0.29\"\\n  src: \".\"\\n}\\n' > /tmp/pkg/package.blood; printf 'namespace mini\\npub fn add(a: i64, b: i64) -> i64 { a + b }\\n' > /tmp/pkg/src/lib.blood; printf 'namespace mini\\npub fn main() { assert add(2, 3) == 5 }\\n' > /tmp/pkg/src/main.blood; cd /tmp/pkg && blood check && blood check",
+                45000, false, SandboxConfig { mask_toolchain: false, ..config })?
             assert self_host.status == 0 && self_host.output.contains("ok: check")
         }
     }
@@ -113,11 +132,12 @@ int main(void) {
 test "sandbox profiles enforce build vs strict rlimits and pdxh doctor completes fast offline" {
     provide { std.sys.Host, std.os.Libc, LinuxFs, SandboxSys } {
         let bin = std.sys.Fs.resolve("pdxh")?
-        let build_res = launch_with(bin, ".", "grep -E 'Max (address space|file size|open files|core file)' /proc/self/limits && df -k /tmp", 5000, false, "overlay", "build", false, true)?
+        let config = SandboxConfig { fs: "overlay", profile: "build", cache: false, max_mib: 2048, mask_toolchain: true }
+        let build_res = launch_with(bin, ".", "grep -E 'Max (address space|file size|open files|core file)' /proc/self/limits && df -k /tmp", 5000, false, config)?
         assert build_res.status == 0
         assert build_res.output.contains("17179869184") && build_res.output.contains("536870912")
 
-        let strict_res = launch_with(bin, ".", "grep -E 'Max (address space|file size|open files|core file)' /proc/self/limits && df -k /tmp", 5000, false, "overlay", "strict", false, true)?
+        let strict_res = launch_with(bin, ".", "grep -E 'Max (address space|file size|open files|core file)' /proc/self/limits && df -k /tmp", 5000, false, SandboxConfig { profile: "strict", ..config })?
         assert strict_res.status == 0
         assert strict_res.output.contains("2147483648") && strict_res.output.contains("67108864")
 

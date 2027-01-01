@@ -47,7 +47,7 @@ pub fn skill(text: str, path: str) -> Option<Skill> {
     let end: Option<u64> = try source.find_from("\n---\n", 4)
     let .Some(n) = end else { return .None }
     if n > 4096 { return .None }
-    let doc: Option<yaml.Doc> = try yaml.parse(source[4..n])
+    let doc: Option<yaml.Doc> = try yaml.Doc.parse(source[4..n])
     let .Some(d) = doc else { return .None }
     let root = d.root_id()?
     let name = d.as_str(d.get(root, "name")?)?

@@ -15,7 +15,8 @@ pub layer Silent: Monitor {
     fn cancelled() -> bool { false }
 }
 
-pub fn replay(tape: str) -> Response needs { Monitor } fails { Error, std.json.Bad } {
+pub fn replay(tape: str) -> Response needs { Monitor } fails { Error, std.json.Bad }
+    ensures { response => response.done } {
     replay_with_diagnostics(tape, false)?
 }
 

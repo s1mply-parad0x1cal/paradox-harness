@@ -198,7 +198,7 @@ pub fn execute_ev(mut run: Run, call: Call) -> gate.ToolReceipt
     let already_scrubbed = (r.status == gate.STATUS_COMMITTED || r.status == gate.STATUS_STAGED) &&
         (fpath.is_some() || call.payload is .CodeSearch { .. })
     let raw_command = if call.payload is .ShellExec { command, .. } { command.clone() } else { "" }
-    post_execute_clean(mut r, result, already_scrubbed, ctx_est, ctx_lim, spill, rules, raw_command)?
+    post_execute_clean(mut r, result, OutputPolicy { already_scrubbed, spill }, ctx_est, ctx_lim, rules, raw_command)?
     if r.status == gate.STATUS_STAGED && call.mutation_path() is .Some(mpath) {
         // Preflight and journal creation can both fail before the WAL takes
         // ownership. Never leave a live receipt looking like a staged dry edit.

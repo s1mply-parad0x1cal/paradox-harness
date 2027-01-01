@@ -21,7 +21,7 @@
 - `Signed-off-by`: *(Name `<email>` — Inbound=Outbound MIT + DCO v1.1 attestation)*
 - For `pdxh`, submit one final commit on the current base with the `Attestation-Digest` trailer and [matching manifest](CONTRIBUTING.md#self-hosted-commits). Regenerate after rebasing. Preserve all six trailers in the squash. Keep raw ledgers and event streams private.
 
-## Local Verification Receipts (Blood `0.0.28`, 100% Offline)
+## Local Verification Receipts (Blood `0.0.29`, 100% Offline)
 
 - [ ] `./scripts/check-pins-and-provenance.sh --pins --self-test`
 - [ ] `./scripts/check-pins-and-provenance.sh --provenance --base origin/main --head HEAD`

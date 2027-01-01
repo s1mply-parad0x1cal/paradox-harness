@@ -2,6 +2,13 @@
 
 All notable changes to `paradox-harness` (`pdxh`) are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Source builds and CI use [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29)
+  and its first-party packages at `e81cbcb`. Run `./scripts/bootstrap-toolchain.sh`
+  and `blood pkg fetch` with the checkout's compiler on your `PATH`.
+
 ## [v1.1.1]
 
 ### Added

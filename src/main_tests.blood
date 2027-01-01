@@ -15,10 +15,10 @@ test "main propagates a broken output pipe" {
     }
 }
 
-test "cli --version and -V report pdxh VERSION and Blood 0.0.28" {
+test "cli --version and -V report pdxh VERSION and Blood 0.0.29" {
     provide { std.sys.Host } {
         let bin = std.sys.Fs.resolve("pdxh")?
-        let expected = "pdxh $VERSION (Blood 0.0.28)\n"
+        let expected = "pdxh $VERSION (Blood 0.0.29)\n"
         for flag in ["--version", "-V"] {
             let cmd = std.sys.command(bin)
             cmd.args = [flag.clone()]

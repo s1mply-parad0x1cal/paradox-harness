@@ -9,7 +9,8 @@ operator approval gates.
 
 | Version | Toolchain | Security Support |
 | --- | --- | --- |
-| `main` | Blood `0.0.28` | Supported |
+| `main` | Blood `0.0.29` | Supported |
+| `1.1.1` | Blood `0.0.28` | Supported |
 | `1.0.x` / `1.1.0` | Blood `0.0.26` | Supported |
 | `0.9.x` | Blood `0.0.22`–`0.0.26` | Supported |
 | `<= 0.8.x` | Blood `0.0.19` | Superseded — upgrade in place via `scripts/install.sh` |
@@ -31,7 +32,7 @@ operator approval gates.
 1. **Loopback-Only Transport (`http.TlsNone` by Design)**
    - `pdxh` connects exclusively to literal `http://127.0.0.1:<port>/v1/...` endpoints with
      `http.LiteralLookup`, DNS resolution disabled, HTTP redirects disabled, and `http.TlsNone`.
-   - **Why `http.TlsNone` is enforced:** Blood `0.0.28` is pre-alpha software whose standard-library
+   - **Why `http.TlsNone` is enforced:** Blood `0.0.29` is pre-alpha software whose standard-library
      cryptography (`std.crypto`, `std.hash.blake3`) and userspace TLS stack (`pkg/tls`,
      `pkg/tls/io`, `pkg/http/tls`) are explicitly **unaudited** and not intended for production
      network security. Restricting transport to `127.0.0.1` eliminates network-level adversaries
@@ -102,7 +103,7 @@ processes running under the same Linux UID:
 2. **Heuristic Credential Detection:** Pattern-based scrubbing catches common API tokens, bearer
    headers, URL credentials, and PEM private keys, but cannot guarantee detection of arbitrary
    custom secret formats. Keep live production secrets outside the workspace tree.
-3. **Unaudited Pre-Alpha Hash Primitives:** `std.hash.blake3` in Blood `0.0.28` is used for local
+3. **Unaudited Pre-Alpha Hash Primitives:** `std.hash.blake3` in Blood `0.0.29` is used for local
    edit-stamp concurrency checks (`b3-...`), WAL pre-image comparison, and snapshot checksums—not
    for adversarial cryptographic signatures or authentication.
 4. **Per-Process `rlimit` vs. Aggregate Cgroups:** `RLIMIT_AS`, `RLIMIT_FSIZE`, `RLIMIT_NOFILE`,

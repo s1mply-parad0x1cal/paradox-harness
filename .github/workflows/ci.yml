@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      BLOOD_VERSION: "0.0.28"
+      BLOOD_VERSION: "0.0.29"
       BLOOD_CPU: generic
     steps:
       - name: Checkout repository
